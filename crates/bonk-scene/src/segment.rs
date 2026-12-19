@@ -238,16 +238,33 @@ pub fn segment_with(
             pl.faces_down = *ny / (*n as f64) < -0.5;
         }
     }
-    // The floor: the biggest upward plane; a bed: a big one 25–80 cm above it.
-    let floor_h = planes
+    // One surface often comes out as several planes, one per voxel layer (a
+    // floor that is not perfectly level, a mattress: 0.12–0.22 m² each on
+    // real scans). Planes within 8 cm of each other whose footprints touch
+    // form one surface, for telling the floor and a bed apart.
+    let surface = surfaces(&planes, &plane_of);
+    let mut s_area: HashMap<usize, f32> = HashMap::new();
+    let mut s_h: HashMap<usize, f32> = HashMap::new();
+    for (i, pl) in planes.iter().enumerate() {
+        if pl.faces_down {
+            continue;
+        }
+        *s_area.entry(surface[i]).or_default() += pl.area;
+        *s_h.entry(surface[i]).or_default() += pl.area * pl.height;
+    }
+    let floor = s_area
         .iter()
-        .filter(|p| !p.faces_down)
-        .max_by(|a, b| a.area.total_cmp(&b.area))
-        .map(|p| p.height);
-    if let Some(fh) = floor_h {
-        for pl in &mut planes {
-            let above = pl.height - fh;
-            pl.soft = !pl.faces_down && pl.area >= 1.5 && (0.25..0.8).contains(&above);
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(&s, &a)| (s, s_h[&s] / a));
+    if let Some((_, fh)) = floor {
+        for (i, pl) in planes.iter_mut().enumerate() {
+            let s = surface[i];
+            let (area, h) = match s_area.get(&s) {
+                Some(&a) => (a, s_h[&s] / a),
+                None => continue,
+            };
+            // A bed: big and at sitting height. A desk (≈ 0.75 m) is higher.
+            pl.soft = !pl.faces_down && area >= 0.9 && (0.25..0.65).contains(&(h - fh));
         }
     }
 
@@ -297,6 +314,8 @@ pub fn segment_with(
     // into the short stacks standing on a plane (see `stacks`); each group of
     // neighbouring stacks is a candidate of its own.
     let mut candidates: Vec<Vec<[i32; 3]>> = Vec::new();
+    // Stacks know the plane they stand on (perhaps one seen 40 cm away).
+    let mut known_support: HashMap<usize, usize> = HashMap::new();
     for members in &comps {
         let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
         for k in members {
@@ -314,7 +333,10 @@ pub fn segment_with(
             .iter()
             .any(|&k| (1..=gap).any(|dy| plane_of.contains_key(&add(k, [0, dy, 0]))));
         if extent > p.max_extent || holds_plane {
-            candidates.extend(stacks(members, &plane_of, vs));
+            for (g, pid) in stacks(members, &plane_of, vs, p.max_extent) {
+                known_support.insert(candidates.len(), pid);
+                candidates.push(g);
+            }
         } else {
             candidates.push(members.clone());
         }
@@ -371,10 +393,12 @@ pub fn segment_with(
             [0, 0, 1],
             [0, 0, -1],
         ];
-        let support = members.iter().find_map(|&k| {
-            BELOW
-                .iter()
-                .find_map(|&d| plane_of.get(&add(k, d)).copied())
+        let support = known_support.get(&ci).copied().or_else(|| {
+            members.iter().find_map(|&k| {
+                BELOW
+                    .iter()
+                    .find_map(|&d| plane_of.get(&add(k, d)).copied())
+            })
         });
         let Some(support) = support else { continue };
         // Left over from a wall (its foot, a skirting board): almost every
@@ -463,6 +487,48 @@ pub fn segment_with(
 }
 
 /// Splat lies flat (thin axis vertical).
+/// Union planes into surfaces: within 8 cm in height, footprints touching.
+fn surfaces(planes: &[SupportPlane], plane_of: &HashMap<[i32; 3], usize>) -> Vec<usize> {
+    let mut parent: Vec<usize> = (0..planes.len()).collect();
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut by_col: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (k, &pid) in plane_of {
+        let v = by_col.entry((k[0], k[2])).or_default();
+        if !v.contains(&pid) {
+            v.push(pid);
+        }
+    }
+    for (&(x, z), ids) in &by_col {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                let Some(nb) = by_col.get(&(x + dx, z + dz)) else {
+                    continue;
+                };
+                for &a in ids {
+                    for &b in nb {
+                        if a != b
+                            && (planes[a].height - planes[b].height).abs() < 0.08
+                            && planes[a].faces_down == planes[b].faces_down
+                        {
+                            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                            if ra != rb {
+                                parent[ra] = rb;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (0..planes.len()).map(|i| find(&mut parent, i)).collect()
+}
+
 /// A column's short stack: the plane it stands on, and its voxels.
 type Stack = (usize, Vec<[i32; 3]>);
 
@@ -477,7 +543,8 @@ fn stacks(
     members: &[[i32; 3]],
     plane_of: &HashMap<[i32; 3], usize>,
     vs: f32,
-) -> Vec<Vec<[i32; 3]>> {
+    max_extent: f32,
+) -> Vec<(Vec<[i32; 3]>, usize)> {
     let mine: HashSet<[i32; 3]> = members.iter().copied().collect();
     // Plane layers by column, to find the support under a column whose own
     // floor was never seen (under a backpack, a clothes pile: on real scans
@@ -556,30 +623,81 @@ fn stacks(
         }
         runs.insert((x, z), (pid, run));
     }
-    // Group neighbouring columns standing on the same plane.
-    let mut seen: HashSet<(i32, i32)> = HashSet::new();
-    let mut out = Vec::new();
-    let mut keys: Vec<(i32, i32)> = runs.keys().copied().collect();
-    keys.sort_unstable();
-    for seed in keys {
-        if !seen.insert(seed) {
-            continue;
-        }
-        let pid = runs[&seed].0;
-        let mut group = Vec::new();
-        let mut q = VecDeque::from([seed]);
-        while let Some((x, z)) = q.pop_front() {
-            group.extend(runs[&(x, z)].1.iter().copied());
-            for dx in -1..=1 {
-                for dz in -1..=1 {
-                    let n = (x + dx, z + dz);
-                    if runs.get(&n).is_some_and(|r| r.0 == pid) && seen.insert(n) {
-                        q.push_back(n);
+    // Group neighbouring columns standing on the same plane. Things that
+    // touch on the floor join one group; a group too big to be one thing is
+    // cut where it is low (where separate things meet) — raising the cut
+    // until every piece fits, as a coast emerges at falling tide.
+    let height = |c: &(i32, i32)| {
+        let r = &runs[c].1;
+        r.last().map_or(0, |k| k[1]) - r.first().map_or(0, |k| k[1])
+    };
+    let group = |cols: &[(i32, i32)]| -> Vec<Vec<(i32, i32)>> {
+        let set: HashSet<(i32, i32)> = cols.iter().copied().collect();
+        let mut seen: HashSet<(i32, i32)> = HashSet::new();
+        let mut out = Vec::new();
+        let mut keys = cols.to_vec();
+        keys.sort_unstable();
+        for seed in keys {
+            if !seen.insert(seed) {
+                continue;
+            }
+            let pid = runs[&seed].0;
+            let mut g = Vec::new();
+            let mut q = VecDeque::from([seed]);
+            while let Some((x, z)) = q.pop_front() {
+                g.push((x, z));
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        let n = (x + dx, z + dz);
+                        if set.contains(&n) && runs[&n].0 == pid && seen.insert(n) {
+                            q.push_back(n);
+                        }
                     }
                 }
             }
+            out.push(g);
         }
-        out.push(group);
+        out
+    };
+    let fits = |g: &[(i32, i32)]| {
+        let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+        for c in g {
+            for k in &runs[c].1 {
+                for a in 0..3 {
+                    lo[a] = lo[a].min(k[a]);
+                    hi[a] = hi[a].max(k[a]);
+                }
+            }
+        }
+        (0..3).all(|a| (hi[a] - lo[a] + 1) as f32 * vs <= max_extent)
+    };
+    let mut out = Vec::new();
+    let all: Vec<(i32, i32)> = runs.keys().copied().collect();
+    let mut pending = group(&all);
+    for cut_m in [0.0, 0.04, 0.08, 0.12, 0.18, 0.25, 0.35] {
+        let cut = (cut_m / vs).round() as i32;
+        let mut next = Vec::new();
+        for g in pending {
+            let kept: Vec<(i32, i32)> = g.iter().copied().filter(|c| height(c) >= cut).collect();
+            for piece in group(&kept) {
+                if fits(&piece) {
+                    let pid = runs[&piece[0]].0;
+                    out.push((
+                        piece
+                            .iter()
+                            .flat_map(|c| runs[c].1.iter().copied())
+                            .collect(),
+                        pid,
+                    ));
+                } else {
+                    next.push(piece);
+                }
+            }
+        }
+        pending = next;
+        if pending.is_empty() {
+            break;
+        }
     }
     out
 }
