@@ -173,6 +173,25 @@ impl Capture {
         }
     }
 
+    /// Index of the first frame to trust. A capture whose tracker snapped
+    /// (≥ 0.5 m faster than anyone walks) within its first fifth started on
+    /// poses that were sliding: on a real scan, 16 frames slid 1.35 m while
+    /// tracking said "normal", then snapped back, smearing a fan of streaks
+    /// across the room. Everything before such a snap is dropped.
+    pub fn settled_start(&self) -> usize {
+        let limit = self.frames.len() / 5;
+        let mut start = 0;
+        for i in 1..=limit.min(self.frames.len().saturating_sub(1)) {
+            let (a, b) = (&self.frames[i - 1], &self.frames[i]);
+            let dt = (b.timestamp - a.timestamp).max(1e-3) as f32;
+            let d = crate::math::length(crate::math::sub(b.eye(), a.eye()));
+            if d > 0.5 && d / dt > 2.5 {
+                start = i;
+            }
+        }
+        start
+    }
+
     pub fn write(&self) -> Result<Vec<u8>, String> {
         let mut payload = Vec::new();
         let mut metas = Vec::with_capacity(self.frames.len());

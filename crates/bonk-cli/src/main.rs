@@ -353,10 +353,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 align: !no_align,
                 ..Default::default()
             });
-            for f in cap.frames.iter().skip(skip_frames) {
+            let settled = cap.settled_start();
+            if settled > skip_frames {
+                eprintln!(
+                    "tracking snapped at frame {settled}: dropping the {settled} frames before it"
+                );
+            }
+            let first = skip_frames.max(settled);
+            for f in cap.frames.iter().skip(first) {
                 map.integrate(f)?;
             }
             let st = map.stats();
+            let map_frames = st.frames.saturating_sub(st.held);
             eprintln!(
                 "alignment: {} corrections, {} tracker jumps, {} frames held, {} skipped (limited tracking); final correction {:.2}° / {:.3} m",
                 st.aligned, st.jumps, st.held, st.skipped, st.correction_yaw_deg, st.correction_m
@@ -382,7 +390,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             write(&out, &bundle::write(&scene).map_err(|e| e.to_string())?)?;
             eprintln!(
-                "fused {} frames from {:?} → {} surfels, {} solid voxels, {} objects → {}",
+                "fused {} of {} frames from {:?} → {} surfels, {} solid voxels, {} objects → {}",
+                map_frames,
                 cap.frames.len(),
                 cap.device,
                 scene.splats.len(),

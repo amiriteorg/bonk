@@ -132,7 +132,7 @@ impl Playground {
             // A raw RGB-D capture: fuse it here, in the tab.
             let cap = bonk_scene::capture::Capture::read(bytes).map_err(err)?;
             let mut map = SurfelMap::new(FuseParams::default());
-            for f in &cap.frames {
+            for f in cap.frames.iter().skip(cap.settled_start()) {
                 map.integrate(f).map_err(err)?;
             }
             let scene = scene_from_scan(map.to_splats(), cap.gravity, 0.02)?;

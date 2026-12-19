@@ -1331,6 +1331,13 @@ mod tests {
         assert_eq!(level_gain([[0.5f32, 0.45, 0.4]; 10].into_iter()), 1.0);
         let g = level_gain([[0.08f32, 0.07, 0.06]; 10].into_iter());
         assert!(g > 2.0 && g <= 3.0, "{g}");
+        // A tracker that slid and snapped back early: fusion starts after the snap.
+        let mut slid = fixture::scan(&truth.splats, 12, 0.0);
+        assert_eq!(slid.settled_start(), 0);
+        for f in &mut slid.frames[..2] {
+            f.pose[12] += 1.2;
+        }
+        assert_eq!(slid.settled_start(), 2);
         // The capture round trip keeps both.
         let mut cap2 = fixture::scan(&truth.splats, 2, 0.0);
         cap2.frames[0].tracking_ok = false;
