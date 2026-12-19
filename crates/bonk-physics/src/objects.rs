@@ -161,6 +161,12 @@ impl PhysicsScene {
                 continue;
             }
             let pts: Vec<Vec3> = members.iter().map(|&i| scene.splats.positions[i]).collect();
+            // Bodies are shaped by the measured geometry (the object's voxels),
+            // not by its splats: a look trained on photos, or filled in from
+            // the scan, has other splats, and must not change how things fall
+            // (on a real scan one fill setting tipped a thing off the table).
+            let vs = field.grid.voxel_size;
+            let centres: Vec<Vec3> = o.voxels.iter().map(|&k| field.grid.center_of(k)).collect();
             let material = o
                 .material
                 .and_then(|m| scene.materials.get(m))
@@ -178,10 +184,21 @@ impl PhysicsScene {
                 .unwrap_or(bonk_material::priors::category(&o.label).mass.mean)
                 .max(0.005);
             if bonk_material::priors::is_soft(&material.name) {
-                let n = world.add_cloth(o.id, &pts, &members, mass, sim)?;
+                let n = world.add_cloth(o.id, &centres, &pts, &members, mass, sim)?;
                 report.cloth.push((o.id, o.label.clone(), n, mass));
             } else {
-                world.add_rigid(o.id, &pts, &members, mass, sim)?;
+                let q = 0.4 * vs;
+                let corners: Vec<Vec3> = centres
+                    .iter()
+                    .flat_map(|c| {
+                        (0..8).map(move |b| {
+                            [0, 1, 2].map(|i| c[i] + if (b >> i) & 1 == 0 { -q } else { q })
+                        })
+                    })
+                    .collect();
+                // A ball's voxels make a lumpy polytope that will not roll.
+                let round = o.label == "ball";
+                world.add_rigid(o.id, &corners, round, &members, mass, sim)?;
                 report.rigid.push((o.id, o.label.clone(), mass));
             }
         }
@@ -199,10 +216,13 @@ impl PhysicsScene {
         lift.min(0.05)
     }
 
+    /// A rigid body shaped by `pts` (its measured geometry): their convex hull,
+    /// or the sphere that fits them when `round`. `members` are its splats.
     fn add_rigid(
         &mut self,
         id: u16,
         pts: &[Vec3],
+        round: bool,
         members: &[usize],
         mass: f32,
         sim: SimMaterial,
@@ -234,7 +254,13 @@ impl PhysicsScene {
             [a[0].max(p[0]), a[1].max(p[1]), a[2].max(p[2])]
         });
         let half = [0, 1, 2].map(|i| (0.5 * (hi[i] - lo[i])).max(0.004));
-        let collider = ColliderBuilder::convex_hull(&hull_pts)
+        let radius = (half[0] + half[1] + half[2]) / 3.0;
+        let built = if round {
+            Some(ColliderBuilder::ball(radius))
+        } else {
+            ColliderBuilder::convex_hull(&hull_pts)
+        };
+        let collider = built
             .unwrap_or_else(|| ColliderBuilder::cuboid(half[0], half[1], half[2]))
             .friction(sim.friction)
             .restitution(sim.restitution)
@@ -254,7 +280,11 @@ impl PhysicsScene {
         let inner = half[0].min(half[1]).min(half[2]);
         self.bodies.push(Body {
             handle,
-            shape: Shape::Hull { inner },
+            shape: if round {
+                Shape::Ball { radius }
+            } else {
+                Shape::Hull { inner }
+            },
             color: [1.0; 4],
             scene: true,
         });
@@ -270,19 +300,22 @@ impl PhysicsScene {
         Ok(())
     }
 
+    /// A cloth sheet of particles spread over `shape` (its measured
+    /// geometry); each of its splats (`members`, at `pts`) rides the nearest.
     fn add_cloth(
         &mut self,
         id: u16,
+        shape: &[Vec3],
         pts: &[Vec3],
         members: &[usize],
         mass: f32,
         sim: SimMaterial,
     ) -> Result<usize, String> {
-        let particles = downsample(pts, CLOTH_SPACING);
+        let particles = downsample(shape, CLOTH_SPACING);
         if particles.is_empty() {
             return Err("empty cloth".into());
         }
-        let lift = self.lift_for(pts);
+        let lift = self.lift_for(shape);
         let radius = 0.4 * CLOTH_SPACING;
         let pm = mass / particles.len() as f32;
         let first_bone = self.bones.len();

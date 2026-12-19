@@ -269,6 +269,37 @@ mod scanned_objects {
     }
 
     #[test]
+    fn a_new_look_does_not_change_the_physics() {
+        // The same room with a different look (as a look trained on photos
+        // is: other splats, a little off the scan's) must fall the same.
+        let (s, _, r1) = messy_room();
+        let mut look = s.splats.clone();
+        for (i, p) in look.positions.iter_mut().enumerate() {
+            p[1] += 0.004 * ((i % 5) as f32 - 2.0);
+            p[0] += 0.003 * ((i % 3) as f32 - 1.0);
+        }
+        let mut s2 = s.clone();
+        s2.replace_look(look, "jittered.ply", 0.0).unwrap();
+        let (mut w2, r2) = PhysicsScene::from_scene(&s2).unwrap();
+        assert_eq!(r1.held, r2.held);
+        assert_eq!(r1.rigid.len(), r2.rigid.len());
+        let sheets =
+            |r: &crate::objects::ObjectReport| r.cloth.iter().map(|c| c.2).collect::<Vec<_>>();
+        assert_eq!(sheets(&r1), sheets(&r2), "cloth particles");
+        w2.wake_objects();
+        run(&mut w2, 2.0);
+        for o in &s2.objects {
+            let moved = bones_moved(&w2, o.id);
+            assert!(
+                moved < 0.02,
+                "{} (#{}) moved {moved} m with the new look",
+                o.label,
+                o.id
+            );
+        }
+    }
+
+    #[test]
     fn kicked_ball_rolls_away_and_floor_remains() {
         let (s, mut w, _) = messy_room();
         let ball = object_at(&s, [-0.2, 0.08, 0.78]);

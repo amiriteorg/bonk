@@ -10,8 +10,8 @@ cd "$(dirname "$0")/.."
 DEV="${1:-}"
 DEST="${2:-$HOME/bonk-scans}"
 if [ -z "$DEV" ]; then
-  # The first physical iPhone/iPad devicectl knows (its table layout changes
-  # between Xcode versions; the JSON does not).
+  # A physical iPhone/iPad, connected ones first (devicectl's table layout
+  # changes between Xcode versions; the JSON does not).
   J=$(mktemp)
   xcrun devicectl list devices --json-output "$J" >/dev/null 2>&1 || true
   DEV=$(python3 -I -c '
@@ -20,10 +20,14 @@ try:
     devs = json.load(open(sys.argv[1]))["result"]["devices"]
 except Exception:
     devs = []
-for d in devs:
-    h = d.get("hardwareProperties", {})
-    if h.get("reality") == "physical" and h.get("platform") in ("iOS", "iPadOS"):
-        print(h.get("udid") or d.get("identifier", "")); break
+phys = [d for d in devs
+        if d.get("hardwareProperties", {}).get("reality") == "physical"
+        and d.get("hardwareProperties", {}).get("platform") in ("iOS", "iPadOS")]
+# A connected one first (a paired iPad that is off is listed too).
+phys.sort(key=lambda d: d.get("connectionProperties", {}).get("tunnelState") != "connected")
+if phys:
+    h = phys[0].get("hardwareProperties", {})
+    print(h.get("udid") or phys[0].get("identifier", ""))
 ' "$J")
   rm -f "$J"
 fi

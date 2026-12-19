@@ -103,8 +103,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Default for [`Scene::replace_look`]'s `fill_below`: summed opacity in the
 /// 3×3×3 voxels around a measured voxel below which a replaced look counts
-/// as thin there, and the scan's own splats fill in.
-pub const LOOK_FILL: f32 = 0.5;
+/// as thin there, and the scan's own splats fill in. Swept on a real scan
+/// (0, 0.25, 0.5, 1, 2): 0.25 was the lowest that filled the floor the look
+/// had left bare, and higher values buried the trained detail in scan blotches.
+pub const LOOK_FILL: f32 = 0.25;
 
 /// Largest splat (σ, metres) a replaced look keeps: bigger ones are fog.
 const MAX_LOOK_SIGMA: f32 = 0.25;
