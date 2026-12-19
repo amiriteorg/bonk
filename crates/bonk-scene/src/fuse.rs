@@ -937,7 +937,11 @@ impl SurfelMap {
                 // 6 cm between passes and doubled the floor. (With single-frame
                 // estimates a free height let noise lift a synthetic floor;
                 // the 12-frame window and votes now average that away.)
-                let j = [dot(nc, dq) / LEVER, nc[0], nc[1], nc[2]].map(|v| v as f64);
+                // Height only from level surfaces (floor, table tops): a sloped
+                // attic ceiling, walls and furniture seen from different sides
+                // biased real pieces 4–7 cm up or down.
+                let ny = if nc[1].abs() > 0.9 { nc[1] } else { 0.0 };
+                let j = [dot(nc, dq) / LEVER, nc[0], ny, nc[2]].map(|v| v as f64);
                 for a in 0..4 {
                     for b in 0..4 {
                         hm[a][b] += (wgt as f64) * j[a] * j[b];

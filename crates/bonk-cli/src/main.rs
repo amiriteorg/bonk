@@ -105,6 +105,9 @@ enum Cmd {
         /// Fuse at the tracker's poses as recorded (no drift correction).
         #[arg(long)]
         no_align: bool,
+        /// Write the drift-correction details (pieces, pairs) as JSON here.
+        #[arg(long)]
+        refine_log: Option<PathBuf>,
     },
     /// Record a synthetic LiDAR scan of the desk fixture as a .bonkcap (for demos and tests).
     ScanFixture {
@@ -346,6 +349,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             no_segment,
             skip_frames,
             no_align,
+            refine_log,
         } => {
             let cap = bonk_scene::capture::Capture::read(&read(&capture)?)?;
             let params = bonk_scene::fuse::FuseParams {
@@ -367,6 +371,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 map
             } else {
                 let (map, r) = bonk_scene::refine::fuse_capture(&cap, params, first);
+                if let Some(path) = &refine_log {
+                    write(
+                        path,
+                        &serde_json::to_vec_pretty(&r).map_err(|e| e.to_string())?,
+                    )?;
+                }
                 eprintln!(
                     "drift correction: {} pieces, {} of {} overlapping pairs measured, {} kept",
                     r.pieces, r.pairs_measured, r.pairs_tried, r.pairs_kept

@@ -37,7 +37,14 @@ pub struct RefineReport {
     pub pairs_kept: usize,
     /// Per piece: (start s, end s, yaw °, |t| m).
     pub corrections: Vec<(f64, f64, f32, f32)>,
+    /// Per piece: full correction [yaw °, tx, ty, tz] (m).
+    pub piece_corrections: Vec<[f32; 4]>,
+    /// Every pair ICP accepted: (i, j, [yaw °, tx, ty, tz], inliers, rms m, share, kept).
+    pub pairs: Vec<PairReport>,
 }
+
+/// (i, j, [yaw °, tx, ty, tz], inliers, rms m, overlap share, kept).
+pub type PairReport = (usize, usize, [f32; 4], usize, f32, f32, bool);
 
 /// A pairwise measurement: piece j sits `c` off piece i, pinned as `info` says.
 type Edge = (usize, usize, Correction, Info);
@@ -107,10 +114,11 @@ pub fn fuse_capture(cap: &Capture, params: FuseParams, skip: usize) -> (SurfelMa
         }
         merged.push((a, b));
     }
-    let cuts = merged;
-    // 2. Fuse each piece on its own.
-    let mut pieces: Vec<Piece> = Vec::new();
-    for &(a, b) in &cuts {
+    // A piece of one or two frames between tracker snaps is not worth a
+    // correction of its own: those frames are left out.
+    let cuts: Vec<(usize, usize)> = merged.into_iter().filter(|&(a, b)| b >= a + 2).collect();
+    // 2. Fuse each piece on its own (in parallel: they are independent).
+    let build = |&(a, b): &(usize, usize)| -> Piece {
         let mut map = SurfelMap::new(plain);
         let mut samples = Vec::new();
         for &i in &frames[a..=b] {
@@ -126,38 +134,38 @@ pub fn fuse_capture(cap: &Capture, params: FuseParams, skip: usize) -> (SurfelMa
         for s in &samples {
             bounds.grow(s.0);
         }
-        pieces.push(Piece {
+        Piece {
             t0: cap.frames[frames[a]].timestamp,
             t1: cap.frames[frames[b]].timestamp,
             map,
             samples,
             bounds,
-        });
-    }
+        }
+    };
+    let pieces: Vec<Piece> = par_map(&cuts, build);
     let n = pieces.len();
     // 3. Pairwise measurements: piece j's samples against piece i's map.
-    let mut edges: Vec<Edge> = Vec::new();
-    let mut tried = 0;
-    for i in 0..n {
-        for j in i + 1..n {
-            if !overlaps(&pieces[i].bounds, &pieces[j].bounds) || pieces[j].samples.len() < 500 {
-                continue;
-            }
-            tried += 1;
-            let Some((c, inliers, rms, info)) =
-                pieces[i]
-                    .map
-                    .icp(&pieces[j].samples, Correction::default(), f64::INFINITY)
-            else {
-                continue;
-            };
-            let share = inliers as f32 / pieces[j].samples.len() as f32;
-            if share < 0.3 || rms > 0.015 || inliers < 800 {
-                continue;
-            }
-            edges.push((i, j, c, scale_info(info, rms)));
-        }
-    }
+    let pairs: Vec<(usize, usize)> = (0..n)
+        .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
+        .filter(|&(i, j)| {
+            overlaps(&pieces[i].bounds, &pieces[j].bounds) && pieces[j].samples.len() >= 500
+        })
+        .collect();
+    let tried = pairs.len();
+    let measure = |&(i, j): &(usize, usize)| -> Option<(Edge, (usize, f32, f32))> {
+        let (c, inliers, rms, info) =
+            pieces[i]
+                .map
+                .icp(&pieces[j].samples, Correction::default(), f64::INFINITY)?;
+        // A partial overlap is still a measurement: on the real scans the
+        // pairs that saw 5–7° of drift overlapped only 7–27 % but fitted to
+        // ≤ 1.1 cm with 1,300–2,700 points.
+        let share = inliers as f32 / pieces[j].samples.len() as f32;
+        (share >= 0.05 && rms <= 0.012 && inliers >= 800)
+            .then(|| ((i, j, c, scale_info(info, rms)), (inliers, rms, share)))
+    };
+    let (mut edges, stats): (Vec<Edge>, Vec<(usize, f32, f32)>) =
+        par_map(&pairs, measure).into_iter().flatten().unzip();
     let measured = edges.len();
     let gaps: Vec<f64> = pieces
         .windows(2)
@@ -216,6 +224,26 @@ pub fn fuse_capture(cap: &Capture, params: FuseParams, skip: usize) -> (SurfelMa
             .zip(&x)
             .map(|(p, c)| (p.t0, p.t1, c.yaw.to_degrees(), length(c.t)))
             .collect(),
+        piece_corrections: x
+            .iter()
+            .map(|c| [c.yaw.to_degrees(), c.t[0], c.t[1], c.t[2]])
+            .collect(),
+        pairs: edges
+            .iter()
+            .zip(&stats)
+            .zip(&keep)
+            .map(|((e, st), k)| {
+                (
+                    e.0,
+                    e.1,
+                    [e.2.yaw.to_degrees(), e.2.t[0], e.2.t[1], e.2.t[2]],
+                    st.0,
+                    st.1,
+                    st.2,
+                    *k,
+                )
+            })
+            .collect(),
     };
     (map, report)
 }
@@ -266,6 +294,28 @@ fn robust_solve(n: usize, edges: &[Edge], gaps: &[f64]) -> (Vec<Correction>, Vec
     (x, keep)
 }
 
+/// `items.iter().map(f).collect()`, spread over the machine's cores.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(items.len().max(1));
+    if threads <= 1 {
+        return items.iter().map(&f).collect();
+    }
+    let chunk = items.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let f = &f;
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().map(f).collect::<Vec<R>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("refine worker panicked"))
+            .collect()
+    })
+}
+
 fn overlaps(a: &Aabb, b: &Aabb) -> bool {
     let m = 0.2;
     (0..3).all(|k| a.min[k] - m < b.max[k] && b.min[k] - m < a.max[k])
@@ -282,30 +332,53 @@ fn solve(n: usize, edges: &[Edge], keep: &[bool], gaps: &[f64]) -> Vec<Correctio
     if n <= 1 {
         return vec![Correction::default(); n];
     }
+    // The reference (held fixed) is the best-tied piece, not simply the first:
+    // on a real scan piece 0 was a 3 s scrap that matched nothing, which left
+    // every correction pinned near zero by the time prior.
+    let mut tie = vec![0.0f64; n];
+    for (e, k) in edges.iter().zip(keep) {
+        if *k {
+            let t: f64 = (0..4).map(|r| e.3[r][r]).sum();
+            tie[e.0] += t;
+            tie[e.1] += t;
+        }
+    }
+    // The earliest piece that is well tied in (the scan's own start, when it
+    // can be), so a good first pass stays where the tracker put it.
+    let best = tie.iter().copied().fold(0.0f64, f64::max);
+    let fixed = (0..n).find(|&k| tie[k] >= 0.5 * best).unwrap_or(0);
+    let slot = |k: usize| -> Option<usize> {
+        match k.cmp(&fixed) {
+            std::cmp::Ordering::Less => Some(k),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(k - 1),
+        }
+    };
     let m = 4 * (n - 1);
     let mut a = vec![vec![0.0f64; m]; m];
     let mut b = vec![0.0f64; m];
     let mut add = |i: usize, j: usize, c: [f64; 4], w: &Info| {
+        let (si, sj) = (slot(i), slot(j));
         for r in 0..4 {
             for q in 0..4 {
                 let v = w[r][q];
-                if j > 0 {
-                    a[4 * (j - 1) + r][4 * (j - 1) + q] += v;
+                if let Some(sj) = sj {
+                    a[4 * sj + r][4 * sj + q] += v;
                 }
-                if i > 0 {
-                    a[4 * (i - 1) + r][4 * (i - 1) + q] += v;
+                if let Some(si) = si {
+                    a[4 * si + r][4 * si + q] += v;
                 }
-                if i > 0 && j > 0 {
-                    a[4 * (i - 1) + r][4 * (j - 1) + q] -= v;
-                    a[4 * (j - 1) + r][4 * (i - 1) + q] -= v;
+                if let (Some(si), Some(sj)) = (si, sj) {
+                    a[4 * si + r][4 * sj + q] -= v;
+                    a[4 * sj + r][4 * si + q] -= v;
                 }
             }
             let wc: f64 = (0..4).map(|q| w[r][q] * c[q]).sum();
-            if j > 0 {
-                b[4 * (j - 1) + r] += wc;
+            if let Some(sj) = sj {
+                b[4 * sj + r] += wc;
             }
-            if i > 0 {
-                b[4 * (i - 1) + r] -= wc;
+            if let Some(si) = si {
+                b[4 * si + r] -= wc;
             }
         }
     };
@@ -340,8 +413,9 @@ fn solve(n: usize, edges: &[Edge], keep: &[bool], gaps: &[f64]) -> Vec<Correctio
     }
     let xs = gauss(a, b);
     let mut out = vec![Correction::default(); n];
-    for k in 1..n {
-        let v = &xs[4 * (k - 1)..4 * k];
+    for k in 0..n {
+        let Some(sk) = slot(k) else { continue };
+        let v = &xs[4 * sk..4 * sk + 4];
         out[k] = Correction {
             yaw: (v[0] / LEVER as f64) as f32,
             t: [v[1] as f32, v[2] as f32, v[3] as f32],
