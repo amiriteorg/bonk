@@ -300,7 +300,11 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
         return (bytes: bytes, meta: meta)
     }
 
-    /// Zeroes depth wherever the segmentation buffer (any resolution) marks a person.
+    /// Zeroes depth where the segmentation buffer (any resolution) marks a person, but only for
+    /// regions shaped like one: touching the frame edge (your own feet, someone walking in) or
+    /// covering ≥ 8 % of it. On the first real scan, ARKit's person mask also lit up on clothes,
+    /// bags and a laundry bag in the middle of the view: exactly the socks and clutter Bonk is
+    /// meant to keep.
     static func maskPeople(_ seg: CVPixelBuffer, depth: UnsafeMutablePointer<Float>, width w: Int, height h: Int) {
         guard CVPixelBufferGetPixelFormatType(seg) == kCVPixelFormatType_OneComponent8 else { return }
         CVPixelBufferLockBaseAddress(seg, .readOnly)
@@ -309,11 +313,37 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
         let sw = CVPixelBufferGetWidth(seg), sh = CVPixelBufferGetHeight(seg)
         let stride = CVPixelBufferGetBytesPerRow(seg)
         let px = base.assumingMemoryBound(to: UInt8.self)
+        var person = [Bool](repeating: false, count: w * h)
+        var any = false
         for v in 0..<h {
             let sv = min(sh - 1, v * sh / h)
-            for u in 0..<w {
-                let su = min(sw - 1, u * sw / w)
-                if px[sv * stride + su] != 0 { depth[v * w + u] = 0 }
+            for u in 0..<w where px[sv * stride + min(sw - 1, u * sw / w)] != 0 {
+                person[v * w + u] = true
+                any = true
+            }
+        }
+        guard any else { return }
+        var seen = [Bool](repeating: false, count: w * h)
+        var stack: [Int] = []
+        var region: [Int] = []
+        for start in 0..<(w * h) where person[start] && !seen[start] {
+            region.removeAll(keepingCapacity: true)
+            var touchesEdge = false
+            stack.append(start)
+            seen[start] = true
+            while let i = stack.popLast() {
+                region.append(i)
+                let u = i % w, v = i / w
+                if u == 0 || v == 0 || u == w - 1 || v == h - 1 { touchesEdge = true }
+                for (du, dv) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nu = u + du, nv = v + dv
+                    guard nu >= 0, nv >= 0, nu < w, nv < h else { continue }
+                    let j = nv * w + nu
+                    if person[j] && !seen[j] { seen[j] = true; stack.append(j) }
+                }
+            }
+            if touchesEdge || region.count * 100 >= w * h * 8 {
+                for i in region { depth[i] = 0 }
             }
         }
     }

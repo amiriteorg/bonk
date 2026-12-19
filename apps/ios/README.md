@@ -146,7 +146,7 @@ Each scan is saved to `Documents/Captures/` (Files › On My iPhone › Bonk Sca
 - `scan-<time>.bonkcap`: every keyframe, raw. That is depth (u16 mm), confidence, 2× colour, pose and intrinsics, plus per-frame tracking, depth kind, light estimate and exposure. `CaptureRecorder` writes it natively on the capture queue. It records frames even when the web fusion is busy and has no room for them, and it survives a web-view crash.
 - `scan-<time>.bonk`: the twin as fused live on the phone. The page saves it on Finish through `__save?dir=captures&share=0`.
 
-The newest 12 scans are kept. To pull and measure them on a Mac, run `./scripts/pull-scans.sh`; it copies to `~/bonk-scans` over USB or Wi-Fi, re-fuses each capture with `bonk fuse`, and runs `scripts/analyze-scan.py`. These are scans of someone's home: never commit them.
+The newest 8 scans are kept. To pull and measure them on a Mac, run `./scripts/pull-scans.sh`; it copies to `~/bonk-scans` over USB or Wi-Fi, re-fuses each capture with `bonk fuse`, and runs `scripts/analyze-scan.py`. These are scans of someone's home: never commit them.
 
 ## Native ↔ web contract
 

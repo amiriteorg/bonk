@@ -144,8 +144,9 @@ struct Cell {
     best_cos: f32,
     /// Distinct frames that hit this cell, and the last one (1-based).
     frames: u16,
-    first_frame: u32,
     last_frame: u32,
+    /// Capture time (s) the cell was first seen.
+    first_seen: f64,
 }
 
 impl Default for Cell {
@@ -161,8 +162,8 @@ impl Default for Cell {
             best_footprint: f32::MAX,
             best_cos: 0.0,
             frames: 0,
-            first_frame: 0,
             last_frame: 0,
+            first_seen: 0.0,
         }
     }
 }
@@ -320,16 +321,22 @@ fn level_gain(colors: impl Iterator<Item = Vec3>) -> f32 {
 
 /// A frame whose own alignment is this far (m) from the pose it would be
 /// fused at is left out rather than doubling a surface.
-const HOLD_OFF: f32 = 0.03;
+const HOLD_OFF: f32 = 0.025;
 
 /// Smallest pose change (m, yaw via `LEVER`) alignment is allowed to make.
-const ALIGN_DEADBAND: f32 = 0.012;
+const ALIGN_DEADBAND: f32 = 0.02;
+/// Estimates (beyond the deadband) that must agree before the pose moves.
+const ALIGN_VOTES: usize = 5;
 
 /// A map surfel must have been seen in this many frames to anchor alignment.
 const MIN_ALIGN_FRAMES: u16 = 3;
-/// …and have existed for this many frames: the anchor is the established
-/// map, not what the last (possibly drifting) frames just added.
-const ALIGN_MIN_AGE: u32 = 6;
+/// …and have been first seen at least this long ago (seconds). Alignment is
+/// for coming back to a part of the room: there the tracker's drift since the
+/// first visit shows up as a doubled wall (the first real scans: 6–16°).
+/// Aligning to what the last few seconds just added instead let the
+/// correction itself walk 2.5° along a clean 5-minute scan and double a
+/// wall that the tracker had right.
+const ALIGN_MIN_AGE_S: f64 = 20.0;
 
 /// Metres per radian of yaw in the alignment's normal equations (a typical
 /// distance from the world origin to what is being scanned).
@@ -638,7 +645,7 @@ impl SurfelMap {
                 c.count += 1;
                 if c.last_frame != frame_no {
                     if c.frames == 0 {
-                        c.first_frame = frame_no;
+                        c.first_seen = f.timestamp;
                     }
                     c.last_frame = frame_no;
                     c.frames = c.frames.saturating_add(1);
@@ -750,7 +757,7 @@ impl SurfelMap {
             for &(q, n0, d) in &samples {
                 let pt = c.point(q);
                 let n = c.rot(n0);
-                let Some((cp, nc)) = self.nearest_surface(pt, n, gate) else {
+                let Some((cp, nc)) = self.nearest_surface(pt, n, gate, f.timestamp) else {
                     continue;
                 };
                 let r = dot(nc, sub(pt, cp));
@@ -812,7 +819,10 @@ impl SurfelMap {
         let (max_yaw, max_t) = if jumped {
             (15f32.to_radians(), 0.40)
         } else {
-            (6f32.to_radians(), 0.12)
+            // Wide enough to see a whole doubled wall (real scans: up to 16°)
+            // so those frames are held out; the votes in `consider` keep a
+            // single wild estimate from moving the pose.
+            (12f32.to_radians(), 0.25)
         };
         (inliers * 3 >= samples.len() && rms < 0.015 && dyaw < max_yaw && dt < max_t).then_some(c)
     }
@@ -829,7 +839,7 @@ impl SurfelMap {
         };
         let now = self.stats.frames;
         // Estimates older than a few frames no longer describe the drift.
-        self.pending.retain(|(t, _)| now - t <= 8);
+        self.pending.retain(|(t, _)| now - t <= 12);
         let Some(c) = estimate else {
             return;
         };
@@ -844,10 +854,18 @@ impl SurfelMap {
             return;
         }
         self.pending.push_back((now, c));
-        if self.pending.len() > 3 {
+        if self.pending.len() > ALIGN_VOTES {
             self.pending.pop_front();
         }
-        if self.pending.len() < 2 {
+        if self.pending.len() < ALIGN_VOTES {
+            return;
+        }
+        // …and they must tell the same story (within 1.5 cm of each other).
+        let spread = self
+            .pending
+            .iter()
+            .all(|(_, a)| self.pending.iter().all(|(_, b)| dist(a, b) < 0.015));
+        if !spread {
             return;
         }
         // Component-wise median of the recent estimates: one outlier can't move the pose.
@@ -872,8 +890,7 @@ impl SurfelMap {
 
     /// Closest map surface to `pt` along its normal `n` within `gate` metres:
     /// (surfel centre, unit normal). Searches every grid level.
-    fn nearest_surface(&self, pt: Vec3, n: Vec3, gate: f32) -> Option<(Vec3, Vec3)> {
-        let now = self.stats.frames + 1;
+    fn nearest_surface(&self, pt: Vec3, n: Vec3, gate: f32, now: f64) -> Option<(Vec3, Vec3)> {
         let axis = (0..3)
             .max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))
             .unwrap_or(1);
@@ -892,7 +909,7 @@ impl SurfelMap {
                 // Only surfaces confirmed by several earlier frames: aligning to
                 // what the last frame or two just added lets small errors walk.
                 if c.frames < MIN_ALIGN_FRAMES
-                    || c.first_frame + ALIGN_MIN_AGE > now
+                    || now - c.first_seen < ALIGN_MIN_AGE_S
                     || length(c.normal) < 1e-9
                 {
                     continue;
@@ -1313,6 +1330,35 @@ mod tests {
             "aligned {aligned:.3} vs {raw:.3}; {st:?}"
         );
         check_twin(&truth, map.to_splats(), &cap);
+    }
+
+    #[test]
+    fn a_long_clean_scan_does_not_grow_a_wall_copy() {
+        // The third real scan: 5 minutes, slow, tracker right all along. The
+        // desk stays in view the whole time, so alignment has old anchors
+        // throughout — and must not walk.
+        let truth = truth();
+        let mut cap = fixture::scan(&truth.splats, 96, 1.0);
+        for (i, f) in cap.frames.iter_mut().enumerate() {
+            f.timestamp = 0.6 * i as f64;
+        }
+        let raw = {
+            let mut m = SurfelMap::new(FuseParams {
+                align: false,
+                ..Default::default()
+            });
+            for f in &cap.frames {
+                m.integrate(f).unwrap();
+            }
+            on_surface(&truth, &m.to_splats())
+        };
+        let map = fuse(&cap);
+        let st = map.stats();
+        let aligned = on_surface(&truth, &map.to_splats());
+        assert!(
+            st.correction_yaw_deg.abs() < 1.0 && st.correction_m < 0.025 && aligned > raw - 0.01,
+            "aligned {aligned:.3} vs {raw:.3}; {st:?}"
+        );
     }
 
     #[test]

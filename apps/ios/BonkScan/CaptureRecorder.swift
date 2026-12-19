@@ -158,8 +158,9 @@ final class CaptureRecorder {
         return url
     }
 
-    /// Keeps the newest `keep` captures, deleting older ones (raw captures are ~0.3 MB a frame).
-    static func prune(keep: Int = 12) {
+    /// Keeps the newest `keep` captures, deleting older ones (~0.3 MB a keyframe: a careful
+    /// 5-minute room scan is ~300 MB).
+    static func prune(keep: Int = 8) {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: capturesDirectory, includingPropertiesForKeys: [.creationDateKey])
         else { return }
