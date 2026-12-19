@@ -10,13 +10,29 @@ cd "$(dirname "$0")/.."
 DEV="${1:-}"
 DEST="${2:-$HOME/bonk-scans}"
 if [ -z "$DEV" ]; then
-  DEV=$(xcrun devicectl list devices 2>/dev/null | awk '/available/ && /iPhone|iPad/ {print $3; exit}')
+  # The first physical iPhone/iPad devicectl knows (its table layout changes
+  # between Xcode versions; the JSON does not).
+  J=$(mktemp)
+  xcrun devicectl list devices --json-output "$J" >/dev/null 2>&1 || true
+  DEV=$(python3 -I -c '
+import json, sys
+try:
+    devs = json.load(open(sys.argv[1]))["result"]["devices"]
+except Exception:
+    devs = []
+for d in devs:
+    h = d.get("hardwareProperties", {})
+    if h.get("reality") == "physical" and h.get("platform") in ("iOS", "iPadOS"):
+        print(h.get("udid") or d.get("identifier", "")); break
+' "$J")
+  rm -f "$J"
 fi
 [ -n "$DEV" ] || { echo "no paired device found (xcrun devicectl list devices)" >&2; exit 1; }
 mkdir -p "$DEST"
 LIST=$(mktemp)
 xcrun devicectl device info files --device "$DEV" --domain-type appDataContainer \
-  --domain-identifier science.bonk.scan --subdirectory Documents/Captures 2>/dev/null > "$LIST" || true
+  --domain-identifier science.bonk.scan --subdirectory Documents/Captures > "$LIST" 2>&1 \
+  || { echo "could not list the scans on $DEV:" >&2; cat "$LIST" >&2; rm -f "$LIST"; exit 1; }
 FILES=$(grep -oE '[^ ]+\.(bonkcap|bonk|semantic|photos)' "$LIST" | sort -u || true)
 rm -f "$LIST"
 [ -n "$FILES" ] || { echo "no scans in Bonk Scan's Documents/Captures yet"; exit 0; }

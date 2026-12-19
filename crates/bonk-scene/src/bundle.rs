@@ -296,7 +296,7 @@ mod tests {
         // A look that only covers the left half of the room.
         let look = scan.retain(|i| scan.positions[i][0] < 0.0);
         let left = look.len();
-        let (kept, _) = s.replace_look(look, "half.ply").unwrap();
+        let (kept, _) = s.replace_look(look, "half.ply", crate::LOOK_FILL).unwrap();
         let right = s.splats.positions.iter().filter(|p| p[0] > 0.1).count();
         let scan_right = scan.positions.iter().filter(|p| p[0] > 0.1).count();
         assert!(kept == left, "kept {kept} of {left}");
@@ -331,7 +331,7 @@ mod tests {
         look.opacities.extend(far.opacities);
         look.sh_dc.extend(far.sh_dc);
         look.sh_rest.extend(far.sh_rest);
-        let (kept, _) = s.replace_look(look, "test.ply").unwrap();
+        let (kept, _) = s.replace_look(look, "test.ply", crate::LOOK_FILL).unwrap();
         assert!(
             kept >= n * 95 / 100 && kept <= n,
             "kept {kept} of {n} (+{} floaters)",
@@ -347,7 +347,9 @@ mod tests {
         for p in &mut off.positions {
             p[0] += 0.06;
         }
-        let e = drifted.replace_look(off, "off.ply").unwrap_err();
+        let e = drifted
+            .replace_look(off, "off.ply", crate::LOOK_FILL)
+            .unwrap_err();
         assert!(e.to_string().contains("offset"), "{e}");
     }
 

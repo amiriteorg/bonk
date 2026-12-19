@@ -118,6 +118,10 @@ enum Cmd {
         /// objects and physics stay the LiDAR's.
         #[arg(long)]
         look: Option<PathBuf>,
+        /// With --look: where the look's summed opacity in the 3×3×3 voxels
+        /// around a scan splat is below this, the scan splat fills in (0 = never).
+        #[arg(long, default_value_t = bonk_scene::LOOK_FILL)]
+        fill: f32,
     },
     /// Export a raw capture as a Gaussian-splat training set (Nerfstudio
     /// layout: transforms.json, images/, points.ply), e.g. for Brush:
@@ -379,6 +383,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             refine_log,
             piece_cell,
             look,
+            fill,
         } => {
             let cap = bonk_scene::capture::Capture::read(&read(&capture)?)?;
             let params = bonk_scene::fuse::FuseParams {
@@ -480,7 +485,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     .file_name()
                     .map_or(String::new(), |f| f.to_string_lossy().into_owned());
                 let (kept, filled) = scene
-                    .replace_look(splats, &name)
+                    .replace_look(splats, &name, fill)
                     .map_err(|e| e.to_string())?;
                 let owned = scene
                     .object_ids

@@ -101,9 +101,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Summed opacity around a measured voxel below which a replaced look counts
+/// Default for [`Scene::replace_look`]'s `fill_below`: summed opacity in the
+/// 3×3×3 voxels around a measured voxel below which a replaced look counts
 /// as thin there, and the scan's own splats fill in.
-const MIN_LOOK_COVER: f32 = 1.0;
+pub const LOOK_FILL: f32 = 0.5;
 
 /// Largest splat (σ, metres) a replaced look keeps: bigger ones are fog.
 const MAX_LOOK_SIGMA: f32 = 0.25;
@@ -254,10 +255,14 @@ impl Scene {
     /// a look trained on photos grows floaters and fog (on a real scan, 23 %
     /// of the trained splats lay over 5 cm off any measured surface, some
     /// 11 m out). Returns (splats of the look kept, scan splats filled in).
+    /// `fill_below`: summed opacity of the look in the 3×3×3 voxels around a
+    /// scan splat below which the scan splat stays (0 = never fill;
+    /// [`LOOK_FILL`] is the default).
     pub fn replace_look(
         &mut self,
         splats: SplatCloud,
         name: &str,
+        fill_below: f32,
     ) -> Result<(usize, usize), SceneError> {
         splats.validate().map_err(SceneError::Format)?;
         let v = self
@@ -300,22 +305,23 @@ impl Scene {
         for i in 0..splats.len() {
             *cover.entry(v.grid.key_of(splats.positions[i])).or_default() += splats.opacities[i];
         }
+        // Thin = next to nothing in the 3×3×3 voxels around it. (Summed over
+        // a voxel and its 6 neighbours with a threshold of 1, the real
+        // trained look counted as thin almost everywhere: 1.8 M scan splats
+        // buried its 0.8 M.)
         let thin = |k: [i32; 3]| {
-            let mut sum = cover.get(&k).copied().unwrap_or(0.0);
-            for d in [
-                [1, 0, 0],
-                [-1, 0, 0],
-                [0, 1, 0],
-                [0, -1, 0],
-                [0, 0, 1],
-                [0, 0, -1],
-            ] {
-                sum += cover
-                    .get(&[k[0] + d[0], k[1] + d[1], k[2] + d[2]])
-                    .copied()
-                    .unwrap_or(0.0);
+            let mut sum = 0.0;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        sum += cover
+                            .get(&[k[0] + dx, k[1] + dy, k[2] + dz])
+                            .copied()
+                            .unwrap_or(0.0);
+                    }
+                }
             }
-            sum < MIN_LOOK_COVER
+            sum < fill_below
         };
         let fill = self
             .splats
