@@ -127,6 +127,18 @@ final class ScanModel {
         pipExpanded = false
         updateCoverageVisibility()
         bridge.setLayout("full")
+        // ARKit's scene labels, for the page's segmentation and saved next to the raw scan.
+        let points = MeshSemantics.points(from: arView.session.currentFrame?.anchors ?? [])
+        let semantic = points.isEmpty ? nil : MeshSemantics.encode(points)
+        store.setSemantic(semantic)
+        if let semantic {
+            let url = CaptureRecorder.capturesDirectory.appendingPathComponent("\(scanName).semantic")
+            Task.detached {
+                try? FileManager.default.createDirectory(at: CaptureRecorder.capturesDirectory,
+                                                         withIntermediateDirectories: true)
+                try? semantic.write(to: url, options: .atomic)
+            }
+        }
         bridge.finish(name: scanName)
         runSession(reset: false)
         capture.finishRecording(device: Self.deviceName, name: scanName) { [weak self] url, frames, bytes in
@@ -253,7 +265,13 @@ final class ScanModel {
         config.environmentTexturing = .automatic
         config.frameSemantics = Self.frameSemantics(for: phase)
         let mesh = ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
-        if mesh { config.sceneReconstruction = .mesh }
+        // With classification where available: wall / floor / table / door… labels feed
+        // segmentation (MeshSemantics).
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+            config.sceneReconstruction = .meshWithClassification
+        } else if mesh {
+            config.sceneReconstruction = .mesh
+        }
         arView.session.run(config, options: reset ? [.resetTracking, .removeExistingAnchors] : [])
         Self.setExposureBias(phase == .scanning ? Self.scanExposureBias : 0)
         // Real surfaces hide virtual bodies behind them in "Play in AR". Not while scanning: the

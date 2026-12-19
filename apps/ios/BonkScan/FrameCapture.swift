@@ -12,6 +12,8 @@ final class FrameStore: Sendable {
         var frames: [Int: Data] = [:]
         var nextId = 1
         var accepting = false
+        /// ARKit's labelled mesh at Finish (MeshSemantics), served to the page as `__semantic`.
+        var semantic: Data?
     }
     private let state = Mutex(State())
 
@@ -33,7 +35,10 @@ final class FrameStore: Sendable {
 
     func bytes(for id: Int) -> Data? { state.withLock { $0.frames[id] } }
     func remove(_ id: Int) { state.withLock { _ = $0.frames.removeValue(forKey: id) } }
-    func removeAll() { state.withLock { $0.frames.removeAll() } }
+    func removeAll() { state.withLock { $0.frames.removeAll(); $0.semantic = nil } }
+
+    func setSemantic(_ data: Data?) { state.withLock { $0.semantic = data } }
+    var semantic: Data? { state.withLock { $0.semantic } }
 }
 
 /// The JSON metadata passed to `window.bonkNative.frame(id, meta)`.

@@ -206,6 +206,11 @@ final class BonkSchemeHandler: NSObject, WKURLSchemeHandler {
             return respond(task, data: bytes, mime: "application/octet-stream")
         }
 
+        if path == "/__semantic" {
+            guard let data = store.semantic else { return respond(task, status: 404) }
+            return respond(task, data: data, mime: "application/octet-stream")
+        }
+
         if path == "/__save" {
             guard task.request.httpMethod == "POST", let body = Self.body(of: task.request) else {
                 return respond(task, status: 400)

@@ -20,6 +20,7 @@ pub mod ply;
 pub mod refine;
 pub mod registration;
 pub mod segment;
+pub mod semantic;
 pub mod splat;
 pub mod spz;
 pub mod voxel;
@@ -184,11 +185,22 @@ impl Scene {
         &mut self,
         params: &segment::SegmentParams,
     ) -> Result<usize, SceneError> {
+        self.segment_objects_with(params, None)
+    }
+
+    /// Like [`Scene::segment_objects`], with the capture device's scene labels
+    /// (ARKit's classified mesh) as a prior when there are some.
+    pub fn segment_objects_with(
+        &mut self,
+        params: &segment::SegmentParams,
+        semantics: Option<&semantic::SemanticPoints>,
+    ) -> Result<usize, SceneError> {
         let v = self
             .voxels
             .as_ref()
             .ok_or_else(|| SceneError::Format("bake voxels before segmenting".into()))?;
-        let seg = segment::segment(&self.splats, &v.grid, params);
+        let labels = semantics.map(|s| s.voxel_labels(&v.grid));
+        let seg = segment::segment_with(&self.splats, &v.grid, params, labels.as_ref());
         if seg.objects.len() >= ObjectId::MAX as usize {
             return Err(SceneError::Format("too many objects".into()));
         }

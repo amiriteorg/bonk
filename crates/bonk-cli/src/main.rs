@@ -406,8 +406,35 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return Err(report.reason.unwrap_or_default());
             }
             if !no_segment {
+                // Bonk Scan saves ARKit's scene labels next to the capture.
+                let sidecar = capture.with_extension("semantic");
+                let semantics = match std::fs::read(&sidecar) {
+                    Ok(b) => {
+                        let s = bonk_scene::semantic::SemanticPoints::read(&b)?;
+                        let mut by = [0usize; 8];
+                        for (_, c) in &s.points {
+                            by[(*c as usize).min(7)] += 1;
+                        }
+                        let parts: Vec<String> = (0..8u8)
+                            .filter(|&c| by[c as usize] > 0)
+                            .map(|c| {
+                                format!(
+                                    "{} {}",
+                                    by[c as usize],
+                                    bonk_scene::semantic::class_name(c)
+                                )
+                            })
+                            .collect();
+                        eprintln!("scene labels ({}): {}", sidecar.display(), parts.join(", "));
+                        Some(s)
+                    }
+                    Err(_) => None,
+                };
                 scene
-                    .segment_objects(&bonk_scene::segment::SegmentParams::default())
+                    .segment_objects_with(
+                        &bonk_scene::segment::SegmentParams::default(),
+                        semantics.as_ref(),
+                    )
                     .map_err(|e| e.to_string())?;
                 bonk_material::estimate_all(&mut scene);
             }

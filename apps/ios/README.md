@@ -144,6 +144,7 @@ open BonkScan.xcodeproj         # run the BonkScan scheme on a LiDAR iPhone/iPad
 Each scan is saved to `Documents/Captures/` (Files › On My iPhone › Bonk Scan › Captures):
 
 - `scan-<time>.bonkcap`: every keyframe, raw. That is depth (u16 mm), confidence, 2× colour, pose and intrinsics, plus per-frame tracking, depth kind, light estimate and exposure. `CaptureRecorder` writes it natively on the capture queue. It records frames even when the web fusion is busy and has no room for them, and it survives a web-view crash.
+- `scan-<time>.semantic`: ARKit's classified mesh at Finish (wall, floor, ceiling, table, seat, window, door, none), as points. Segmentation treats wall, ceiling, window and door as structure, so things leaning on them separate from them. The live twin uses it on Finish, and `bonk fuse` picks it up when it sits next to the capture. The scene is reconstructed with `.meshWithClassification` where the device supports it.
 - `scan-<time>.bonk`: the twin as fused live on the phone. The page saves it on Finish through `__save?dir=captures&share=0`.
 
 The newest 8 scans are kept. To pull and measure them on a Mac, run `./scripts/pull-scans.sh`; it copies to `~/bonk-scans` over USB or Wi-Fi, re-fuses each capture with `bonk fuse`, and runs `scripts/analyze-scan.py`. These are scans of someone's home: never commit them.

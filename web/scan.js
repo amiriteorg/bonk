@@ -80,6 +80,10 @@ function scanSession(ctx, device) {
       return frames;
     },
     surfels: () => scanner.surfel_count(),
+    /** ARKit's scene labels (.semantic bytes) for segmentation on finish. */
+    semantics(bytes) {
+      if (!done) scanner.set_semantics(bytes);
+    },
     finish() {
       done = true;
       const pg = scanner.finish(0.02);
@@ -276,7 +280,15 @@ export function startNative(ctx) {
       }
     },
     /** `name`: file stem shared with the phone's raw capture (Captures/<name>.bonkcap). */
-    finish(name) {
+    async finish(name) {
+      if (!session.live) return;
+      // The phone's scene labels (walls, doors… from ARKit), if it has them.
+      try {
+        const res = await fetch('bonk://app/__semantic');
+        if (res.ok) session.semantics(new Uint8Array(await res.arrayBuffer()));
+      } catch {
+        // No labels: geometry alone.
+      }
       if (!session.live) return;
       try {
         clearTimeout(refreshTimer);

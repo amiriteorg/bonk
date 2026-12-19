@@ -125,6 +125,18 @@ fn add(a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
 }
 
 pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segmentation {
+    segment_with(splats, grid, p, None)
+}
+
+/// [`segment`] with per-voxel scene labels from the capture device
+/// ([`crate::semantic`]): voxels it calls wall, ceiling, window or door are
+/// structure, like the big vertical surfaces found from the geometry.
+pub fn segment_with(
+    splats: &SplatCloud,
+    grid: &VoxelGrid,
+    p: &SegmentParams,
+    labels: Option<&HashMap<[i32; 3], u8>>,
+) -> Segmentation {
     let vs = grid.voxel_size;
     let occupied: HashSet<[i32; 3]> = grid.occupied().collect();
     let is_top = |k: [i32; 3]| occupied.contains(&k) && !occupied.contains(&add(k, [0, 1, 0]));
@@ -225,7 +237,15 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
     // 2. Components of the remaining voxels, after taking out big vertical
     // surfaces (walls, wardrobe fronts): on real scans a backpack and a vacuum
     // leaning on a wall joined the wall's component and were never found.
-    let structure = vertical_structure(splats, grid);
+    let mut structure = vertical_structure(splats, grid);
+    if let Some(labels) = labels {
+        structure.extend(
+            labels
+                .iter()
+                .filter(|(_, c)| crate::semantic::is_structure(**c))
+                .map(|(k, _)| *k),
+        );
+    }
     let free = |k: &[i32; 3]| !plane_of.contains_key(k) && !structure.contains(k);
     let mut comp_of: HashMap<[i32; 3], usize> = HashMap::new();
     let mut comps: Vec<Vec<[i32; 3]>> = Vec::new();
@@ -727,6 +747,37 @@ mod tests {
                 o.label
             );
         }
+    }
+
+    #[test]
+    fn device_scene_labels_mark_structure() {
+        // ARKit calls the backpack's surfaces "door": then it is structure.
+        let f = fixture::desk(DeskOptions::furnished());
+        let mut s = Scene::from_source(f.splats_source, f.gravity).unwrap();
+        s.bake_voxels(VoxelizeParams::default()).unwrap();
+        let backpack = f.objects.iter().find(|o| o.label == "backpack").unwrap();
+        let inside = |p: [f32; 3]| {
+            (0..3).all(|k| backpack.bounds.min[k] <= p[k] && p[k] <= backpack.bounds.max[k])
+        };
+        let labels = crate::semantic::SemanticPoints {
+            points: s
+                .splats
+                .positions
+                .iter()
+                .filter(|p| inside(**p))
+                .map(|p| (*p, crate::semantic::DOOR))
+                .collect(),
+        };
+        let found = |sem: Option<&crate::semantic::SemanticPoints>| {
+            let mut t = s.clone();
+            t.segment_objects_with(&SegmentParams::default(), sem)
+                .unwrap();
+            t.objects
+                .iter()
+                .any(|o| iou(&o.bounds.into(), &backpack.bounds) > 0.4)
+        };
+        assert!(found(None));
+        assert!(!found(Some(&labels)));
     }
 
     #[test]

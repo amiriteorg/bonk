@@ -134,7 +134,7 @@ impl Playground {
             // A whole recorded capture: drift-corrected globally, then fused.
             let (map, _) =
                 bonk_scene::refine::fuse_capture(&cap, FuseParams::default(), cap.settled_start());
-            let scene = scene_from_scan(map.to_splats(), cap.gravity, 0.02)?;
+            let scene = scene_from_scan(map.to_splats(), cap.gravity, 0.02, None)?;
             pg.views = cap
                 .frames
                 .iter()
@@ -629,6 +629,7 @@ fn scene_from_scan(
     splats: SplatCloud,
     gravity: GravityFrame,
     voxel_size: f32,
+    semantics: Option<&bonk_scene::semantic::SemanticPoints>,
 ) -> Result<Scene, JsError> {
     if splats.is_empty() {
         return Err(JsError::new(
@@ -648,7 +649,7 @@ fn scene_from_scan(
     }
     // Loose things become objects (socks, mugs…), not floor.
     scene
-        .segment_objects(&bonk_scene::segment::SegmentParams::default())
+        .segment_objects_with(&bonk_scene::segment::SegmentParams::default(), semantics)
         .map_err(err)?;
     bonk_material::estimate_all(&mut scene);
     Ok(scene)
@@ -662,6 +663,7 @@ pub struct Scanner {
     record: Option<Capture>,
     imu_samples: u32,
     views: Vec<View>,
+    semantics: Option<bonk_scene::semantic::SemanticPoints>,
 }
 
 #[wasm_bindgen]
@@ -681,7 +683,17 @@ impl Scanner {
             record: record.then(|| Capture::gravity_aligned(device, 0)),
             imu_samples: 0,
             views: Vec::new(),
+            semantics: None,
         }
+    }
+
+    /// The device's scene labels (`.semantic` bytes from Bonk Scan: ARKit's
+    /// classified mesh), used as a prior when the twin is segmented on finish.
+    pub fn set_semantics(&mut self, bytes: &[u8]) -> Result<u32, JsError> {
+        let s = bonk_scene::semantic::SemanticPoints::read(bytes).map_err(|e| JsError::new(&e))?;
+        let n = s.points.len() as u32;
+        self.semantics = Some(s);
+        Ok(n)
     }
 
     /// Fuse one frame. `pose`: camera-to-world column-major 4×4 (camera looks −Z, +Y up);
@@ -816,7 +828,12 @@ impl Scanner {
             },
         )
         .map_err(|e| JsError::new(&e))?;
-        let scene = scene_from_scan(self.map.to_splats(), gravity, voxel_size.clamp(0.01, 0.1))?;
+        let scene = scene_from_scan(
+            self.map.to_splats(),
+            gravity,
+            voxel_size.clamp(0.01, 0.1),
+            self.semantics.as_ref(),
+        )?;
         let mut pg = Playground::empty();
         pg.voxel_size = voxel_size;
         pg.scene = Some(scene);

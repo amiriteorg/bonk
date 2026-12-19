@@ -16,7 +16,7 @@ mkdir -p "$DEST"
 LIST=$(mktemp)
 xcrun devicectl device info files --device "$DEV" --domain-type appDataContainer \
   --domain-identifier science.bonk.scan --subdirectory Documents/Captures 2>/dev/null > "$LIST" || true
-FILES=$(grep -oE '[^ ]+\.(bonkcap|bonk)' "$LIST" | sort -u || true)
+FILES=$(grep -oE '[^ ]+\.(bonkcap|bonk|semantic)' "$LIST" | sort -u || true)
 rm -f "$LIST"
 [ -n "$FILES" ] || { echo "no scans in Bonk Scan's Documents/Captures yet"; exit 0; }
 for f in $FILES; do
