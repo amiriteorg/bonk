@@ -46,6 +46,12 @@ pub struct Frame {
     pub color_width: u32,
     pub color_height: u32,
     pub timestamp: f64,
+    /// Camera exposure offset (EV) from the device's auto-exposure target:
+    /// −2 = this frame came out 2 stops darker than metered. 0 = unknown.
+    pub exposure_offset: f32,
+    /// False for frames recorded while tracking was limited (diagnostics
+    /// only: their poses are not trusted, so fusion skips them).
+    pub tracking_ok: bool,
 }
 
 impl Frame {
@@ -119,6 +125,18 @@ pub struct FrameMeta {
     pub color_height: u32,
     pub offset: u64,
     pub length: u64,
+    /// Per-frame diagnostics written by Bonk Scan (unknown fields ignored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<FrameExtra>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FrameExtra {
+    /// "normal", or why tracking was limited ("limited:excessiveMotion", …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_offset: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +205,10 @@ impl Capture {
                 color_height: f.color_height,
                 offset: payload.len() as u64,
                 length: bytes.len() as u64,
+                extra: (f.exposure_offset != 0.0 || !f.tracking_ok).then(|| FrameExtra {
+                    tracking: Some(if f.tracking_ok { "normal" } else { "limited" }.into()),
+                    exposure_offset: (f.exposure_offset != 0.0).then_some(f.exposure_offset),
+                }),
             });
             payload.extend_from_slice(&bytes);
         }
@@ -262,6 +284,17 @@ impl Capture {
                 color_width: cw,
                 color_height: ch,
                 timestamp: fm.timestamp,
+                exposure_offset: fm
+                    .extra
+                    .as_ref()
+                    .and_then(|e| e.exposure_offset)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0),
+                tracking_ok: fm
+                    .extra
+                    .as_ref()
+                    .and_then(|e| e.tracking.as_deref())
+                    .is_none_or(|t| t == "normal"),
             });
         }
         Ok(Capture {

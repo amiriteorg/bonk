@@ -11,7 +11,10 @@ struct CoverageTiles: @unchecked Sendable {
 }
 
 /// Live "what have I scanned" overlay: one small translucent square per surface tile, coloured by
-/// quality (red / amber / green). All tiles of one quality bucket share ONE `LowLevelMesh`, so the
+/// quality (red / amber / green). Good surface is only a faint green tint and every square is
+/// drawn smaller than its tile, so the room stays visible and the eye goes to red and amber: the
+/// places that still need a pass. (At 0.45 opacity, edge-to-edge, real scans became a wall of
+/// overlapping squares that hid the room.) All tiles of one quality bucket share ONE `LowLevelMesh`, so the
 /// overlay is three draw calls however many tiles there are (tens of thousands stay smooth).
 /// Geometry is built off the main thread; the main actor only copies it into the mesh buffers.
 @MainActor
@@ -20,7 +23,10 @@ final class CoverageOverlay {
     nonisolated static let stride = 7
     /// Tiles float this far above the surface along their normal (metres), so they don't z-fight it.
     nonisolated static let lift: Float = 0.002
-    nonisolated static let opacity: Float = 0.45
+    /// Per bucket (poor, fair, good).
+    nonisolated static let opacities: [Float] = [0.55, 0.32, 0.14]
+    /// Squares cover this share of their tile's side, leaving a gap that shows the room.
+    nonisolated static let fill: Float = 0.62
     /// q below these bounds -> red, amber; otherwise green.
     nonisolated static let bucketBounds: (Float, Float) = (0.34, 0.67)
     nonisolated static let colours: [UIColor] = [
@@ -54,10 +60,10 @@ final class CoverageOverlay {
     }
 
     init(in arView: ARView) {
-        for colour in Self.colours {
+        for (colour, opacity) in zip(Self.colours, Self.opacities) {
             var material = UnlitMaterial(applyPostProcessToneMap: false)
             material.color = .init(tint: colour)
-            material.blending = .transparent(opacity: .init(floatLiteral: Self.opacity))
+            material.blending = .transparent(opacity: .init(floatLiteral: opacity))
             material.faceCulling = .none
             // Translucent and coplanar-ish: don't let tiles hide each other in the depth buffer.
             material.writesDepth = false
@@ -165,7 +171,7 @@ final class CoverageOverlay {
     nonisolated static func build(tile: Float, tiles: CoverageTiles) -> Geometry {
         let numbers = tiles.numbers
         let count = numbers.count / stride
-        let half = (tile.isFinite && tile > 0 ? tile : 0.03) / 2
+        let half = (tile.isFinite && tile > 0 ? tile : 0.03) / 2 * fill
         var g = Geometry()
         for b in 0..<3 { g.positions[b].reserveCapacity(count * 12 / 2) }
         func put(_ c: SIMD3<Float>, _ b: Int) {

@@ -19,7 +19,7 @@ const $ = (id) => document.getElementById(id);
 const CELL = 0.006;
 /** Coverage tiles for the phone's AR overlay. */
 const TILE = 0.03;
-const MAX_TILES = 20000;
+const MAX_TILES = 40000;
 
 function scanSession(ctx, device) {
   const scanner = new Scanner(device, CELL, false);
@@ -29,13 +29,20 @@ function scanSession(ctx, device) {
   let previewGap = 400;
   let pose = null;
   let quality = null;
+  let done = false;
   return {
     showQuality: false,
+    /** False once finished: frames still in flight are dropped (the scanner is freed). */
+    get live() {
+      return !done;
+    },
     add(id, meta, depth, confidence, rgb) {
+      if (done) return;
       scanner.add_frame(
         id, meta.width, meta.height,
         new Float32Array(meta.intrinsics), new Float32Array(meta.pose),
         depth, confidence, rgb, meta.colorWidth ?? 0, meta.colorHeight ?? 0, meta.timestamp ?? 0,
+        meta.exposureOffset ?? 0,
       );
       pose = meta.pose;
       quality = null;
@@ -43,6 +50,7 @@ function scanSession(ctx, device) {
     },
     /** Show the growing surfel cloud (throttled), coloured or by quality. */
     preview(force = false) {
+      if (done) return false;
       const now = performance.now();
       if (!force && now - lastPreview < previewGap) return false;
       const words = this.showQuality ? scanner.preview_quality_buffer() : scanner.preview_buffer();
@@ -73,6 +81,7 @@ function scanSession(ctx, device) {
     },
     surfels: () => scanner.surfel_count(),
     finish() {
+      done = true;
       const pg = scanner.finish(0.02);
       scanner.free();
       return pg;
@@ -184,6 +193,8 @@ export async function replay(url, ctx) {
   ctx.renderer.setArrow(null);
   for (let i = 0; i < reader.len(); i++) {
     const meta = JSON.parse(reader.meta_json(i));
+    // Frames recorded while tracking was limited are diagnostics, not geometry.
+    if (meta.trackingOk === false) continue;
     session.add(i, meta, reader.depth(i), reader.confidence(i), reader.rgb(i));
     if (session.preview(i === 0)) showHud(session.quality());
     ctx.hint(`Fusing LiDAR frame <b>${i + 1}/${reader.len()}</b>`);
@@ -231,6 +242,7 @@ export function startNative(ctx) {
     if (refreshTimer) return;
     refreshTimer = setTimeout(() => {
       refreshTimer = 0;
+      if (!session.live) return;
       session.preview();
       post({ type: 'stats', surfels: session.surfels(), frames: session.frames });
       sendCoverage();
@@ -238,7 +250,9 @@ export function startNative(ctx) {
   };
   window.bonkNative = {
     async frame(id, meta) {
+      const s = session;
       try {
+        if (!s.live) return;
         const res = await fetch(`bonk://app/__frame/${id}`);
         const buf = await res.arrayBuffer();
         const n = meta.width * meta.height;
@@ -248,7 +262,9 @@ export function startNative(ctx) {
         const confidence = meta.hasConfidence ? new Uint8Array(buf, o, n) : new Uint8Array(0);
         if (meta.hasConfidence) o += n;
         const rgb = new Uint8Array(buf, o, cn * 3);
-        session.add(id, meta, depth, confidence, rgb);
+        // Finish may have run while this frame was being fetched.
+        if (!s.live) return;
+        s.add(id, meta, depth, confidence, rgb);
         // Free the phone's slot before any drawing, so it can send the next keyframe.
         post({ type: 'frameDone', id });
         id = -1;
@@ -261,6 +277,7 @@ export function startNative(ctx) {
     },
     /** `name`: file stem shared with the phone's raw capture (Captures/<name>.bonkcap). */
     finish(name) {
+      if (!session.live) return;
       try {
         clearTimeout(refreshTimer);
         refreshTimer = 0;
@@ -284,10 +301,12 @@ export function startNative(ctx) {
     /** 'pip': a small 3D card over the camera (just the view); 'full': the playground. */
     setLayout(layout) {
       document.body.classList.toggle('pip', layout === 'pip');
-      ctx.renderer.resize();
+      // The native view animates to its new size; re-fit once it has settled.
+      for (const t of [0, 400, 900]) setTimeout(() => ctx.renderer.resize(), t);
     },
     /** Preview colours while scanning: 'color' or 'quality'. */
     setPreview(mode) {
+      if (!session.live) return;
       session.showQuality = mode === 'quality';
       session.preview(true);
     },

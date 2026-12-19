@@ -1,3 +1,4 @@
+import AVFoundation
 import ARKit
 import RealityKit
 import SwiftUI
@@ -254,6 +255,7 @@ final class ScanModel {
         let mesh = ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
         if mesh { config.sceneReconstruction = .mesh }
         arView.session.run(config, options: reset ? [.resetTracking, .removeExistingAnchors] : [])
+        Self.setExposureBias(phase == .scanning ? Self.scanExposureBias : 0)
         // Real surfaces hide virtual bodies behind them in "Play in AR". Not while scanning: the
         // coverage tiles sit 2 mm above the surfaces and the coarse reconstruction mesh would hide them.
         if mesh && phase == .finished {
@@ -262,6 +264,23 @@ final class ScanModel {
             arView.environment.sceneUnderstanding.options.remove(.occlusion)
         }
         UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    /// Real indoor scans came out ~2 EV under (median exposure offset −2.3 EV with the shutter
+    /// pinned at 1/60 s): dark colour, and dark frames had 5–10× more low-confidence depth.
+    /// While scanning, ask the camera for one stop more (it raises gain; the shutter stays).
+    static let scanExposureBias: Float = 1.0
+
+    static func setExposureBias(_ ev: Float) {
+        guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else { return }
+        do {
+            try device.lockForConfiguration()
+            let bias = min(max(ev, device.minExposureTargetBias), device.maxExposureTargetBias)
+            device.setExposureTargetBias(bias, completionHandler: nil)
+            device.unlockForConfiguration()
+        } catch {
+            print("Bonk Scan: exposure bias not set: \(error)")
+        }
     }
 
     /// Scanning needs scene depth for the keyframes and nothing else. Play needs people segmentation
@@ -275,6 +294,10 @@ final class ScanModel {
             if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
                 semantics.insert(.smoothedSceneDepth)
             }
+            // People walking through the room are masked out of the depth (see FrameCapture),
+            // when the device can segment people while it measures depth.
+            let withPeople = semantics.union(.personSegmentation)
+            if ARWorldTrackingConfiguration.supportsFrameSemantics(withPeople) { semantics = withPeople }
             return semantics
         case .finished:
             return ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentationWithDepth)

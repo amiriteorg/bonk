@@ -652,6 +652,8 @@ pub fn render_rgbd(
         color_width: width * s,
         color_height: height * s,
         timestamp: 0.0,
+        exposure_offset: 0.0,
+        tracking_ok: true,
     }
 }
 

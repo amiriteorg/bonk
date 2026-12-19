@@ -50,6 +50,8 @@ struct FrameMeta: Encodable {
     let pose: [Float]
     let timestamp: Double
     let hasConfidence: Bool
+    /// ARKit exposure offset (EV from the auto-exposure target); fusion undoes it.
+    let exposureOffset: Float
 }
 
 /// ARSession delegate: picks keyframes and packs them for the web side.
@@ -90,7 +92,37 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func reset() {
-        queue.async { self.lastPose = nil; self.lastTime = -.infinity }
+        queue.async {
+            self.lastPose = nil; self.lastTime = -.infinity
+            self.stableSince = nil; self.warmedUp = false
+        }
+    }
+
+    /// Frames taken while tracking is limited are recorded (marked, never fused) so a capture
+    /// shows when and why tracking struggled. At most one per `minInterval`.
+    private func recordLimited(_ frame: ARFrame) {
+        guard recorder.isRecording, warmedUp, frame.timestamp - recLastTime >= Self.minInterval,
+              let depth = frame.smoothedSceneDepth ?? frame.sceneDepth,
+              let packed = Self.pack(frame, depth: depth) else { return }
+        recLastTime = frame.timestamp
+        let reason: String
+        switch frame.camera.trackingState {
+        case .limited(.excessiveMotion): reason = "limited:excessiveMotion"
+        case .limited(.insufficientFeatures): reason = "limited:insufficientFeatures"
+        case .limited(.initializing): reason = "limited:initializing"
+        case .limited(.relocalizing): reason = "limited:relocalizing"
+        case .limited: reason = "limited"
+        case .notAvailable: reason = "notAvailable"
+        case .normal: reason = "normal"
+        }
+        recorder.append(packed: packed.bytes, meta: packed.meta, extra: .init(
+            tracking: reason,
+            depth_kind: frame.smoothedSceneDepth != nil ? "smoothed" : "raw",
+            ambient_lux: frame.lightEstimate.map { Float($0.ambientIntensity) },
+            color_temperature_k: frame.lightEstimate.map { Float($0.ambientColorTemperature) },
+            exposure_s: frame.camera.exposureDuration,
+            exposure_offset: frame.camera.exposureOffset,
+            fused: false))
     }
 
     /// Starts (or restarts) recording the raw capture.
@@ -118,9 +150,30 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     // MARK: ARSessionDelegate (called on `queue`)
 
+    /// Tracking must have been normal, with the world map at least extending, for this long
+    /// before keyframes count. On real scans ARKit reported "normal" while the first 3 s of
+    /// poses slid 1.35 m and then snapped back: those frames smeared the start of the twin.
+    static let warmup: TimeInterval = 1.5
+    private var stableSince: TimeInterval?
+    private var warmedUp = false
+
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let camera = frame.camera
-        guard case .normal = camera.trackingState else { return }
+        let mapping = frame.worldMappingStatus
+        guard case .normal = camera.trackingState else {
+            stableSince = nil
+            recordLimited(frame)
+            return
+        }
+        if !warmedUp {
+            guard mapping == .extending || mapping == .mapped else { stableSince = nil; return }
+            let since = stableSince ?? frame.timestamp
+            stableSince = since
+            guard frame.timestamp - since >= Self.warmup else { return }
+            warmedUp = true
+            let onTracking = self.onTracking
+            DispatchQueue.main.async { MainActor.assumeIsolated { onTracking("Tracking", true) } }
+        }
         func due(_ last: simd_float4x4?, _ t: TimeInterval) -> Bool {
             frame.timestamp - t >= Self.minInterval
                 && (last.map { Self.moved(from: $0, to: camera.transform) } ?? true)
@@ -157,7 +210,8 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
     }
 
     func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
-        let (text, ok) = Self.describe(camera.trackingState)
+        var (text, ok) = Self.describe(camera.trackingState)
+        if ok && !warmedUp { (text, ok) = ("Getting ready — look around slowly", false) }
         let onTracking = self.onTracking
         DispatchQueue.main.async { MainActor.assumeIsolated { onTracking(text, ok) } }
     }
@@ -221,6 +275,13 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
             return downsampleRGB(frame.capturedImage, width: cw, height: ch, into: base + rgbOffset)
         }
         guard ok else { return nil }
+        // People move: whoever walks through the scan would be fused as a ghost. ARKit's person
+        // segmentation (when running) marks them; their depth becomes "no measurement".
+        if let seg = frame.segmentationBuffer {
+            bytes.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress { maskPeople(seg, depth: base.assumingMemoryBound(to: Float.self), width: w, height: h) }
+            }
+        }
 
         let camera = frame.camera
         let k = camera.intrinsics
@@ -234,8 +295,27 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
             intrinsics: [k.columns.0.x * sx, k.columns.1.y * sy, k.columns.2.x * sx, k.columns.2.y * sy],
             pose: pose,
             timestamp: frame.timestamp,
-            hasConfidence: hasConfidence)
+            hasConfidence: hasConfidence,
+            exposureOffset: camera.exposureOffset)
         return (bytes: bytes, meta: meta)
+    }
+
+    /// Zeroes depth wherever the segmentation buffer (any resolution) marks a person.
+    static func maskPeople(_ seg: CVPixelBuffer, depth: UnsafeMutablePointer<Float>, width w: Int, height h: Int) {
+        guard CVPixelBufferGetPixelFormatType(seg) == kCVPixelFormatType_OneComponent8 else { return }
+        CVPixelBufferLockBaseAddress(seg, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(seg, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(seg) else { return }
+        let sw = CVPixelBufferGetWidth(seg), sh = CVPixelBufferGetHeight(seg)
+        let stride = CVPixelBufferGetBytesPerRow(seg)
+        let px = base.assumingMemoryBound(to: UInt8.self)
+        for v in 0..<h {
+            let sv = min(sh - 1, v * sh / h)
+            for u in 0..<w {
+                let su = min(sw - 1, u * sw / w)
+                if px[sv * stride + su] != 0 { depth[v * w + u] = 0 }
+            }
+        }
     }
 
     /// `colorScale`× the depth size, capped at the camera image size; both even. Depth and

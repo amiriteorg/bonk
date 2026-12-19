@@ -29,7 +29,10 @@ pub struct SegmentParams {
     pub min_plane_area: f32,
     /// Largest movable object (any bounding-box side), metres.
     pub max_extent: f32,
-    /// Smallest object, in voxels.
+    /// Lowest object top above its plane, metres.
+    pub min_height: f32,
+    /// Smallest object, in voxels (6 × 2 cm voxels ≈ a stacked pair of
+    /// dice; smaller blobs on real scans were noise: 2–5 g "balls").
     pub min_voxels: usize,
 }
 
@@ -38,7 +41,8 @@ impl Default for SegmentParams {
         Self {
             min_plane_area: 0.12,
             max_extent: 0.8,
-            min_voxels: 3,
+            min_voxels: 6,
+            min_height: 0.012,
         }
     }
 }
@@ -50,6 +54,10 @@ pub struct SupportPlane {
     /// Measured surface height (metres, from the splats lying on it).
     pub height: f32,
     pub area: f32,
+    /// Seen from below (a ceiling, the underside of a sloped roof): fused
+    /// surfels carry the side they were seen from, and nothing rests on these.
+    #[serde(default)]
+    pub faces_down: bool,
 }
 
 /// What the geometry suggests an object is. A real classifier or the user
@@ -188,12 +196,13 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
                 layer: y,
                 height: grid.center_of([0, y, 0])[1] + 0.5 * vs,
                 area: region.len() as f32 * vs * vs,
+                faces_down: false,
             });
         }
     }
 
     // Measured plane heights from the splats that lie flat on them.
-    let mut sums = vec![(0.0f64, 0usize); planes.len()];
+    let mut sums = vec![(0.0f64, 0usize, 0.0f64); planes.len()];
     for i in 0..splats.len() {
         let k = grid.key_of(splats.positions[i]);
         if let Some(&pid) = plane_of.get(&k)
@@ -202,11 +211,14 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
         {
             sums[pid].0 += splats.positions[i][1] as f64;
             sums[pid].1 += 1;
+            sums[pid].2 += normal_y(splats, i) as f64;
         }
     }
-    for (pl, (s, n)) in planes.iter_mut().zip(&sums) {
+    for (pl, (s, n, ny)) in planes.iter_mut().zip(&sums) {
         if *n > 0 {
             pl.height = (*s / *n as f64) as f32;
+            // Unsigned splats (trained 3DGS) average to ~0 and stay supports.
+            pl.faces_down = *ny / (*n as f64) < -0.5;
         }
     }
 
@@ -291,6 +303,9 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
                 .find_map(|&d| plane_of.get(&add(k, d)).copied())
         });
         let Some(support) = support else { continue };
+        if planes[support].faces_down {
+            continue;
+        }
         object_of_comp.insert(ci, objects.len());
         objects.push(Segment {
             voxels: members.clone(),
@@ -331,7 +346,11 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
             objects[oi].bounds.grow(splats.positions[i]);
         }
     }
-    objects.retain(|o| !o.splats.is_empty());
+    // A blob that barely rises off its plane is a cable, a seam or a noisy
+    // patch of floor, not a thing to pick up (socks stand ≥ 2 cm).
+    objects.retain(|o| {
+        !o.splats.is_empty() && o.bounds.max[1] - planes[o.support].height > p.min_height
+    });
     for o in &mut objects {
         let noise = surface_noise(o, &planes, splats, vs, |k| {
             plane_of.get(&grid.key_of(k)).copied()
@@ -342,6 +361,21 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
 }
 
 /// Splat lies flat (thin axis vertical).
+/// Signed vertical component of a splat's thin axis: fused surfels point it
+/// at the side they were seen from (+ = seen from above).
+fn normal_y(s: &SplatCloud, i: usize) -> f32 {
+    let ls = s.log_scales[i];
+    let thin = if ls[0] <= ls[1] && ls[0] <= ls[2] {
+        0
+    } else if ls[1] <= ls[2] {
+        1
+    } else {
+        2
+    };
+    let m = crate::math::quat_to_mat3(crate::math::quat_normalize(s.rotations[i]));
+    m[1][thin]
+}
+
 fn flat(s: &SplatCloud, i: usize) -> bool {
     let ls = s.log_scales[i];
     let thin = if ls[0] <= ls[1] && ls[0] <= ls[2] {

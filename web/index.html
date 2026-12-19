@@ -89,6 +89,8 @@
   /* Picture-in-picture inside Bonk Scan's camera view: just the 3D. */
   body.pip #hud, body.pip #hint, body.pip #compass, body.pip #glabel, body.pip #scanHud, body.pip #error { display: none !important; }
   body.native #scanHud { display: none !important; }
+  /* Bonk Scan draws its restart / 3D / AR controls over the bottom of the page. */
+  @media (max-width: 760px) { body.native #hud { bottom: calc(84px + env(safe-area-inset-bottom)); } }
   /* Live scan HUD (replays in the browser; the phone app draws its own). */
   #scanHud { top: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 12px; align-items: center;
     padding: 10px 14px; min-width: 300px; }

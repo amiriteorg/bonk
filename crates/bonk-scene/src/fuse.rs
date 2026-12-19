@@ -14,6 +14,14 @@
 //!   observation distance and its best viewing angle. From those come a 0–1
 //!   quality, the achieved detail (mm) and scanning hints.
 //!
+//! - **Drift correction.** Phone tracking drifts: on real scans, walls came
+//!   back doubled 6–16° and 8–9 cm apart on a second pass. Before a frame is
+//!   fused, its depth is aligned to the map built so far (point-to-plane ICP
+//!   over yaw + horizontal translation; gravity and height are trusted). Frames whose
+//!   tracking was limited are skipped; sudden pose jumps get a wider search.
+//! - **Exposure.** Each frame's colour is normalised by the camera's exposure
+//!   offset, and a dark scan is lifted to a viewable level as a whole.
+//!
 //! These are **surfel splats**, not optimised 3DGS (ADR-0005). They are
 //! metric and immediate; trained splats can replace the render layer later.
 
@@ -79,6 +87,13 @@ pub struct FuseParams {
     /// Colour averaging weight = view weight^sharpness (1 = plain average;
     /// higher favours the closest, most head-on view).
     pub color_sharpness: f32,
+    /// Align each frame to the map before fusing it (drift correction).
+    #[serde(default = "yes")]
+    pub align: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for FuseParams {
@@ -93,6 +108,7 @@ impl Default for FuseParams {
             min_observations: 2,
             stride: 1,
             color_sharpness: 2.0,
+            align: true,
         }
     }
 }
@@ -126,6 +142,10 @@ struct Cell {
     best_footprint: f32,
     /// Most head-on observation (cos of view angle).
     best_cos: f32,
+    /// Distinct frames that hit this cell, and the last one (1-based).
+    frames: u16,
+    first_frame: u32,
+    last_frame: u32,
 }
 
 impl Default for Cell {
@@ -140,6 +160,9 @@ impl Default for Cell {
             best_depth: f32::MAX,
             best_footprint: f32::MAX,
             best_cos: 0.0,
+            frames: 0,
+            first_frame: 0,
+            last_frame: 0,
         }
     }
 }
@@ -151,6 +174,48 @@ pub struct FuseStats {
     pub pixels_used: u64,
     pub pixels_rejected: u64,
     pub cells: usize,
+    /// Frames whose pose was corrected by alignment to the map.
+    pub aligned: u32,
+    /// Sudden pose jumps (tracking snapped) seen between frames.
+    pub jumps: u32,
+    /// Frames skipped because tracking was limited when they were taken.
+    pub skipped: u32,
+    /// Frames left out because they disagreed with the corrected pose.
+    pub held: u32,
+    /// Current drift correction: yaw (degrees) and translation (m).
+    pub correction_yaw_deg: f32,
+    pub correction_m: f32,
+}
+
+/// Drift correction applied on top of the tracker's pose: rotation about
+/// gravity (+Y) by `yaw`, then translation `t`, in the world frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Correction {
+    pub yaw: f32,
+    pub t: Vec3,
+}
+
+impl Correction {
+    fn rot(&self, v: Vec3) -> Vec3 {
+        let (s, c) = self.yaw.sin_cos();
+        [c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2]]
+    }
+
+    fn point(&self, p: Vec3) -> Vec3 {
+        add(self.rot(p), self.t)
+    }
+
+    /// Corrected camera-to-world pose (column-major 4×4).
+    pub fn apply(&self, pose: &[f32; 16]) -> [f32; 16] {
+        let mut out = *pose;
+        for col in 0..3 {
+            let v = self.rot([pose[col * 4], pose[col * 4 + 1], pose[col * 4 + 2]]);
+            out[col * 4..col * 4 + 3].copy_from_slice(&v);
+        }
+        let e = self.point([pose[12], pose[13], pose[14]]);
+        out[12..15].copy_from_slice(&e);
+        out
+    }
 }
 
 /// What the scanner shows while you scan.
@@ -187,13 +252,135 @@ pub struct SurfelMap {
     cells: CellMap<Key, Cell>,
     stats: FuseStats,
     recent: VecDeque<FrameSummary>,
+    correction: Correction,
+    /// Recent alignment estimates waiting for agreement (see `consider`).
+    pending: VecDeque<(u32, Correction)>,
+    /// Tracker (uncorrected) eye and time of the previous frame, for jump detection.
+    last_raw: Option<(f64, Vec3)>,
 }
 
-fn quality_of(c: &Cell, p: &FuseParams) -> f32 {
+/// Distances (m) for the quality score: full credit up to `Q_NEAR`, none past
+/// `Q_FAR`. Real phone scans sit around 1.1 m median range (0.5–2.1 m p10–p90).
+const Q_NEAR: f32 = 1.2;
+const Q_FAR: f32 = 3.0;
+
+fn quality_of(c: &Cell, _p: &FuseParams) -> f32 {
     let q_obs = 1.0 - (-(c.count as f32) / 4.0).exp();
-    let q_dist = ((p.mid - c.best_depth) / (p.mid - 0.6)).clamp(0.0, 1.0);
+    let q_dist = ((Q_FAR - c.best_depth) / (Q_FAR - Q_NEAR)).clamp(0.0, 1.0);
     let q_ang = ((c.best_cos - 0.2) / 0.6).clamp(0.0, 1.0);
     q_obs * (0.35 + 0.65 * q_dist) * (0.5 + 0.5 * q_ang)
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Byte → sRGB 0–1 with an under-exposed frame lifted to the camera's own
+/// target (−2 EV → ×4 in linear light, at most). Frames at or over target
+/// are left alone: Bonk Scan asks for +1 EV on purpose.
+fn exposure_lut(offset_ev: f32) -> [f32; 256] {
+    let gain = 2f32.powf(-offset_ev).clamp(1.0, 4.0);
+    std::array::from_fn(|b| {
+        let c = b as f32 / 255.0;
+        if (gain - 1.0).abs() < 1e-3 {
+            c
+        } else {
+            linear_to_srgb((srgb_to_linear(c) * gain).min(1.0))
+        }
+    })
+}
+
+/// Gain (linear light) that lifts a dark scan as a whole: ≤ 3×, never
+/// clipping the brightest 3 %. 1 for scans that are already well exposed.
+fn level_gain(colors: impl Iterator<Item = Vec3>) -> f32 {
+    let mut luma: Vec<f32> = colors
+        .map(|c| srgb_to_linear(0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]))
+        .collect();
+    if luma.is_empty() {
+        return 1.0;
+    }
+    luma.sort_by(f32::total_cmp);
+    let p50 = luma[luma.len() / 2].max(1e-4);
+    let p97 = luma[luma.len() * 97 / 100].max(1e-4);
+    let gain = (0.16 / p50).min(0.95 / p97).min(3.0);
+    if gain < 1.25 { 1.0 } else { gain }
+}
+
+/// A frame whose own alignment is this far (m) from the pose it would be
+/// fused at is left out rather than doubling a surface.
+const HOLD_OFF: f32 = 0.03;
+
+/// Smallest pose change (m, yaw via `LEVER`) alignment is allowed to make.
+const ALIGN_DEADBAND: f32 = 0.012;
+
+/// A map surfel must have been seen in this many frames to anchor alignment.
+const MIN_ALIGN_FRAMES: u16 = 3;
+/// …and have existed for this many frames: the anchor is the established
+/// map, not what the last (possibly drifting) frames just added.
+const ALIGN_MIN_AGE: u32 = 6;
+
+/// Metres per radian of yaw in the alignment's normal equations (a typical
+/// distance from the world origin to what is being scanned).
+const LEVER: f32 = 1.5;
+
+/// Eigenvalues and unit eigenvectors of a symmetric 4×4 matrix (cyclic Jacobi).
+fn eig4(mut a: [[f64; 4]; 4]) -> ([f64; 4], [[f64; 4]; 4]) {
+    let mut v = [[0.0f64; 4]; 4];
+    for (i, row) in v.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    for _ in 0..30 {
+        let off: f64 = (0..4)
+            .flat_map(|i| (0..4).filter(move |&j| j != i).map(move |j| (i, j)))
+            .map(|(i, j)| a[i][j] * a[i][j])
+            .sum();
+        if off < 1e-20 {
+            break;
+        }
+        for p in 0..3 {
+            for q in p + 1..4 {
+                if a[p][q].abs() < 1e-30 {
+                    continue;
+                }
+                let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let t = if theta == 0.0 { 1.0 } else { t };
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                for k in 0..4 {
+                    let (akp, akq) = (a[k][p], a[k][q]);
+                    a[k][p] = c * akp - s * akq;
+                    a[k][q] = s * akp + c * akq;
+                }
+                for k in 0..4 {
+                    let (apk, aqk) = (a[p][k], a[q][k]);
+                    a[p][k] = c * apk - s * aqk;
+                    a[q][k] = s * apk + c * aqk;
+                }
+                for row in v.iter_mut() {
+                    let (vp, vq) = (row[p], row[q]);
+                    row[p] = c * vp - s * vq;
+                    row[q] = s * vp + c * vq;
+                }
+            }
+        }
+    }
+    // Columns of `v` are the eigenvectors; return them as rows.
+    let vals = [a[0][0], a[1][1], a[2][2], a[3][3]];
+    let vecs = std::array::from_fn(|k| std::array::from_fn(|i| v[i][k]));
+    (vals, vecs)
 }
 
 /// Red → amber → green for 0 → 0.5 → 1.
@@ -215,12 +402,22 @@ impl SurfelMap {
             cells: CellMap::default(),
             stats: FuseStats::default(),
             recent: VecDeque::new(),
+            correction: Correction::default(),
+            pending: VecDeque::new(),
+            last_raw: None,
         }
+    }
+
+    /// The drift correction currently applied to incoming poses.
+    pub fn correction(&self) -> Correction {
+        self.correction
     }
 
     pub fn stats(&self) -> FuseStats {
         FuseStats {
             cells: self.cells.len(),
+            correction_yaw_deg: self.correction.yaw.to_degrees(),
+            correction_m: length(self.correction.t),
             ..self.stats
         }
     }
@@ -246,6 +443,51 @@ impl SurfelMap {
     /// Fuse one frame. Returns the number of samples used.
     pub fn integrate(&mut self, f: &Frame) -> Result<u64, String> {
         f.validate()?;
+        if !f.tracking_ok {
+            self.stats.skipped += 1;
+            return Ok(0);
+        }
+        // Pose: the tracker's, corrected for drift by aligning this frame's
+        // depth to the map so far.
+        let raw_eye = f.eye();
+        let jumped = self.last_raw.is_some_and(|(t, e)| {
+            let dt = (f.timestamp - t).max(1e-3) as f32;
+            let d = length(sub(raw_eye, e));
+            // People scan at ~0.1–0.3 m/s; a tracker snap moves metres per second.
+            d > 0.12 && d / dt > 2.5 && dt < 2.0
+        });
+        if jumped {
+            self.stats.jumps += 1;
+        }
+        self.last_raw = Some((f.timestamp, raw_eye));
+        let corrected;
+        let f = if self.params.align {
+            let estimate = self.align(f, jumped);
+            self.consider(estimate, jumped);
+            // This frame clearly disagrees with the pose we would fuse it at
+            // (the correction is still catching up): fusing it would add a
+            // doubled surface, so leave it out.
+            if let Some(e) = estimate {
+                let off = length(sub(e.t, self.correction.t))
+                    .max((e.yaw - self.correction.yaw).abs() * LEVER);
+                if off > HOLD_OFF {
+                    self.stats.held += 1;
+                    self.stats.frames += 1;
+                    return Ok(0);
+                }
+            }
+            if self.correction == Correction::default() {
+                f
+            } else {
+                corrected = Frame {
+                    pose: self.correction.apply(&f.pose),
+                    ..f.clone()
+                };
+                &corrected
+            }
+        } else {
+            f
+        };
         let p = self.params;
         let (w, h) = (f.width as i64, f.height as i64);
         let k = f.intrinsics;
@@ -300,6 +542,10 @@ impl SurfelMap {
                 m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
             ]
         };
+        let frame_no = self.stats.frames + 1;
+        // Exposure: undo this frame's offset from the auto-exposure target so
+        // views of one surface agree (in linear light; at most ±2 stops).
+        let lut = exposure_lut(f.exposure_offset);
         // 2. Every colour pixel → sub-pixel depth by bilinear interpolation.
         let (cw, ch) = (f.color_width as i64, f.color_height as i64);
         let (sx, sy) = (cw as f32 / w as f32, ch as f32 / h as f32);
@@ -370,7 +616,7 @@ impl SurfelMap {
                         }
                     }
                     let n = (bw * bh) as f32 * 255.0;
-                    acc.map(|c| c as f32 / n)
+                    acc.map(|c| lut[((c as f32 / (n / 255.0)).round() as usize).min(255)])
                 };
                 let weight = cos / (d * d).max(0.04);
                 let level = p.level_for(d);
@@ -390,6 +636,13 @@ impl SurfelMap {
                 c.color_w += wc;
                 c.weight += weight;
                 c.count += 1;
+                if c.last_frame != frame_no {
+                    if c.frames == 0 {
+                        c.first_frame = frame_no;
+                    }
+                    c.last_frame = frame_no;
+                    c.frames = c.frames.saturating_add(1);
+                }
                 if d < c.best_depth {
                     c.best_depth = d;
                     c.best_footprint = footprint;
@@ -416,6 +669,252 @@ impl SurfelMap {
             self.recent.pop_front();
         }
         Ok(used)
+    }
+
+    /// Align a frame to the map: point-to-plane ICP over yaw (about gravity)
+    /// and translation, starting from the current correction. Returns the new
+    /// correction, or `None` (keep the old one) when the frame does not
+    /// overlap the map well enough to trust the result.
+    fn align(&self, f: &Frame, jumped: bool) -> Option<Correction> {
+        if self.cells.len() < 3000 {
+            return None;
+        }
+        let (w, h) = (f.width as i64, f.height as i64);
+        let rot = |v: Vec3| {
+            let m = &f.pose;
+            [
+                m[0] * v[0] + m[4] * v[1] + m[8] * v[2],
+                m[1] * v[0] + m[5] * v[1] + m[9] * v[2],
+                m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
+            ]
+        };
+        // ~3000 well-measured samples with normals, in the tracker's world frame.
+        let mut samples: Vec<(Vec3, Vec3, f32)> = Vec::with_capacity(3200);
+        let step = 4;
+        for v in (step..h - step).step_by(step as usize) {
+            for u in (step..w - step).step_by(step as usize) {
+                let i = (v * w + u) as usize;
+                if f.confidence.as_ref().is_some_and(|c| c[i] < 2) {
+                    continue;
+                }
+                let Some(d) = self.valid_depth(f, u, v).filter(|&d| d < 3.0) else {
+                    continue;
+                };
+                let nb = [(u - 1, v), (u + 1, v), (u, v - 1), (u, v + 1)]
+                    .map(|(x, y)| self.valid_depth(f, x, y));
+                if nb
+                    .iter()
+                    .any(|q| q.is_none_or(|dn| (dn - d).abs() > 0.03 * d + 0.01))
+                {
+                    continue;
+                }
+                let [l, r, t, b] = nb.map(|q| q.unwrap_or(d));
+                let px = sub(
+                    f.unproject((u + 1) as f32, v as f32, r),
+                    f.unproject((u - 1) as f32, v as f32, l),
+                );
+                let py = sub(
+                    f.unproject(u as f32, (v + 1) as f32, b),
+                    f.unproject(u as f32, (v - 1) as f32, t),
+                );
+                let mut nrm = cross(px, py);
+                if length(nrm) < 1e-12 {
+                    continue;
+                }
+                nrm = normalize(nrm);
+                let pc = f.unproject(u as f32, v as f32, d);
+                if dot(nrm, pc) > 0.0 {
+                    nrm = scale(nrm, -1.0);
+                }
+                if dot(nrm, normalize(scale(pc, -1.0))) < 0.3 {
+                    continue;
+                }
+                samples.push((f.to_world(pc), rot(nrm), d));
+            }
+        }
+        if samples.len() < 200 {
+            return None;
+        }
+        let gates: &[f32] = if jumped {
+            &[0.30, 0.18, 0.10, 0.06, 0.04, 0.025, 0.02]
+        } else {
+            &[0.10, 0.06, 0.04, 0.03, 0.025, 0.02, 0.02, 0.02]
+        };
+        let mut c = self.correction;
+        let mut last = (0usize, 0.0f32);
+        for &gate in gates {
+            let (s, co) = c.yaw.sin_cos();
+            let mut hm = [[0.0f64; 4]; 4];
+            let mut g = [0.0f64; 4];
+            let (mut inliers, mut sse) = (0usize, 0.0f32);
+            for &(q, n0, d) in &samples {
+                let pt = c.point(q);
+                let n = c.rot(n0);
+                let Some((cp, nc)) = self.nearest_surface(pt, n, gate) else {
+                    continue;
+                };
+                let r = dot(nc, sub(pt, cp));
+                // Huber: full weight within 1 cm (plus range noise), then 1/|r|.
+                let delta = 0.01 + 0.004 * d;
+                let wgt = if r.abs() < delta {
+                    1.0
+                } else {
+                    delta / r.abs()
+                };
+                let dq = [-s * q[0] + co * q[2], 0.0, -co * q[0] - s * q[2]];
+                // Yaw is scaled by a lever arm so the unknowns are all in metres.
+                // Height is not solved for: the tracker's vertical is held by
+                // gravity and the floor, the real scans' doubling was all yaw and
+                // horizontal slide, and a free height let noise lift the floor.
+                let j = [dot(nc, dq) / LEVER, nc[0], 0.0, nc[2]].map(|v| v as f64);
+                for a in 0..4 {
+                    for b in 0..4 {
+                        hm[a][b] += (wgt as f64) * j[a] * j[b];
+                    }
+                    g[a] += (wgt * r) as f64 * j[a];
+                }
+                inliers += 1;
+                sse += r * r;
+            }
+            if inliers < 100 {
+                return None;
+            }
+            // Only move along directions the view actually constrains: with
+            // just the floor and one wall in view, sliding along the wall is
+            // unobservable, and solving for it anyway lets noise walk the
+            // pose (seen: a 4 cm jump on a clean synthetic scan).
+            let (vals, vecs) = eig4(hm);
+            let top = vals.iter().copied().fold(0.0f64, f64::max);
+            let mut dx = [0.0f64; 4];
+            for k in 0..4 {
+                if vals[k] < 0.005 * top || vals[k] <= 0.0 {
+                    continue;
+                }
+                let v = vecs[k];
+                let coef = -(0..4).map(|i| v[i] * g[i]).sum::<f64>() / vals[k];
+                for i in 0..4 {
+                    dx[i] += coef * v[i];
+                }
+            }
+            c.yaw += (dx[0] / LEVER as f64) as f32;
+            for i in 0..3 {
+                c.t[i] += dx[i + 1] as f32;
+            }
+            last = (inliers, (sse / inliers as f32).sqrt());
+            // Converged (sub-millimetre step) once the gate is tight.
+            if gate <= 0.03 && dx.iter().all(|v| v.abs() < 3e-4) {
+                break;
+            }
+        }
+        let (inliers, rms) = last;
+        let dyaw = (c.yaw - self.correction.yaw).abs();
+        let dt = length(sub(c.t, self.correction.t));
+        let (max_yaw, max_t) = if jumped {
+            (15f32.to_radians(), 0.40)
+        } else {
+            (6f32.to_radians(), 0.12)
+        };
+        (inliers * 3 >= samples.len() && rms < 0.015 && dyaw < max_yaw && dt < max_t).then_some(c)
+    }
+
+    /// Decide whether an alignment estimate moves the pose. One frame's
+    /// alignment is good to ~5 mm, with occasional 1–2 cm outliers; moving the
+    /// pose on every estimate lets that noise walk (on a clean synthetic scan:
+    /// 4 cm over 48 frames). So the pose follows the median of the recent
+    /// estimates, and only once that is beyond the deadband (at once after a
+    /// tracking jump).
+    fn consider(&mut self, estimate: Option<Correction>, jumped: bool) {
+        let dist = |a: &Correction, b: &Correction| {
+            length(sub(a.t, b.t)).max((a.yaw - b.yaw).abs() * LEVER)
+        };
+        let now = self.stats.frames;
+        // Estimates older than a few frames no longer describe the drift.
+        self.pending.retain(|(t, _)| now - t <= 8);
+        let Some(c) = estimate else {
+            return;
+        };
+        if jumped {
+            self.correction = c;
+            self.pending.clear();
+            self.stats.aligned += 1;
+            return;
+        }
+        // Within the deadband: no news (a floor-only view, say, cannot see yaw).
+        if dist(&c, &self.correction) <= ALIGN_DEADBAND {
+            return;
+        }
+        self.pending.push_back((now, c));
+        if self.pending.len() > 3 {
+            self.pending.pop_front();
+        }
+        if self.pending.len() < 2 {
+            return;
+        }
+        // Component-wise median of the recent estimates: one outlier can't move the pose.
+        let med = |get: &dyn Fn(&Correction) -> f32| {
+            let mut v: Vec<f32> = self.pending.iter().map(|(_, a)| get(a)).collect();
+            v.sort_by(f32::total_cmp);
+            if v.len() % 2 == 1 {
+                v[v.len() / 2]
+            } else {
+                0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2])
+            }
+        };
+        let m = Correction {
+            yaw: med(&|a| a.yaw),
+            t: [med(&|a| a.t[0]), med(&|a| a.t[1]), med(&|a| a.t[2])],
+        };
+        if dist(&m, &self.correction) > ALIGN_DEADBAND {
+            self.correction = m;
+            self.stats.aligned += 1;
+        }
+    }
+
+    /// Closest map surface to `pt` along its normal `n` within `gate` metres:
+    /// (surfel centre, unit normal). Searches every grid level.
+    fn nearest_surface(&self, pt: Vec3, n: Vec3, gate: f32) -> Option<(Vec3, Vec3)> {
+        let now = self.stats.frames + 1;
+        let axis = (0..3)
+            .max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))
+            .unwrap_or(1);
+        let mut best: Option<(f32, Vec3, Vec3)> = None;
+        for level in 0..3u8 {
+            let cell = self.params.cell_at(level);
+            let base = pt.map(|c| (c / cell).floor() as i32);
+            // ±4 cells per level: wide gates are served by the coarser grids.
+            let reach = ((gate / cell).ceil() as i32).min(4);
+            for step in -reach..=reach {
+                let mut k = base;
+                k[axis] += step;
+                let Some(c) = self.cells.get(&(level, k)) else {
+                    continue;
+                };
+                // Only surfaces confirmed by several earlier frames: aligning to
+                // what the last frame or two just added lets small errors walk.
+                if c.frames < MIN_ALIGN_FRAMES
+                    || c.first_frame + ALIGN_MIN_AGE > now
+                    || length(c.normal) < 1e-9
+                {
+                    continue;
+                }
+                let nc = normalize(c.normal);
+                if dot(nc, n).abs() < 0.8 {
+                    continue;
+                }
+                let wi = 1.0 / c.weight as f64;
+                let cp = c.pos.map(|v| (v * wi) as f32);
+                let off = sub(pt, cp);
+                let r = dot(nc, off).abs();
+                let tangential = length(sub(off, scale(nc, dot(nc, off))));
+                if r > gate || tangential > 1.5 * cell {
+                    continue;
+                }
+                if best.is_none_or(|(br, _, _)| r < br) {
+                    best = Some((r, cp, nc));
+                }
+            }
+        }
+        best.map(|(_, cp, nc)| (cp, nc))
     }
 
     /// Key for a new sample. Depth noise lies along the surface normal, so a
@@ -506,7 +1005,21 @@ impl SurfelMap {
 
     /// Current surfels as splats (deterministic order).
     pub fn to_splats(&self) -> SplatCloud {
-        self.to_splats_with(|c| c.color.map(|v| (v / c.color_w.max(1e-12)).clamp(0.0, 1.0)))
+        let base = |c: &Cell| c.color.map(|v| (v / c.color_w.max(1e-12)).clamp(0.0, 1.0));
+        // Sampled: the median of every 7th surfel is plenty for a gain.
+        let gain = level_gain(
+            self.cells
+                .values()
+                .step_by(7)
+                .filter(|c| c.count >= 2)
+                .map(base),
+        );
+        if gain == 1.0 {
+            return self.to_splats_with(base);
+        }
+        self.to_splats_with(|c| {
+            base(c).map(|v| linear_to_srgb((srgb_to_linear(v) * gain).min(1.0)))
+        })
     }
 
     /// The same surfels coloured by quality (red = needs another pass, green = done).
@@ -614,6 +1127,9 @@ impl SurfelMap {
         if recent_depth > 1.8 {
             return "Move closer for more detail";
         }
+        if recent_depth > 0.0 && recent_depth < 0.35 {
+            return "Too close — hold the phone about 1 m from surfaces";
+        }
         if frames > 25 && good_pct < 50.0 {
             return "Sweep over the red areas again";
         }
@@ -709,6 +1225,119 @@ mod tests {
         let cap = fixture::scan(&truth.splats, 28, 1.0);
         let fused = fuse(&cap).to_splats();
         check_twin(&truth, fused, &cap);
+    }
+
+    fn on_surface(truth: &Scene, fused: &SplatCloud) -> f32 {
+        check_geometry(
+            fused,
+            &truth.voxels.as_ref().unwrap().grid,
+            &Thresholds {
+                min_coverage_strict: 0.0,
+                ..Default::default()
+            },
+        )
+        .coverage_strict
+    }
+
+    #[test]
+    fn alignment_undoes_tracker_drift() {
+        // What the real scans showed: a second pass over the same room comes
+        // back rotated 6° and shifted 9 cm (tracker drift or relocalisation),
+        // which doubles every wall unless the second pass is aligned to the first.
+        let truth = truth();
+        let first = fixture::scan(&truth.splats, 36, 1.0);
+        let mut second = fixture::scan(&truth.splats, 36, 1.0);
+        // The second pass walks back the other way, a minute later.
+        second.frames.reverse();
+        for (i, f) in second.frames.iter_mut().enumerate() {
+            let ramp = (i as f32 / 8.0).min(1.0);
+            let d = Correction {
+                yaw: (6.0 * ramp).to_radians(),
+                t: scale([0.07, 0.0, -0.055], ramp),
+            };
+            f.pose = d.apply(&f.pose);
+            f.timestamp = 60.0 + 0.5 * i as f64;
+        }
+        let mut cap = first;
+        cap.frames.extend(second.frames);
+        let fuse_with = |align: bool| {
+            let mut map = SurfelMap::new(FuseParams {
+                align,
+                ..Default::default()
+            });
+            for f in &cap.frames {
+                map.integrate(f).unwrap();
+            }
+            map
+        };
+        let raw = on_surface(&truth, &fuse_with(false).to_splats());
+        let map = fuse_with(true);
+        let aligned = on_surface(&truth, &map.to_splats());
+        let st = map.stats();
+        // The same two passes without drift: the best this metric gets with noise.
+        let best = {
+            let mut clean = fixture::scan(&truth.splats, 36, 1.0);
+            let mut back = fixture::scan(&truth.splats, 36, 1.0);
+            back.frames.reverse();
+            clean.frames.extend(back.frames);
+            on_surface(&truth, &fuse(&clean).to_splats())
+        };
+        assert!(
+            aligned > best - 0.02 && raw < best - 0.15,
+            "on-surface share: aligned {aligned:.3}, drifting {raw:.3}, no drift {best:.3}; {st:?}"
+        );
+        // The correction ends near the inverse of the injected drift.
+        assert!((st.correction_yaw_deg + 6.0).abs() < 1.5, "{st:?}");
+    }
+
+    #[test]
+    fn alignment_leaves_a_good_scan_alone() {
+        let truth = truth();
+        let cap = fixture::scan(&truth.splats, 48, 1.0);
+        let raw = {
+            let mut m = SurfelMap::new(FuseParams {
+                align: false,
+                ..Default::default()
+            });
+            for f in &cap.frames {
+                m.integrate(f).unwrap();
+            }
+            on_surface(&truth, &m.to_splats())
+        };
+        let map = fuse(&cap);
+        let st = map.stats();
+        let aligned = on_surface(&truth, &map.to_splats());
+        // Alignment noise stays inside one 2 cm voxel and costs nothing.
+        assert!(
+            st.correction_yaw_deg.abs() < 1.0 && st.correction_m < 0.025 && aligned > raw - 0.01,
+            "aligned {aligned:.3} vs {raw:.3}; {st:?}"
+        );
+        check_twin(&truth, map.to_splats(), &cap);
+    }
+
+    #[test]
+    fn limited_tracking_frames_are_skipped_and_exposure_is_normalised() {
+        let truth = truth();
+        let mut cap = fixture::scan(&truth.splats, 12, 0.0);
+        cap.frames[3].tracking_ok = false;
+        let map = fuse(&cap);
+        assert_eq!(map.stats().skipped, 1);
+        // −1 EV: the frame came out a stop dark; undoing it brightens in linear light.
+        let lut = exposure_lut(-1.0);
+        assert!((srgb_to_linear(lut[100]) / srgb_to_linear(100.0 / 255.0) - 2.0).abs() < 0.02);
+        assert_eq!(exposure_lut(0.0)[77], 77.0 / 255.0);
+        assert_eq!(exposure_lut(1.0)[77], 77.0 / 255.0);
+        // A dark scan is lifted as a whole; a normal one is left alone.
+        assert_eq!(level_gain([[0.5f32, 0.45, 0.4]; 10].into_iter()), 1.0);
+        let g = level_gain([[0.08f32, 0.07, 0.06]; 10].into_iter());
+        assert!(g > 2.0 && g <= 3.0, "{g}");
+        // The capture round trip keeps both.
+        let mut cap2 = fixture::scan(&truth.splats, 2, 0.0);
+        cap2.frames[0].tracking_ok = false;
+        cap2.frames[1].exposure_offset = -1.5;
+        let back = Capture::read(&cap2.write().unwrap()).unwrap();
+        assert!(!back.frames[0].tracking_ok && back.frames[1].tracking_ok);
+        assert_eq!(back.frames[1].exposure_offset, -1.5);
     }
 
     #[test]
@@ -876,6 +1505,8 @@ mod tests {
             color_width: 16,
             color_height: 16,
             timestamp: 0.0,
+            exposure_offset: 0.0,
+            tracking_ok: true,
         };
         assert_eq!(map.integrate(&f).unwrap(), 0);
         let bad = Frame {

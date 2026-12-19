@@ -699,6 +699,7 @@ impl Scanner {
         color_width: u32,
         color_height: u32,
         timestamp: f64,
+        exposure_offset: f32,
     ) -> Result<u32, JsError> {
         if intrinsics.len() != 4 || pose.len() != 16 {
             return Err(JsError::new(
@@ -727,6 +728,12 @@ impl Scanner {
                 color_height
             },
             timestamp,
+            exposure_offset: if exposure_offset.is_finite() {
+                exposure_offset
+            } else {
+                0.0
+            },
+            tracking_ok: true,
         };
         let used = self.map.integrate(&frame).map_err(|e| JsError::new(&e))?;
         self.imu_samples += 1;
@@ -851,6 +858,7 @@ impl CaptureReader {
                 "intrinsics": [f.intrinsics.fx, f.intrinsics.fy, f.intrinsics.cx, f.intrinsics.cy],
                 "pose": f.pose, "timestamp": f.timestamp, "hasConfidence": f.confidence.is_some(),
                 "colorWidth": f.color_width, "colorHeight": f.color_height,
+                "exposureOffset": f.exposure_offset, "trackingOk": f.tracking_ok,
             })
             .to_string()
         })

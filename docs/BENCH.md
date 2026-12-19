@@ -83,7 +83,7 @@ headroom**. It is unverified on a mid-range discrete GPU.
 
 | stage | result |
 |---|---|
-| RGB-D fusion (6 / 12 / 24 mm surfels by range, one bilinear depth sample per colour pixel) | 554 ms total, **11.5 ms per frame** → 185k surfels |
+| RGB-D fusion (6 / 12 / 24 mm surfels by range, one bilinear depth sample per colour pixel, drift alignment) | 1.5 s total, **32 ms per frame** (≈12 ms fusing, ≈20 ms aligning) → 185k surfels |
 | Voxel bake (2 cm) | 504 ms (includes SPZ quantisation of the surfels) |
 | Segmentation + materials | 82 ms → 8 objects (2 cloth socks, ball, shoe, keyboard, books, mug, monitor) |
 | Physics world (static field minus objects, hulls, cloth) | 5 ms |

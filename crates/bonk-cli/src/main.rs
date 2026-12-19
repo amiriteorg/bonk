@@ -99,6 +99,12 @@ enum Cmd {
         /// Keep loose things as part of the floor (skip object segmentation).
         #[arg(long)]
         no_segment: bool,
+        /// Drop the first N frames (e.g. a start where tracking had not settled).
+        #[arg(long, default_value_t = 0)]
+        skip_frames: usize,
+        /// Fuse at the tracker's poses as recorded (no drift correction).
+        #[arg(long)]
+        no_align: bool,
     },
     /// Record a synthetic LiDAR scan of the desk fixture as a .bonkcap (for demos and tests).
     ScanFixture {
@@ -338,15 +344,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
             cell,
             voxel_size,
             no_segment,
+            skip_frames,
+            no_align,
         } => {
             let cap = bonk_scene::capture::Capture::read(&read(&capture)?)?;
             let mut map = bonk_scene::fuse::SurfelMap::new(bonk_scene::fuse::FuseParams {
                 cell,
+                align: !no_align,
                 ..Default::default()
             });
-            for f in &cap.frames {
+            for f in cap.frames.iter().skip(skip_frames) {
                 map.integrate(f)?;
             }
+            let st = map.stats();
+            eprintln!(
+                "alignment: {} corrections, {} tracker jumps, {} frames held, {} skipped (limited tracking); final correction {:.2}° / {:.3} m",
+                st.aligned, st.jumps, st.held, st.skipped, st.correction_yaw_deg, st.correction_m
+            );
             let mut scene =
                 Scene::from_source(map.to_splats(), cap.gravity).map_err(|e| e.to_string())?;
             scene

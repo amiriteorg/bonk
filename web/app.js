@@ -736,7 +736,23 @@ let last = performance.now();
 let frames = 0, fpsT = last, statsT = last;
 const bench = { n: parseInt(params.get('bench') ?? '0', 10), samples: [], phys: [], start: 0 };
 
+/** One bad frame must never stop the loop (a frozen canvas looks like a crash). */
 function frame(now) {
+  requestAnimationFrame(frame);
+  try {
+    tick(now);
+  } catch (e) {
+    const msg = e?.message ?? String(e);
+    if (msg !== state.lastFrameError) {
+      state.lastFrameError = msg;
+      console.error(e);
+      showError(msg);
+      window.webkit?.messageHandlers?.bonk?.postMessage({ type: 'error', message: `frame: ${msg}` });
+    }
+  }
+}
+
+function tick(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
   const pg = state.pg;
@@ -788,7 +804,6 @@ function frame(now) {
     statsT = now;
   }
   if (bench.start && now - bench.start > 10000) finishBench();
-  requestAnimationFrame(frame);
 }
 
 function finishBench() {
