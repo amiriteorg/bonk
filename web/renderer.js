@@ -20,7 +20,17 @@ struct Camera {
   eye: vec4f,
   params: vec4f, // x: proxy depth bias (m), y: overlay alpha, z: floor height, w: grid radius (0 = off)
   inv_view_proj: mat4x4f,
+  style: vec4f, // x: 0 photo, 1 toon, 2 toy
 };
+
+// Game look: richer colour, flattened into a few bands, as cel shading does.
+fn stylize(c: vec3f) -> vec3f {
+  let l = dot(c, vec3f(0.299, 0.587, 0.114));
+  var s = clamp(mix(vec3f(l), c, 1.45), vec3f(0.0), vec3f(1.0));
+  // Lift the darks (scans of rooms are dim) before banding.
+  s = pow(s, vec3f(0.8));
+  return floor(s * 5.0 + 0.5) / 5.0;
+}
 @group(0) @binding(0) var<uniform> cam: Camera;
 
 fn quat_rotate(q: vec4f, v: vec3f) -> vec3f {
@@ -102,9 +112,15 @@ struct VOut {
 }
 
 @fragment fn fs(in: VOut) -> @location(0) vec4f {
-  let alpha = min(0.99, in.color.a * exp(-0.5 * dot(in.uv, in.uv)));
+  var alpha = min(0.99, in.color.a * exp(-0.5 * dot(in.uv, in.uv)));
+  var rgb = in.color.rgb;
+  if (cam.style.x > 0.5) {
+    // Toon: flat colour bands and a crisper disc edge.
+    rgb = stylize(rgb);
+    alpha = select(0.0, min(0.99, in.color.a), dot(in.uv, in.uv) < 4.0);
+  }
   if (alpha < 1.0 / 255.0) { discard; }
-  return vec4f(in.color.rgb * alpha, alpha);
+  return vec4f(rgb * alpha, alpha);
 }
 `;
 
@@ -157,6 +173,66 @@ fn grid_line(p: vec2f, step: f32, width: f32) -> f32 {
   }
   out.color = vec4f(c, 1.0);
   return out;
+}
+`;
+
+// Toy: the scan as chunky blocks, cel-lit, with dark edges. Each block rides
+// its bone (a scanned object's or a cloth particle's), like the splats do.
+const TOY_WGSL = CAMERA_WGSL + /* wgsl */ `
+struct Block { c: vec3f, half: f32, rgb: vec3f, bone: f32 };
+struct Bone { rest: vec4f, pos: vec4f, q: vec4f };
+@group(0) @binding(1) var<storage, read> blocks: array<Block>;
+@group(0) @binding(2) var<storage, read> bones: array<Bone>;
+
+struct VOut {
+  @builtin(position) pos: vec4f,
+  @location(0) normal: vec3f,
+  @location(1) color: vec3f,
+  @location(2) local: vec3f,
+  @location(3) world: vec3f,
+  @location(4) @interpolate(flat) loose: f32,
+};
+
+@vertex fn vs(@location(0) p: vec3f, @location(1) n: vec3f, @builtin(instance_index) ii: u32) -> VOut {
+  let b = blocks[ii];
+  var w = b.c + p * b.half * 0.98;
+  var nn = n;
+  let bi = u32(b.bone);
+  if (bi > 0u) {
+    let bone = bones[bi - 1u];
+    w = bone.pos.xyz + quat_rotate(bone.q, w - bone.rest.xyz);
+    nn = quat_rotate(bone.q, n);
+  }
+  var out: VOut;
+  out.pos = cam.proj * cam.view * vec4f(w, 1.0);
+  out.normal = nn;
+  // The room is calm clay; the things you can knock about keep their colour.
+  let c = stylize(b.rgb);
+  let loose = select(0.0, 1.0, bi > 0u);
+  out.color = mix(mix(c, vec3f(0.93, 0.90, 0.86), 0.45), c, loose);
+  out.local = p;
+  out.world = w;
+  out.loose = loose;
+  return out;
+}
+
+@fragment fn fs(in: VOut) -> @location(0) vec4f {
+  let n = normalize(in.normal);
+  let l = normalize(vec3f(0.45, 1.0, 0.3));
+  // Two-band key light, sky fill from above, warm bounce from below.
+  let d = max(dot(n, l), 0.0);
+  let band = select(0.55, 1.0, d > 0.35);
+  let sky = 0.25 + 0.15 * n.y;
+  var c = in.color * (0.45 * band + sky + 0.12);
+  // Dark edge where two of the local coordinates reach the cube's rim.
+  let a = abs(in.local);
+  let rim = a.x + a.y + a.z - max(a.x, max(a.y, a.z)) - min(a.x, min(a.y, a.z));
+  c = c * select(1.0, 0.62, rim > 0.86);
+  // Loose things glow Bonk-orange at their silhouette.
+  let v = normalize(cam.eye.xyz - in.world);
+  let fres = pow(1.0 - max(dot(n, v), 0.0), 2.5);
+  c = c + in.loose * fres * vec3f(1.0, 0.55, 0.12) * 0.55;
+  return vec4f(c, 1.0);
 }
 `;
 
@@ -414,6 +490,8 @@ export class Renderer {
     this.arrow = null;
     this.floorY = 0;
     this.gridRadius = 0;
+    this.style = 0; // 0 photo, 1 toon, 2 toy
+    this.blockCount = 0;
 
     this.camBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.instBuf = this.#storage(16 * 4 * 16);
@@ -421,6 +499,7 @@ export class Renderer {
     this.splatBuf = this.#storage(48);
     this.orderBuf = this.#storage(4);
     this.boneBuf = this.#storage(48);
+    this.blockBuf = this.#storage(32);
 
     this.meshes = {
       sphere: this.#mesh(sphereMesh()),
@@ -503,6 +582,15 @@ export class Renderer {
       depthStencil: depth(false, 'always'),
     });
 
+    const toy = d.createShaderModule({ code: TOY_WGSL });
+    this.toyPipe = d.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: toy, entryPoint: 'vs', buffers: vertexLayout },
+      fragment: { module: toy, entryPoint: 'fs', targets: [{ format: this.format }] },
+      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+      depthStencil: depth(true),
+    });
+
     const backdrop = d.createShaderModule({ code: BACKDROP_WGSL });
     this.backdropPipe = d.createRenderPipeline({
       layout: 'auto',
@@ -543,6 +631,14 @@ export class Renderer {
       ],
     });
     this.backdropBG = this.#bind(this.backdropPipe, null);
+    this.toyBG = this.device.createBindGroup({
+      layout: this.toyPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.camBuf } },
+        { binding: 1, resource: { buffer: this.blockBuf } },
+        { binding: 2, resource: { buffer: this.boneBuf } },
+      ],
+    });
     this.ballBG = this.#bind(this.ballPipe, this.instBuf);
     this.boxBG = this.#bind(this.boxPipe, this.instBuf);
     this.ballDepthBG = this.#bind(this.ballDepthPipe, this.instBuf);
@@ -609,6 +705,22 @@ export class Renderer {
     this.boxBuf = this.#storage(padded.byteLength);
     this.device.queue.writeBuffer(this.boxBuf, 0, padded);
     this.#rebindAll();
+  }
+
+  /** Look: 'photo' (splats as scanned), 'toon' (flat colour bands), 'toy' (blocks). */
+  setStyle(name) {
+    this.style = { photo: 0, toon: 1, toy: 2 }[name] ?? 0;
+  }
+
+  /** Toy blocks: Float32Array of [cx cy cz half r g b bone]* (see Playground::toy_blocks). */
+  setBlocks(f32) {
+    this.blockCount = f32.length / 8;
+    if (f32.byteLength > this.blockBuf.size) {
+      this.blockBuf.destroy();
+      this.blockBuf = this.#storage(f32.byteLength);
+      this.#rebindAll();
+    }
+    if (f32.byteLength) this.device.queue.writeBuffer(this.blockBuf, 0, f32);
   }
 
   /** Floor grid at height `y` (world, +Y up), fading out over `radius` metres; radius 0 hides it. */
@@ -678,6 +790,7 @@ export class Renderer {
     u.set([...camera.eye, 1], 36);
     u.set([1.5 * this.voxelSize, this.showVoxels ? 0.28 : 0, this.floorY, this.gridRadius], 40);
     u.set(invert(mul(proj, view)), 44);
+    u.set([this.style, 0, 0, 0], 60);
     this.device.queue.writeBuffer(this.camBuf, 0, u);
 
     const enc = this.device.createCommandEncoder();
@@ -700,7 +813,9 @@ export class Renderer {
     pass.setPipeline(this.backdropPipe);
     pass.setBindGroup(0, this.backdropBG);
     pass.draw(3);
-    if (this.boxCount) drawMesh(this.proxyPipe, this.proxyBG, this.meshes.box, this.boxCount);
+    const toy = this.style === 2 && this.blockCount > 0;
+    if (toy) drawMesh(this.toyPipe, this.toyBG, this.meshes.box, this.blockCount);
+    else if (this.boxCount) drawMesh(this.proxyPipe, this.proxyBG, this.meshes.box, this.boxCount);
     if (this.instanceCount) {
       drawMesh(this.ballPipe, this.ballBG, this.meshes.sphere, this.instanceCount);
       drawMesh(this.boxPipe, this.boxBG, this.meshes.box, this.instanceCount);
@@ -716,7 +831,7 @@ export class Renderer {
       drawMesh(this.cylDepthPipe, this.cylDepthBG, this.meshes.cylinder, this.instanceCount);
     }
     if (this.arrow) drawMesh(this.arrowDepthPipe, this.arrowDepthBG, this.meshes.arrow, 1);
-    if (this.splatCount) {
+    if (this.splatCount && !toy) {
       pass.setPipeline(this.splatPipe);
       pass.setBindGroup(0, this.splatBG);
       pass.draw(4, this.splatCount);

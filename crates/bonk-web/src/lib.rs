@@ -206,6 +206,91 @@ impl Playground {
         )
     }
 
+    /// The scan as toy blocks, for the stylised "Toy" look: one cube per
+    /// `cell`-sized cell the surfaces pass through, 8 floats each
+    /// `[cx cy cz half r g b bone]`. Colour is the mean of the cell's splats
+    /// (sRGB 0–1); `bone` (index + 1, 0 = static, as `splat_bones`) is the one
+    /// most of them ride on, so blocks of a sock or a mug move with it.
+    pub fn toy_blocks(&self, cell: f32) -> Vec<f32> {
+        let cell = cell.clamp(0.01, 0.2);
+        let s = self.splats();
+        let bones = self.physics.as_ref().map_or(&[][..], |p| p.splat_bones());
+        struct Acc {
+            rgb: [f32; 3],
+            n: u32,
+            votes: Vec<(u32, u32)>,
+        }
+        let mut cells: std::collections::HashMap<[i32; 3], Acc> = std::collections::HashMap::new();
+        for i in 0..s.len() {
+            if s.opacities[i] < 0.2 {
+                continue;
+            }
+            let p = s.positions[i];
+            let k = p.map(|v| (v / cell).floor() as i32);
+            let a = cells.entry(k).or_insert(Acc {
+                rgb: [0.0; 3],
+                n: 0,
+                votes: Vec::new(),
+            });
+            for (acc, c) in a.rgb.iter_mut().zip(s.rgb(i)) {
+                *acc += c;
+            }
+            a.n += 1;
+            let b = bones.get(i).copied().unwrap_or(0);
+            match a.votes.iter_mut().find(|v| v.0 == b) {
+                Some(v) => v.1 += 1,
+                None => a.votes.push((b, 1)),
+            }
+        }
+        // One colour and one owner per block; a lone stray splat makes none.
+        let solid: std::collections::HashMap<[i32; 3], ([f32; 3], u32)> = cells
+            .iter()
+            .filter(|(_, a)| a.n >= 2)
+            .map(|(k, a)| {
+                let bone = a.votes.iter().max_by_key(|v| v.1).map_or(0, |v| v.0);
+                (*k, (a.rgb.map(|c| c / a.n as f32), bone))
+            })
+            .collect();
+        let mut keys: Vec<[i32; 3]> = solid.keys().copied().collect();
+        keys.sort_unstable();
+        let mut out = Vec::with_capacity(keys.len() * 8);
+        for k in keys {
+            let (own, bone) = solid[&k];
+            // Clay, not camera noise: each block takes the mean colour of its
+            // neighbours that belong to the same thing, so a wall reads as one
+            // paint and a sock as one sock.
+            let mut sum = [0.0f32; 3];
+            let mut n = 0.0f32;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some((c, b)) = solid.get(&[k[0] + dx, k[1] + dy, k[2] + dz])
+                            && *b == bone
+                        {
+                            for (s, v) in sum.iter_mut().zip(c) {
+                                *s += v;
+                            }
+                            n += 1.0;
+                        }
+                    }
+                }
+            }
+            let rgb = [0, 1, 2].map(|j| 0.35 * own[j] + 0.65 * sum[j] / n);
+            let c = k.map(|v| (v as f32 + 0.5) * cell);
+            out.extend_from_slice(&[
+                c[0],
+                c[1],
+                c[2],
+                0.5 * cell,
+                rgb[0],
+                rgb[1],
+                rgb[2],
+                bone as f32,
+            ]);
+        }
+        out
+    }
+
     /// Per-splat bone index + 1 (0 = static), for the depth-sort worker.
     pub fn splat_bones(&self) -> Vec<u32> {
         self.physics

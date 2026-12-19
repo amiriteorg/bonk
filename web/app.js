@@ -92,6 +92,8 @@ function uploadScene(reframe) {
   state.selected = -1;
   renderRobots();
   renderer.setSplats(pg.splat_buffer());
+  state.blocksFor = null;
+  applyStyle();
   state.hasBones = pg.splat_bones().some((b) => b > 0);
   sorter.postMessage({ positions: pg.positions(), bones: state.hasBones ? pg.splat_bones() : null });
   if (state.hasBones) renderer.setBones(pg.bones());
@@ -586,6 +588,34 @@ function selectTool(t) {
 
 $('demo').onclick = keyboardDominoes;
 $('rain').onclick = () => rain(100);
+// Look: photo (as scanned), toon (flat colour bands) or the Bonk toy-block world.
+const BLOCK = 0.04;
+function applyStyle(name) {
+  if (name) {
+    state.style = name;
+    try {
+      localStorage.setItem('bonk.style', name);
+    } catch {
+      // Storage may be off; the choice just won't stick.
+    }
+  }
+  state.style ??= (() => {
+    try {
+      return localStorage.getItem('bonk.style');
+    } catch {
+      return null;
+    }
+  })() ?? 'photo';
+  renderer.setStyle(state.style);
+  // Blocks are built once per scene, on first use (they need the splats' bones).
+  if (state.style === 'toy' && state.pg && state.blocksFor !== state.pg) {
+    renderer.setBlocks(state.pg.toy_blocks(BLOCK));
+    state.blocksFor = state.pg;
+  }
+  document.querySelectorAll('#styles button').forEach((b) => b.classList.toggle('on', b.dataset.style === state.style));
+}
+document.querySelectorAll('#styles button').forEach((b) => b.addEventListener('click', () => applyStyle(b.dataset.style)));
+
 // Phones: the HUD is a bottom sheet, collapsed to the tool row until opened.
 $('sheetToggle').onclick = () => {
   const open = $('hud').classList.toggle('open');
