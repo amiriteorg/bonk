@@ -1,0 +1,7 @@
+/target
+/web/pkg
+/web/scenes
+*.bonk
+!fixtures/*.bonk
+.DS_Store
+node_modules

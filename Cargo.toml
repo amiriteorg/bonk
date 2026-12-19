@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/bonk-scene", "crates/bonk-material", "crates/bonk-physics", "crates/bonk-web", "crates/bonk-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/amiriteorg/bonk"
+rust-version = "1.99"
+
+[workspace.dependencies]
+bonk-scene = { path = "crates/bonk-scene" }
+bonk-material = { path = "crates/bonk-material" }
+bonk-physics = { path = "crates/bonk-physics" }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+ruzstd = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+rapier3d = { version = "0.36", default-features = false, features = ["std", "dim3", "f32"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+debug = 1
+
+[profile.wasm]
+inherits = "release"
+debug = 0
+opt-level = 3
+lto = true
+codegen-units = 1
+
+# Physics tests are minutes slower unoptimised; optimise dependencies even in dev/test.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+opt-level = 1

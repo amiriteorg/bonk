@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Build the playground into web/: the WASM host (web/pkg) and the default
+# scene (web/scenes/desk.bonk) from the committed fixture. Local only.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+need() { command -v "$1" >/dev/null || { echo "missing: $1 ($2)" >&2; exit 1; }; }
+need cargo "https://rustup.rs"
+need wasm-bindgen "cargo install wasm-bindgen-cli --version 0.2.130 --locked"
+rustup target list --installed 2>/dev/null | grep -q wasm32-unknown-unknown \
+  || rustup target add wasm32-unknown-unknown
+
+cargo build -p bonk-web --target wasm32-unknown-unknown --profile wasm
+wasm-bindgen --target web --no-typescript --out-dir web/pkg \
+  target/wasm32-unknown-unknown/wasm/bonk_web.wasm
+
+cargo build --release -p bonk-cli
+mkdir -p web/scenes
+./target/release/bonk import fixtures/desk.spz \
+  --gravity fixtures/desk.gravity.json \
+  --objects fixtures/desk.objects.json \
+  -o web/scenes/desk.bonk
+
+echo "built. serve with: ./target/release/bonk serve web   (http://127.0.0.1:8787)"

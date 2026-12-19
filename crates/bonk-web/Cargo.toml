@@ -1,0 +1,21 @@
+[package]
+name = "bonk-web"
+description = "Bonk WASM host: scene loading, gravity alignment, voxel baking and physics for the WebGPU playground."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bonk-scene.workspace = true
+bonk-material.workspace = true
+bonk-physics.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "=0.2.130"
+
+[lints]
+workspace = true

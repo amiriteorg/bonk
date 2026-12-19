@@ -1,0 +1,16 @@
+[package]
+name = "bonk-physics"
+description = "Bonk physics: Rapier rigid bodies against the scene voxel field, swept-sphere queries, demo spawners and benches."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bonk-scene.workspace = true
+bonk-material.workspace = true
+rapier3d.workspace = true
+
+[lints]
+workspace = true

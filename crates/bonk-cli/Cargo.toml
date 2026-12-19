@@ -1,0 +1,22 @@
+[package]
+name = "bonk-cli"
+description = "bonk: inspect, convert, check and bench Bonk scenes headlessly."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "bonk"
+path = "src/main.rs"
+
+[dependencies]
+bonk-scene.workspace = true
+bonk-material.workspace = true
+bonk-physics.workspace = true
+serde_json.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+
+[lints]
+workspace = true

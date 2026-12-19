@@ -1,0 +1,67 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy (native)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy (wasm32)
+        run: cargo clippy -p bonk-web --target wasm32-unknown-unknown -- -D warnings
+      - name: test
+        run: cargo test --workspace
+
+      - name: build CLI
+        run: cargo build --release -p bonk-cli
+      - name: "gate: no tunnelling, 50k swept passes at 30 m/s"
+        run: ./target/release/bonk bench tunnel --passes 50000
+      - name: "gate: 500 rigid bodies, p95 frame under 12 ms (native)"
+        run: ./target/release/bonk bench physics --bodies 500 --seconds 5 --gate-ms 12
+      - name: "gate: fixture imports with PlayCanvas voxels and registers"
+        run: |
+          ./target/release/bonk import fixtures/desk.spz --gravity fixtures/desk.gravity.json \
+            --objects fixtures/desk.objects.json --pc-voxels fixtures/desk.voxel.json -o /tmp/desk-pc.bonk
+          ./target/release/bonk check /tmp/desk-pc.bonk
+          ./target/release/bonk inspect /tmp/desk-pc.bonk
+      - name: bench report (informational)
+        run: |
+          ./target/release/bonk bench tunnel-rigid --bodies 600
+          ./target/release/bonk bench voxelize
+          ./target/release/bonk bench mass
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+      - name: build playground
+        run: ./scripts/build-web.sh
+      - name: syntax-check JS
+        run: for f in web/*.js; do node --check "$f"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: playground
+          path: web/

@@ -1,0 +1,212 @@
+//! # bonk-scene
+//!
+//! The Bonk scene container. One source of truth, derived twice
+//! (principle 4): a Gaussian splat cloud for rendering and a voxel occupancy
+//! field for collision, both in the same gravity-aligned world frame
+//! (metres, +Y up). The voxel field records a SHA-256 of the exact splat
+//! bytes it was derived from; a mismatch is refused as a data-loss bug.
+
+// Index loops over xyz read clearer than iterator chains in geometry code.
+#![allow(clippy::needless_range_loop)]
+
+pub mod bundle;
+pub mod fixture;
+pub mod gravity;
+pub mod math;
+pub mod object;
+pub mod ply;
+pub mod registration;
+pub mod splat;
+pub mod spz;
+pub mod voxel;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub use gravity::{GravityFrame, GravitySource};
+pub use object::{Estimate, MaterialSource, ObjectId, PhysicalMaterial, SceneObject};
+pub use splat::{Aabb, SplatCloud};
+pub use voxel::{VoxelGrid, VoxelizeParams};
+
+/// Where a voxel field came from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VoxelProvenance {
+    /// Baked by [`voxel::voxelize`] from this scene's splats.
+    Baked { params: VoxelizeParams },
+    /// Imported from another tool (e.g. PlayCanvas splat-transform `.voxel.json`).
+    Imported { tool: String, note: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoxelField {
+    pub grid: VoxelGrid,
+    pub provenance: VoxelProvenance,
+    /// SHA-256 (hex) of the SPZ encoding of the splats this field belongs to.
+    pub derived_from: String,
+}
+
+/// A complete scene in the world (gravity) frame.
+#[derive(Debug, Clone)]
+pub struct Scene {
+    /// Splats in the world frame (+Y up), already quantised to SPZ precision.
+    pub splats: SplatCloud,
+    pub gravity: GravityFrame,
+    pub voxels: Option<VoxelField>,
+    pub objects: Vec<SceneObject>,
+    pub materials: Vec<PhysicalMaterial>,
+    /// Optional per-splat object id (0 = background).
+    pub object_ids: Option<Vec<ObjectId>>,
+}
+
+#[derive(Debug)]
+pub enum SceneError {
+    Format(String),
+    /// The two representations disagree (stale voxels, drift, wrong frame).
+    Registration(String),
+}
+
+impl std::fmt::Display for SceneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SceneError::Format(m) => write!(f, "{m}"),
+            SceneError::Registration(m) => write!(f, "registration: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for SceneError {}
+
+impl From<spz::SpzError> for SceneError {
+    fn from(e: spz::SpzError) -> Self {
+        SceneError::Format(e.to_string())
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let d = Sha256::digest(bytes);
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// SPZ settings used for splats inside a bundle.
+pub const BUNDLE_SPZ: spz::WriteOptions = spz::WriteOptions {
+    version: 3,
+    fractional_bits: 12,
+};
+
+/// The canonical byte encoding of a splat cloud inside a bundle.
+pub fn encode_splats(splats: &SplatCloud) -> Result<Vec<u8>, SceneError> {
+    Ok(spz::write(splats, BUNDLE_SPZ)?)
+}
+
+impl Scene {
+    /// Build a scene from splats in their *source* frame plus a gravity frame.
+    /// Splats are rotated into the world frame and quantised to bundle precision.
+    pub fn from_source(mut splats: SplatCloud, gravity: GravityFrame) -> Result<Self, SceneError> {
+        splats.validate().map_err(SceneError::Format)?;
+        splats.transform(gravity.world_from_source(), [0.0; 3]);
+        let splats = spz::quantize(&splats, BUNDLE_SPZ)?;
+        Ok(Scene {
+            splats,
+            gravity,
+            voxels: None,
+            objects: Vec::new(),
+            materials: Vec::new(),
+            object_ids: None,
+        })
+    }
+
+    pub fn splat_digest(&self) -> Result<String, SceneError> {
+        Ok(sha256_hex(&encode_splats(&self.splats)?))
+    }
+
+    /// Bake (or re-bake) the collision field from the current splats.
+    pub fn bake_voxels(&mut self, params: VoxelizeParams) -> Result<(), SceneError> {
+        let grid = voxel::voxelize(&self.splats, &params);
+        self.voxels = Some(VoxelField {
+            grid,
+            provenance: VoxelProvenance::Baked { params },
+            derived_from: self.splat_digest()?,
+        });
+        Ok(())
+    }
+
+    /// Attach a voxel grid expressed in the *source* frame (e.g. from
+    /// splat-transform), resampling it into the world frame.
+    pub fn attach_source_voxels(
+        &mut self,
+        grid: &VoxelGrid,
+        provenance: VoxelProvenance,
+    ) -> Result<(), SceneError> {
+        let q = self.gravity.world_from_source();
+        let world = if q == math::QUAT_IDENTITY {
+            grid.clone()
+        } else {
+            grid.transformed(q, [0.0; 3], grid.voxel_size)
+        };
+        self.voxels = Some(VoxelField {
+            grid: world,
+            provenance,
+            derived_from: self.splat_digest()?,
+        });
+        Ok(())
+    }
+
+    /// Assign per-splat object ids from object bounds (a manual/bounds
+    /// segmentation stand-in until learned segmentation lands in Phase 3).
+    /// Smaller objects win where bounds overlap.
+    pub fn assign_object_ids_by_bounds(&mut self) {
+        let mut order: Vec<&SceneObject> = self.objects.iter().collect();
+        order.sort_by(|a, b| a.bounds.volume().total_cmp(&b.bounds.volume()));
+        let ids = self
+            .splats
+            .positions
+            .iter()
+            .map(|&p| {
+                order
+                    .iter()
+                    .find(|o| o.bounds.contains(p))
+                    .map_or(object::BACKGROUND, |o| o.id)
+            })
+            .collect();
+        self.object_ids = Some(ids);
+    }
+
+    pub fn stats(&self) -> SceneStats {
+        let b = self.splats.bounds();
+        SceneStats {
+            splat_count: self.splats.len(),
+            sh_degree: self.splats.sh_degree,
+            bounds_min: b.min,
+            bounds_max: b.max,
+            gravity_source: format!("{:?}", self.gravity.source),
+            gravity_down_in_source: self.gravity.down_in_source,
+            voxel_size: self.voxels.as_ref().map(|v| v.grid.voxel_size),
+            voxel_dims: self.voxels.as_ref().map(|v| v.grid.dims),
+            voxel_occupied: self.voxels.as_ref().map(|v| v.grid.count()),
+            voxel_provenance: self.voxels.as_ref().map(|v| v.provenance.clone()),
+            objects: self
+                .objects
+                .iter()
+                .map(|o| (o.id, o.label.clone()))
+                .collect(),
+            materials: self.materials.iter().map(|m| m.name.clone()).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SceneStats {
+    pub splat_count: usize,
+    pub sh_degree: u8,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub gravity_source: String,
+    pub gravity_down_in_source: [f32; 3],
+    pub voxel_size: Option<f32>,
+    pub voxel_dims: Option<[u32; 3]>,
+    pub voxel_occupied: Option<usize>,
+    pub voxel_provenance: Option<VoxelProvenance>,
+    pub objects: Vec<(ObjectId, String)>,
+    pub materials: Vec<String>,
+}

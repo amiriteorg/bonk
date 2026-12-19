@@ -1,0 +1,102 @@
+[
+  {
+    "id": 1,
+    "label": "desk",
+    "bounds": {
+      "min": [
+        -0.71,
+        0.7,
+        -0.81
+      ],
+      "max": [
+        0.71,
+        0.76,
+        -0.09
+      ]
+    },
+    "material": null,
+    "mass_kg": null,
+    "mass_override_kg": null,
+    "movable": false
+  },
+  {
+    "id": 2,
+    "label": "keyboard",
+    "bounds": {
+      "min": [
+        -0.23,
+        0.74,
+        -0.42999998
+      ],
+      "max": [
+        0.23,
+        0.78999996,
+        -0.27
+      ]
+    },
+    "material": null,
+    "mass_kg": null,
+    "mass_override_kg": null,
+    "movable": true
+  },
+  {
+    "id": 3,
+    "label": "mug",
+    "bounds": {
+      "min": [
+        0.34500003,
+        0.74,
+        -0.41500002
+      ],
+      "max": [
+        0.498,
+        0.86,
+        -0.305
+      ]
+    },
+    "material": null,
+    "mass_kg": null,
+    "mass_override_kg": null,
+    "movable": true
+  },
+  {
+    "id": 4,
+    "label": "books",
+    "bounds": {
+      "min": [
+        -0.56,
+        0.74,
+        -0.63
+      ],
+      "max": [
+        -0.3,
+        0.815,
+        -0.44
+      ]
+    },
+    "material": null,
+    "mass_kg": null,
+    "mass_override_kg": null,
+    "movable": true
+  },
+  {
+    "id": 5,
+    "label": "monitor",
+    "bounds": {
+      "min": [
+        -0.31,
+        0.74,
+        -0.73
+      ],
+      "max": [
+        0.31,
+        1.31,
+        -0.57
+      ]
+    },
+    "material": null,
+    "mass_kg": null,
+    "mass_override_kg": null,
+    "movable": false
+  }
+]
