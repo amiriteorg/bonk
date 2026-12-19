@@ -426,7 +426,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let m = o.effective_mass().map_or(String::new(), |m| {
                     format!(" {:.0} g ±{:.0}", m.mean * 1000.0, m.std * 1000.0)
                 });
-                eprintln!("  #{:<3} {:<8} {:?}{m}", o.id, o.label, o.bounds.min);
+                let (lo, hi) = (o.bounds.min, o.bounds.max);
+                let c = [0, 1, 2].map(|k| 0.5 * (lo[k] + hi[k]));
+                let size = [0, 1, 2].map(|k| ((hi[k] - lo[k]) * 100.0).round() as i32);
+                eprintln!(
+                    "  #{:<3} {:<8} centre [{:.2}, {:.2}, {:.2}] size {}×{}×{} cm, {} voxels{m}",
+                    o.id,
+                    o.label,
+                    c[0],
+                    c[1],
+                    c[2],
+                    size[0],
+                    size[1],
+                    size[2],
+                    o.voxels.len()
+                );
             }
         }
         Cmd::ScanFixture {

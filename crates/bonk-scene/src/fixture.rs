@@ -20,6 +20,9 @@ pub struct DeskOptions {
     pub spacing_scale: f32,
     /// Add floor clutter (two socks, a shoe, a ball) for segmentation tests.
     pub clutter: bool,
+    /// Add what the real scans had and the desk lacked: a bed with a duvet
+    /// lump on it, and a backpack leaning on the wall.
+    pub furnished: bool,
 }
 
 impl DeskOptions {
@@ -27,6 +30,7 @@ impl DeskOptions {
         Self {
             spacing_scale: 1.0,
             clutter: false,
+            furnished: false,
         }
     }
 
@@ -35,6 +39,7 @@ impl DeskOptions {
         Self {
             spacing_scale: 2.0,
             clutter: false,
+            furnished: false,
         }
     }
 
@@ -43,6 +48,15 @@ impl DeskOptions {
         Self {
             spacing_scale: 1.0,
             clutter: true,
+            furnished: false,
+        }
+    }
+
+    /// The messy room plus a bed (with a duvet lump) and a backpack against the wall.
+    pub fn furnished() -> Self {
+        Self {
+            furnished: true,
+            ..Self::cluttered()
         }
     }
 }
@@ -267,6 +281,31 @@ impl Gen {
     }
 
     /// Sphere surface (Fibonacci sampling).
+    /// A soft Gaussian bump `h·exp(−r²/2σ²)` rising out of the level surface
+    /// at height `c[1]` (a duvet lump on a bed): only the raised part.
+    fn bump(&mut self, c: Vec3, h: f32, sigma: f32, spacing: f32, col: Vec3) {
+        let s = spacing * self.spacing_scale;
+        let half = 3.0 * sigma;
+        let n = (2.0 * half / s).ceil() as i32;
+        for j in 0..n {
+            for i in 0..n {
+                let x = -half + (i as f32 + 0.5 + 0.3 * (self.rnd() - 0.5)) * s;
+                let z = -half + (j as f32 + 0.5 + 0.3 * (self.rnd() - 0.5)) * s;
+                let g = (-(x * x + z * z) / (2.0 * sigma * sigma)).exp();
+                let y = h * g;
+                if y < 0.004 {
+                    continue;
+                }
+                // Surface normal from the height gradient.
+                let (dx, dz) = (-x / (sigma * sigma) * y, -z / (sigma * sigma) * y);
+                let nrm = normalize([-dx, 1.0, -dz]);
+                let u = normalize(cross([0.0, 0.0, 1.0], nrm));
+                let v = cross(nrm, u);
+                self.splat([c[0] + x, c[1] + y, c[2] + z], u, v, 0.65 * s, col);
+            }
+        }
+    }
+
     fn sphere(&mut self, c: Vec3, r: f32, spacing: f32, color: &dyn Fn(Vec3) -> Vec3) {
         let s = spacing * self.spacing_scale;
         let n = ((4.0 * std::f32::consts::PI * r * r) / (s * s)).ceil() as usize;
@@ -554,6 +593,29 @@ pub fn desk(opts: DeskOptions) -> DeskFixture {
             }
         });
         clutter_objects.push(measured(&g, start_9, 9, "ball"));
+    }
+    if opts.furnished {
+        // A bed in the corner: its top is a support plane, like a desk.
+        let linen = [0.86, 0.85, 0.82];
+        g.boxy(
+            [-1.28, 0.0, 0.55],
+            [-0.78, 0.45, 1.25],
+            0.012,
+            true,
+            &|_, _, _| linen,
+        );
+        // A duvet lump on it: part of the bed, not a thing to pick up.
+        g.bump([-1.03, 0.45, 0.90], 0.07, 0.08, 0.01, [0.80, 0.80, 0.84]);
+        let start_10 = g.cloud.len();
+        // A backpack leaning on the back wall, on the floor.
+        g.boxy(
+            [0.95, 0.0, layout::WALL_Z + 0.004],
+            [1.25, 0.42, layout::WALL_Z + 0.20],
+            0.01,
+            true,
+            &|_, _, _| [0.12, 0.25, 0.18],
+        );
+        clutter_objects.push(measured(&g, start_10, 10, "backpack"));
     }
 
     let objects = vec![

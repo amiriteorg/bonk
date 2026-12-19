@@ -222,14 +222,14 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
         }
     }
 
-    // 2. Components of the non-plane voxels.
+    // 2. Components of the remaining voxels, after taking out big vertical
+    // surfaces (walls, wardrobe fronts): on real scans a backpack and a vacuum
+    // leaning on a wall joined the wall's component and were never found.
+    let structure = vertical_structure(splats, grid);
+    let free = |k: &[i32; 3]| !plane_of.contains_key(k) && !structure.contains(k);
     let mut comp_of: HashMap<[i32; 3], usize> = HashMap::new();
     let mut comps: Vec<Vec<[i32; 3]>> = Vec::new();
-    let mut keys: Vec<[i32; 3]> = occupied
-        .iter()
-        .copied()
-        .filter(|k| !plane_of.contains_key(k))
-        .collect();
+    let mut keys: Vec<[i32; 3]> = occupied.iter().copied().filter(|k| free(k)).collect();
     keys.sort_unstable();
     for seed in keys {
         if comp_of.contains_key(&seed) {
@@ -242,8 +242,7 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
         while let Some(k) = q.pop_front() {
             for d in N26 {
                 let n = add(k, d);
-                if occupied.contains(&n) && !plane_of.contains_key(&n) && !comp_of.contains_key(&n)
-                {
+                if occupied.contains(&n) && free(&n) && !comp_of.contains_key(&n) {
                     comp_of.insert(n, id);
                     members.push(n);
                     q.push_back(n);
@@ -303,6 +302,16 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
                 .find_map(|&d| plane_of.get(&add(k, d)).copied())
         });
         let Some(support) = support else { continue };
+        // Left over from a wall (its foot, a skirting board): almost every
+        // voxel touches the wall. A backpack leaning on it touches with its
+        // back only.
+        let on_wall = members
+            .iter()
+            .filter(|&&k| N26.iter().any(|&d| structure.contains(&add(k, d))))
+            .count();
+        if on_wall * 10 > members.len() * 6 {
+            continue;
+        }
         if planes[support].faces_down {
             continue;
         }
@@ -349,7 +358,9 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
     // A blob that barely rises off its plane is a cable, a seam or a noisy
     // patch of floor, not a thing to pick up (socks stand ≥ 2 cm).
     objects.retain(|o| {
-        !o.splats.is_empty() && o.bounds.max[1] - planes[o.support].height > p.min_height
+        !o.splats.is_empty()
+            && o.bounds.max[1] - planes[o.support].height > p.min_height
+            && !soft_lump(o, &planes, splats, vs)
     });
     for o in &mut objects {
         let noise = surface_noise(o, &planes, splats, vs, |k| {
@@ -361,6 +372,122 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
 }
 
 /// Splat lies flat (thin axis vertical).
+/// Voxels on big vertical surfaces: splats whose thin axis is horizontal,
+/// binned by facing (3°) and offset (3 cm); a plane counts when it covers
+/// ≥ 0.5 m² and spans ≥ 0.7 m of height (walls, wardrobe and door fronts —
+/// not a bed's side, a box or a backpack).
+fn vertical_structure(splats: &SplatCloud, grid: &VoxelGrid) -> HashSet<[i32; 3]> {
+    struct Bin {
+        keys: HashSet<[i32; 3]>,
+        lo: f32,
+        hi: f32,
+    }
+    let mut bins: HashMap<(i32, i32), Bin> = HashMap::new();
+    for i in 0..splats.len() {
+        if splats.opacities[i] < 0.05 {
+            continue;
+        }
+        let n = thin_axis(splats, i);
+        if n[1].abs() > 0.3 {
+            continue;
+        }
+        let l = (n[0] * n[0] + n[2] * n[2]).sqrt();
+        if l < 1e-6 {
+            continue;
+        }
+        let (mut hx, mut hz) = (n[0] / l, n[2] / l);
+        if hx < 0.0 || (hx == 0.0 && hz < 0.0) {
+            hx = -hx;
+            hz = -hz;
+        }
+        let p = splats.positions[i];
+        let angle = hz.atan2(hx).to_degrees();
+        let key = (
+            (angle / 3.0).floor() as i32,
+            ((hx * p[0] + hz * p[2]) / 0.03).floor() as i32,
+        );
+        let b = bins.entry(key).or_insert(Bin {
+            keys: HashSet::new(),
+            lo: f32::MAX,
+            hi: f32::MIN,
+        });
+        b.keys.insert(grid.key_of(p));
+        b.lo = b.lo.min(p[1]);
+        b.hi = b.hi.max(p[1]);
+    }
+    let vs = grid.voxel_size;
+    let mut out = HashSet::new();
+    for (&(a, o), b) in &bins {
+        // The bin itself must be a sizeable, tall surface; its neighbours
+        // (the same wall a few degrees or cm off) only add area. Summing them
+        // all made a desk's legs plus a monitor's screen into a "wall".
+        if b.hi - b.lo < 0.6 || b.keys.len() as f32 * vs * vs < 0.2 {
+            continue;
+        }
+        let mut cells: HashSet<[i32; 3]> = HashSet::new();
+        for da in -1..=1 {
+            for d_o in -1..=1 {
+                if let Some(nb) = bins.get(&(a + da, o + d_o)) {
+                    cells.extend(nb.keys.iter().copied());
+                }
+            }
+        }
+        if cells.len() as f32 * vs * vs >= 0.5 {
+            out.extend(b.keys.iter().copied());
+        }
+    }
+    out
+}
+
+/// A soft lump rising out of its support (a fold of duvet on a bed): wide,
+/// low, and its edges melt into the surface instead of standing up from it.
+/// A box, a backpack or a shoe has sides; a sock is too low to ask.
+fn soft_lump(o: &Segment, planes: &[SupportPlane], splats: &SplatCloud, vs: f32) -> bool {
+    let size = o.bounds.size();
+    let wide = size[0].max(size[2]);
+    let base = planes[o.support].height;
+    let peak = o.bounds.max[1] - base;
+    if !(0.03..0.3).contains(&peak) || wide < 0.2 {
+        return false;
+    }
+    let mut tops: HashMap<(i32, i32), f32> = HashMap::new();
+    for &i in &o.splats {
+        let p = splats.positions[i as usize];
+        let k = ((p[0] / vs).floor() as i32, (p[2] / vs).floor() as i32);
+        let t = tops.entry(k).or_insert(f32::MIN);
+        *t = t.max(p[1]);
+    }
+    let mut edge: Vec<f32> = tops
+        .iter()
+        .filter(|((x, z), _)| {
+            [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .iter()
+                .any(|(dx, dz)| !tops.contains_key(&(x + dx, z + dz)))
+        })
+        .map(|(_, &t)| t - base)
+        .collect();
+    if edge.len() < 6 {
+        return false;
+    }
+    edge.sort_by(f32::total_cmp);
+    edge[edge.len() / 2] < 0.3 * peak
+}
+
+/// A splat's thin axis (unit; its sign is the side it was seen from, for
+/// fused surfels, and arbitrary for trained splats).
+fn thin_axis(s: &SplatCloud, i: usize) -> [f32; 3] {
+    let ls = s.log_scales[i];
+    let thin = if ls[0] <= ls[1] && ls[0] <= ls[2] {
+        0
+    } else if ls[1] <= ls[2] {
+        1
+    } else {
+        2
+    };
+    let m = crate::math::quat_to_mat3(crate::math::quat_normalize(s.rotations[i]));
+    [m[0][thin], m[1][thin], m[2][thin]]
+}
+
 /// Signed vertical component of a splat's thin axis: fused surfels point it
 /// at the side they were seen from (+ = seen from above).
 fn normal_y(s: &SplatCloud, i: usize) -> f32 {
@@ -558,6 +685,48 @@ mod tests {
             "a flat keyboard is not fabric"
         );
         assert_eq!(by_label("books"), vec![Guess::Object]);
+    }
+
+    #[test]
+    fn things_against_walls_are_found_and_duvet_lumps_are_not_things() {
+        // The real scans: a backpack and a vacuum leaning on walls were never
+        // found (they joined the wall), and lumps of duvet on the bed were.
+        let f = fixture::desk(DeskOptions::furnished());
+        let mut s = Scene::from_source(f.splats_source, f.gravity).unwrap();
+        s.bake_voxels(VoxelizeParams::default()).unwrap();
+        let grid = &s.voxels.as_ref().unwrap().grid;
+        let seg = segment(&s.splats, grid, &SegmentParams::default());
+        let backpack = f.objects.iter().find(|o| o.label == "backpack").unwrap();
+        let hits = seg
+            .objects
+            .iter()
+            .filter(|g| iou(&g.bounds, &backpack.bounds) > 0.4)
+            .count();
+        assert_eq!(
+            hits,
+            1,
+            "backpack: {:?}",
+            seg.objects.iter().map(|o| o.bounds).collect::<Vec<_>>()
+        );
+        let lump = [-1.03, 0.48, 0.90];
+        assert!(
+            !seg.objects
+                .iter()
+                .any(|o| (0..3).all(|k| o.bounds.min[k] <= lump[k] && lump[k] <= o.bounds.max[k])),
+            "the duvet lump became an object"
+        );
+        // Everything on the floor is still found.
+        for o in f
+            .objects
+            .iter()
+            .filter(|o| o.movable && o.bounds.min[1] < 0.05)
+        {
+            assert!(
+                seg.objects.iter().any(|g| iou(&g.bounds, &o.bounds) > 0.25),
+                "{} lost",
+                o.label
+            );
+        }
     }
 
     #[test]
