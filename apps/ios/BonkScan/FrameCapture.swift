@@ -65,6 +65,16 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
     static let minTranslation: Float = 0.03                 // metres
     static let minRotationCos: Float = cos(3 * .pi / 180)   // 3 degrees
     static let minInterval: TimeInterval = 0.2              // seconds
+
+    /// Keyframe spacing for the phone's temperature: when it runs hot, take fewer keyframes
+    /// (each one is packed, compressed, written and fused) rather than let iOS throttle it.
+    static var interval: TimeInterval {
+        switch ProcessInfo.processInfo.thermalState {
+        case .serious: return 0.4
+        case .critical: return 0.8
+        default: return minInterval
+        }
+    }
     /// RGB is sent at this multiple of the depth resolution (256×192 depth -> 512×384 colour).
     static let colorScale = 2
 
@@ -180,7 +190,7 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
             DispatchQueue.main.async { MainActor.assumeIsolated { onTracking("Tracking", true) } }
         }
         func due(_ last: simd_float4x4?, _ t: TimeInterval) -> Bool {
-            frame.timestamp - t >= Self.minInterval
+            frame.timestamp - t >= Self.interval
                 && (last.map { Self.moved(from: $0, to: camera.transform) } ?? true)
         }
         let fuse = due(lastPose, lastTime) && store.hasRoom

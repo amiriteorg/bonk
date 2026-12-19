@@ -430,6 +430,13 @@ pub fn segment_with(
         if height > 0.25 && (height > 5.0 * wide || thin <= 2.0 * vs) {
             continue;
         }
+        // A standing sheet one or two voxels deep and taller than it is wide:
+        // a strip of wall or a furniture face the structure pass missed (they
+        // appear at the wall's foot when the cells are coarse). Loose things
+        // have depth.
+        if height > 0.1 && thin <= 2.0 * vs && height > wide {
+            continue;
+        }
         object_of_comp.insert(ci, objects.len());
         objects.push(Segment {
             voxels: members.clone(),

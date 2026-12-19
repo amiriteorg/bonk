@@ -1184,6 +1184,75 @@ impl SurfelMap {
         cloud
     }
 
+    /// A live preview, packed for the renderer (12 words per splat: position,
+    /// RGBA8, covariance xx xy xz, bone 0, yy yz zz, 0), at most about `max`
+    /// splats. Built straight from the cells: no sorted copy, no SplatCloud.
+    /// Building those for 2 million surfels every second (~150 bytes each)
+    /// is what ran the phone out of memory. When the map is bigger than
+    /// `max`, every n-th surfel is drawn, n× as large, so the room stays closed.
+    pub fn preview_words(&self, max: usize, quality: bool) -> Vec<u32> {
+        let p = self.params;
+        let ok = |c: &Cell| c.count >= p.min_observations;
+        let base = |c: &Cell| c.color.map(|v| (v / c.color_w.max(1e-12)).clamp(0.0, 1.0));
+        let gain = if quality {
+            1.0
+        } else {
+            level_gain(self.cells.values().step_by(7).filter(|c| ok(c)).map(base))
+        };
+        let step = self.cells.len().div_ceil(max.max(1)).max(1);
+        let grow = (step as f32).sqrt();
+        let mut out = Vec::with_capacity((self.cells.len() / step + 1) * 12);
+        for (i, ((level, _), c)) in self.cells.iter().enumerate() {
+            if i % step != 0 || !ok(c) || length(c.normal) < 1e-9 {
+                continue;
+            }
+            let wi = 1.0 / c.weight as f64;
+            let pos = c.pos.map(|v| (v * wi) as f32);
+            if *level > 0 {
+                // A finer surfel at this spot wins.
+                let covered = (0..*level).any(|fine| {
+                    let sz = p.cell_at(fine);
+                    let k = pos.map(|v| (v / sz).floor() as i32);
+                    self.cells.get(&(fine, k)).is_some_and(ok)
+                });
+                if covered {
+                    continue;
+                }
+            }
+            let n = normalize(c.normal);
+            let st = 0.7 * p.cell_at(*level) * grow;
+            let (t2, n2) = (st * st, 0.001f32 * 0.001);
+            // Σ = σt² (I − n nᵀ) + σn² n nᵀ
+            let cov = |a: usize, b: usize| {
+                let id = if a == b { 1.0 } else { 0.0 };
+                t2 * (id - n[a] * n[b]) + n2 * n[a] * n[b]
+            };
+            let rgb = if quality {
+                quality_color(quality_of(c, &p))
+            } else if gain == 1.0 {
+                base(c)
+            } else {
+                base(c).map(|v| linear_to_srgb((srgb_to_linear(v) * gain).min(1.0)))
+            };
+            let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+            let rgba = b(rgb[0]) | b(rgb[1]) << 8 | b(rgb[2]) << 16 | b(0.95) << 24;
+            out.extend_from_slice(&[pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits(), rgba]);
+            out.extend_from_slice(&[
+                cov(0, 0).to_bits(),
+                cov(0, 1).to_bits(),
+                cov(0, 2).to_bits(),
+                0,
+            ]);
+            out.extend_from_slice(&[
+                cov(1, 1).to_bits(),
+                cov(1, 2).to_bits(),
+                cov(2, 2).to_bits(),
+                0,
+            ]);
+        }
+        out
+    }
+
     /// Current surfels as splats (deterministic order).
     pub fn to_splats(&self) -> SplatCloud {
         let base = |c: &Cell| c.color.map(|v| (v / c.color_w.max(1e-12)).clamp(0.0, 1.0));

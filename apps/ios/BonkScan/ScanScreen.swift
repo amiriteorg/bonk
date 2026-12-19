@@ -27,6 +27,8 @@ final class ScanModel {
     var savedCapture: String?
     /// File stem of the current scan's .bonkcap and .bonk.
     @ObservationIgnored private var scanName = CaptureRecorder.newScanName()
+    /// The phone's temperature, when it matters ("Phone is warm — …").
+    var heat: String?
     /// Latest `stats` of a `{type:"coverage"}` message; nil until the web side sends one.
     var quality: ScanQuality?
     /// The coverage overlay in the camera view (scanning only).
@@ -94,6 +96,25 @@ final class ScanModel {
                 self.fusedFrames = stats.frames
             }
             if let tiles { self.coverage.update(tile: tile, tiles: tiles) }
+        }
+        updateCoverageVisibility()
+        NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.thermalChanged() }
+        }
+        thermalChanged()
+    }
+
+    /// Hot phone: fewer keyframes (FrameCapture), no coverage overlay, and a word to the user.
+    private func thermalChanged() {
+        switch ProcessInfo.processInfo.thermalState {
+        case .serious:
+            heat = "Phone is warm — scanning slower to cool down"
+        case .critical:
+            heat = "Phone is hot — finish soon; the raw scan is kept"
+        default:
+            heat = nil
         }
         updateCoverageVisibility()
     }
@@ -227,7 +248,8 @@ final class ScanModel {
     }
 
     private func updateCoverageVisibility() {
-        coverage.isVisible = showCoverage && phase == .scanning
+        let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+        coverage.isVisible = showCoverage && phase == .scanning && !hot
     }
 
     private func applyAR(_ instances: [Float]) {
@@ -261,8 +283,9 @@ final class ScanModel {
     private func runSession(reset: Bool) {
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
-        // Environment probes: RealityKit lights and reflects the AR bodies with the real room.
-        config.environmentTexturing = .automatic
+        // Environment probes light and reflect the AR bodies with the real room: only needed to
+        // play. While scanning they are GPU work the scan doesn't use (and heat).
+        config.environmentTexturing = phase == .finished ? .automatic : .none
         config.frameSemantics = Self.frameSemantics(for: phase)
         let mesh = ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
         // With classification where available: wall / floor / table / door… labels feed
@@ -308,15 +331,11 @@ final class ScanModel {
     static func frameSemantics(for phase: Phase) -> ARConfiguration.FrameSemantics {
         switch phase {
         case .scanning:
-            var semantics: ARConfiguration.FrameSemantics = [.sceneDepth]
-            if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
-                semantics.insert(.smoothedSceneDepth)
-            }
-            // People walking through the room are masked out of the depth (see FrameCapture),
-            // when the device can segment people while it measures depth.
-            let withPeople = semantics.union(.personSegmentation)
-            if ARWorldTrackingConfiguration.supportsFrameSemantics(withPeople) { semantics = withPeople }
-            return semantics
+            // One depth stream: the smoothed one where available (it is what FrameCapture
+            // keyframes). Person segmentation is off while scanning: it ran the Neural Engine
+            // every frame, and on real scans it masked more clothes and bags than people.
+            return ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth)
+                ? [.smoothedSceneDepth] : [.sceneDepth]
         case .finished:
             return ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentationWithDepth)
                 ? [.personSegmentationWithDepth] : []
@@ -468,6 +487,11 @@ struct ScanScreen: View {
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                if let heat = model.heat {
+                    Label(heat, systemImage: "thermometer.high")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
                 if let error = model.error {
                     Text(error).font(.caption2).foregroundStyle(.red).lineLimit(3)
                 }

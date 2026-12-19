@@ -17,12 +17,21 @@ const $ = (id) => document.getElementById(id);
 
 /** Finest surfel size (m): 6 mm up close, 12 mm and 24 mm further away. */
 const CELL = 0.006;
+/**
+ * Live on the phone, 12 / 24 / 48 mm: a quarter of the surfels. At 6 mm a
+ * 5-minute scan reached 2 million surfels and the phone ran out of memory and
+ * overheated. The raw capture keeps everything: `bonk fuse` (or opening the
+ * .bonkcap) rebuilds the twin at full detail, with drift correction.
+ */
+const LIVE_CELL = 0.012;
+/** Splats drawn in the live preview at most (sparser, larger beyond that). */
+const PREVIEW_MAX = 250_000;
 /** Coverage tiles for the phone's AR overlay. */
 const TILE = 0.03;
-const MAX_TILES = 40000;
+const MAX_TILES = 15000;
 
-function scanSession(ctx, device) {
-  const scanner = new Scanner(device, CELL, false);
+function scanSession(ctx, device, cell = CELL) {
+  const scanner = new Scanner(device, cell, false);
   let frames = 0;
   let lastPreview = 0;
   /** Preview cost grows with the map; keep it under ~15% of the main thread. */
@@ -53,7 +62,9 @@ function scanSession(ctx, device) {
       if (done) return false;
       const now = performance.now();
       if (!force && now - lastPreview < previewGap) return false;
-      const words = this.showQuality ? scanner.preview_quality_buffer() : scanner.preview_buffer();
+      const words = this.showQuality
+        ? scanner.preview_quality_buffer(PREVIEW_MAX)
+        : scanner.preview_buffer(PREVIEW_MAX);
       ctx.renderer.setSplats(words);
       // Positions are the first three words of each 12-word splat: no second pass in WASM.
       const f = new Float32Array(words.buffer, words.byteOffset, words.length);
@@ -227,9 +238,9 @@ export async function replay(url, ctx) {
 export function startNative(ctx) {
   document.body.classList.add('native');
   $('stats').textContent = 'scanning…';
-  let session = scanSession(ctx, 'Bonk Scan (ARKit LiDAR)');
+  let session = scanSession(ctx, 'Bonk Scan (ARKit LiDAR)', LIVE_CELL);
   let lastCoverage = 0;
-  let coverageGap = 1000;
+  let coverageGap = 2000;
   let refreshTimer = 0;
   ctx.state.scanning = true;
   /** Quality stats + coverage tiles for the phone's HUD and AR overlay (≤ 1 Hz, slower as the map grows). */
@@ -237,9 +248,11 @@ export function startNative(ctx) {
     const now = performance.now();
     if (!force && now - lastCoverage < coverageGap) return;
     const cov = session.coverage();
-    post({ type: 'coverage', tile: cov[0], tiles: Array.from(cov.subarray(1)), stats: session.quality() });
+    post({ type: 'coverage', tile: cov[0], stats: session.quality() });
+    // The tiles as raw floats: as a JS array they became ~100k NSNumbers per message.
+    fetch(`bonk://app/__coverage?tile=${cov[0]}`, { method: 'POST', body: cov.subarray(1) }).catch(() => {});
     lastCoverage = performance.now();
-    coverageGap = Math.max(1000, 10 * (lastCoverage - now));
+    coverageGap = Math.max(2000, 10 * (lastCoverage - now));
   };
   /** Preview + stats, coalesced: fusing the next frame always wins over redrawing. */
   const scheduleRefresh = () => {
@@ -364,7 +377,7 @@ export function startNative(ctx) {
     },
     /** Start a fresh scan without reloading the page. */
     reset() {
-      session = scanSession(ctx, 'Bonk Scan (ARKit LiDAR)');
+      session = scanSession(ctx, 'Bonk Scan (ARKit LiDAR)', LIVE_CELL);
       ctx.state.scanning = true;
       lastCoverage = 0;
     },

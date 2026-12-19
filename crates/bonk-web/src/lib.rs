@@ -673,6 +673,10 @@ impl Scanner {
     pub fn new(device: &str, cell: f32, record: bool) -> Scanner {
         let params = FuseParams {
             cell: cell.clamp(0.003, 0.05),
+            // Coarse live cells (the phone, ≥ 1 cm) need one sample per depth
+            // pixel, not per colour pixel: a quarter of the work. Fine cells
+            // keep every colour pixel for their noise averaging.
+            stride: if cell >= 0.01 { 0 } else { 1 },
             // Live: the tracker's poses. Drift correction needs the whole
             // capture (see bonk_scene::refine) and runs on re-fuse.
             align: false,
@@ -780,24 +784,15 @@ impl Scanner {
         tiles
     }
 
-    /// Preview splats coloured by quality (red → amber → green).
-    pub fn preview_quality_buffer(&self) -> Vec<u32> {
-        pack_splats(&self.map.to_quality_splats(), &[])
+    /// Preview splats coloured by quality (red → amber → green), at most ~`max`.
+    pub fn preview_quality_buffer(&self, max: u32) -> Vec<u32> {
+        self.map.preview_words(max as usize, true)
     }
 
-    /// Current surfels, packed like `Playground::splat_buffer` (for a live preview).
-    pub fn preview_buffer(&self) -> Vec<u32> {
-        pack_splats(&self.map.to_splats(), &[])
-    }
-
-    pub fn preview_positions(&self) -> Vec<f32> {
-        self.map
-            .to_splats()
-            .positions
-            .iter()
-            .flatten()
-            .copied()
-            .collect()
+    /// Current surfels, packed like `Playground::splat_buffer` (for a live
+    /// preview), at most ~`max` (larger, sparser splats beyond that).
+    pub fn preview_buffer(&self, max: u32) -> Vec<u32> {
+        self.map.preview_words(max as usize, false)
     }
 
     pub fn stats_json(&self) -> String {

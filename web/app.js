@@ -682,6 +682,10 @@ function requestSort() {
   if (state.sortPending || (!state.pg && !state.scanning)) return;
   // Re-sort when the camera moves, and continuously while scanned objects can move.
   if (state.sortedVersion === camera.version && !state.hasBones) return;
+  // Scanning, the follow camera never stops: sorting a quarter-million splats
+  // every frame cooked the phone. Once a second is enough for a preview.
+  if (state.scanning && state.sortedVersion !== -1 && performance.now() - (state.lastSort ?? 0) < 1000) return;
+  state.lastSort = performance.now();
   state.sortPending = true;
   sorter.postMessage({ view: camera.view(), id: camera.version, boneData: state.hasBones && state.pg ? state.pg.bones() : null });
 }
@@ -739,6 +743,12 @@ const bench = { n: parseInt(params.get('bench') ?? '0', 10), samples: [], phys: 
 /** One bad frame must never stop the loop (a frozen canvas looks like a crash). */
 function frame(now) {
   requestAnimationFrame(frame);
+  // While the phone scans, this page is a small preview card: 12 frames a
+  // second is plenty, and the rest of the phone's power goes to the scan.
+  if (state.scanning && document.body.classList.contains('native')) {
+    if (now - (state.lastDraw ?? 0) < 80) return;
+    state.lastDraw = now;
+  }
   try {
     tick(now);
   } catch (e) {

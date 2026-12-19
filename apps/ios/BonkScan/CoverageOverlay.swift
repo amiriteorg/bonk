@@ -3,11 +3,21 @@ import Metal
 import RealityKit
 import UIKit
 
-/// The `tiles` array of a `{type:"coverage"}` message, straight from WebKit: an immutable
-/// NSArray of NSNumbers, 7 per tile. Only read (never mutated), so it is safe to hand to the
-/// background geometry builder.
-struct CoverageTiles: @unchecked Sendable {
-    let numbers: NSArray
+/// Coverage tiles, 7 floats per tile ([x, y, z, nx, ny, nz, quality]), as the page POSTs
+/// them to `bonk://app/__coverage` (raw little-endian f32). They used to arrive as a JS array in
+/// a script message: ~280k NSNumbers a second, a real share of the phone's heat.
+struct CoverageTiles: Sendable {
+    let floats: [Float]
+
+    init(floats: [Float]) { self.floats = floats }
+
+    /// Raw little-endian f32 bytes.
+    init(bytes: Data) {
+        let n = bytes.count / 4
+        var f = [Float](repeating: 0, count: n)
+        _ = f.withUnsafeMutableBytes { bytes.copyBytes(to: $0) }
+        floats = f.map { Float(bitPattern: $0.bitPattern.littleEndian) }
+    }
 }
 
 /// Live "what have I scanned" overlay: one small translucent square per surface tile, coloured by
@@ -169,7 +179,7 @@ final class CoverageOverlay {
     /// Background: tiles -> one quad per tile (side `tile`, centred on the point, facing the normal,
     /// lifted along it), sorted into the three quality buckets.
     nonisolated static func build(tile: Float, tiles: CoverageTiles) -> Geometry {
-        let numbers = tiles.numbers
+        let numbers = tiles.floats
         let count = numbers.count / stride
         let half = (tile.isFinite && tile > 0 ? tile : 0.03) / 2 * fill
         var g = Geometry()
@@ -182,7 +192,7 @@ final class CoverageOverlay {
         var v = [Float](repeating: 0, count: stride)
         for t in 0..<count {
             for k in 0..<stride {
-                v[k] = (numbers.object(at: t * stride + k) as? NSNumber)?.floatValue ?? .nan
+                v[k] = numbers[t * stride + k]
             }
             let p = SIMD3(v[0], v[1], v[2])
             var n = SIMD3(v[3], v[4], v[5])

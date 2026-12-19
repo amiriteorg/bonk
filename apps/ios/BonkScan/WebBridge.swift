@@ -37,6 +37,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         webView.isInspectable = true
         #endif
         super.init()
+        schemeHandler.onCoverage = { [weak self] tile, tiles in self?.onCoverage(tile, tiles, nil) }
         webView.navigationDelegate = self
         config.userContentController.add(WeakMessageHandler(self), name: "bonk")
     }
@@ -119,11 +120,10 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             guard let numbers = body["instances"] as? [NSNumber] else { return }
             onARInstances(numbers.map(\.floatValue))
         case "coverage":
-            // ≤ 1 Hz, up to ~40k tiles x 7 numbers. The array is converted off the main thread.
+            // Quality stats only; the tiles arrive as raw floats at bonk://app/__coverage.
             let tile = (body["tile"] as? NSNumber)?.floatValue ?? 0.03
-            let tiles = (body["tiles"] as? NSArray).map(CoverageTiles.init)
             let stats = (body["stats"] as? [String: Any]).map(ScanQuality.init)
-            onCoverage(tile, tiles, stats)
+            onCoverage(tile, nil, stats)
         default: break
         }
     }
@@ -186,6 +186,8 @@ private final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
 @MainActor
 final class BonkSchemeHandler: NSObject, WKURLSchemeHandler {
     private let store: FrameStore
+    /// Coverage tiles POSTed by the page (main thread).
+    var onCoverage: (Float, CoverageTiles) -> Void = { _, _ in }
     private let root = Bundle.main.resourceURL!.appendingPathComponent("web", isDirectory: true).standardizedFileURL
 
     static let mimeTypes = [
@@ -204,6 +206,17 @@ final class BonkSchemeHandler: NSObject, WKURLSchemeHandler {
                 return respond(task, status: 404)
             }
             return respond(task, data: bytes, mime: "application/octet-stream")
+        }
+
+        if path == "/__coverage" {
+            guard task.request.httpMethod == "POST", let body = Self.body(of: task.request) else {
+                return respond(task, status: 400)
+            }
+            let tile = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "tile" })?.value.flatMap(Float.init) ?? 0.03
+            respond(task, data: Data(), mime: "text/plain")
+            onCoverage(tile, CoverageTiles(bytes: body))
+            return
         }
 
         if path == "/__semantic" {
