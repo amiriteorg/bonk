@@ -398,10 +398,12 @@ pub fn segment_with(
         if height > 0.45 && footprint.len() as f32 * vs * vs > 0.15 {
             continue;
         }
-        // A post: tall and slender (a desk or chair leg the scan saw only part
-        // of). A bottle or a lamp is under 5× as tall as it is wide.
+        // A post or a sheet: tall and slender (a desk or chair leg the scan saw
+        // only part of), or tall and one or two voxels thin (the face of one).
+        // A bottle or a lamp is under 5× as tall as it is wide, and thicker.
         let wide = ((hi[0] - lo[0]).max(hi[2] - lo[2]) + 1) as f32 * vs;
-        if height > 0.25 && height > 5.0 * wide {
+        let thin = ((hi[0] - lo[0]).min(hi[2] - lo[2]) + 1) as f32 * vs;
+        if height > 0.25 && (height > 5.0 * wide || thin <= 2.0 * vs) {
             continue;
         }
         object_of_comp.insert(ci, objects.len());
