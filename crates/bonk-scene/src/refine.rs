@@ -27,6 +27,9 @@ const PIECE_S: f64 = 10.0;
 const MAX_SAMPLES: usize = 12_000;
 /// A measurement must fit the solution within this (m; yaw via the lever).
 const FIT_TOL: f32 = 0.03;
+/// A pair overlapping less than this is a sliver: it may refine a piece that
+/// is tied in otherwise, but not move one on its own.
+const SLIVER: f32 = 0.12;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RefineReport {
@@ -179,11 +182,28 @@ pub fn fuse_capture(cap: &Capture, params: FuseParams, skip: usize) -> (SurfelMa
             (e.0, e.1, c, st.0, st.1, st.2, false)
         })
         .collect();
-    let (mut edges, stats): (Vec<Edge>, Vec<(usize, f32, f32)>) = all
+    let (edges, stats): (Vec<Edge>, Vec<(usize, f32, f32)>) = all
         .into_iter()
         .filter(|a| a.2)
         .map(|(e, st, _)| (e, st))
         .unzip();
+    // A piece tied in only by slivers (< 12 % overlap) stays where the
+    // tracker put it: on a real scan one 8 % pair turned a whole piece 6° and
+    // blurred the wall it saw best.
+    let strong = |k: usize| -> bool {
+        edges
+            .iter()
+            .zip(&stats)
+            .any(|(e, st)| (e.0 == k || e.1 == k) && st.2 >= SLIVER)
+    };
+    let lonely: Vec<bool> = (0..n).map(|k| !strong(k)).collect();
+    let (edges_kept, stats_kept): (Vec<Edge>, Vec<(usize, f32, f32)>) = edges
+        .iter()
+        .copied()
+        .zip(stats.iter().copied())
+        .filter(|(e, st)| st.2 >= SLIVER || !(lonely[e.0] || lonely[e.1]))
+        .unzip();
+    let (mut edges, stats) = (edges_kept, stats_kept);
     let measured = edges.len();
     let gaps: Vec<f64> = pieces
         .windows(2)
