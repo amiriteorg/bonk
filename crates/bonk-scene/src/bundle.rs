@@ -290,6 +290,41 @@ mod tests {
     }
 
     #[test]
+    fn a_trained_look_loses_its_floaters_and_still_loads() {
+        let mut s = desk();
+        // A "trained" look: the scan's splats nudged off their voxels by up
+        // to 1.5 cm (Gaussians sit on surfaces, not inside voxels), plus a
+        // tenth as many floaters out in the air.
+        let mut look = s.splats.clone();
+        for (i, p) in look.positions.iter_mut().enumerate() {
+            p[1] += 0.015 * ((i % 3) as f32 - 1.0);
+        }
+        let n = look.len();
+        let floaters = look.retain(|i| i % 10 == 0);
+        let mut far = floaters.clone();
+        for p in &mut far.positions {
+            *p = [p[0] * 3.0 + 4.0, p[1] + 2.5, p[2] * 3.0 - 4.0];
+        }
+        look.positions.extend(far.positions);
+        look.log_scales.extend(far.log_scales);
+        look.rotations.extend(far.rotations);
+        look.opacities.extend(far.opacities);
+        look.sh_dc.extend(far.sh_dc);
+        look.sh_rest.extend(far.sh_rest);
+        let kept = s.replace_look(look, "test.ply").unwrap();
+        assert!(
+            kept >= n * 95 / 100 && kept <= n,
+            "kept {kept} of {n} (+{} floaters)",
+            floaters.len()
+        );
+        let back = read(&write(&s).unwrap()).expect("the player loads it");
+        assert!(matches!(
+            back.voxels.unwrap().provenance,
+            crate::VoxelProvenance::Scan { .. }
+        ));
+    }
+
+    #[test]
     fn roundtrip_preserves_everything() {
         let s = desk();
         let bytes = write(&s).unwrap();

@@ -236,6 +236,25 @@ impl PhysicsScene {
         if self.swept_guard {
             self.guard_tunnelling();
         }
+        self.rescue_fallen();
+    }
+
+    /// A scanned object that has fallen a metre below the room (through a
+    /// gap in the scan) goes back where it was scanned and sleeps, instead of
+    /// falling forever.
+    fn rescue_fallen(&mut self) {
+        let void = self.grid.bounds().min[1] - 1.0;
+        for b in &self.bones {
+            if let Some(rb) = self.world.bodies.get_mut(b.handle)
+                && rb.translation().y < void
+            {
+                rb.set_translation(v(bonk_scene::math::add(b.rest, [0.0, 0.002, 0.0])), false);
+                rb.set_rotation(Rotation::IDENTITY, false);
+                rb.set_linvel(Vector::ZERO, false);
+                rb.set_angvel(Vector::ZERO, false);
+                rb.sleep();
+            }
+        }
     }
 
     /// Rapier's CCD against a compound collider still lets a few percent of

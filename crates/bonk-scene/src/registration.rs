@@ -128,6 +128,19 @@ pub fn check(scene: &Scene, t: &Thresholds) -> Result<Report, crate::SceneError>
             "scene has no voxel field".into(),
         ));
     };
+    // Splats that are a look over measured geometry (or voxels from another
+    // tool) need only lie near the voxels, not inside them.
+    let lenient;
+    let t = match v.provenance {
+        crate::VoxelProvenance::Baked { .. } => t,
+        _ => {
+            lenient = Thresholds {
+                min_coverage_strict: 0.0,
+                ..*t
+            };
+            &lenient
+        }
+    };
     let mut r = check_geometry(&scene.splats, &v.grid, t);
     let digest = scene.splat_digest()?;
     if digest != v.derived_from {

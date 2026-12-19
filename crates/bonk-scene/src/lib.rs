@@ -41,6 +41,14 @@ pub enum VoxelProvenance {
     Baked { params: VoxelizeParams },
     /// Imported from another tool (e.g. PlayCanvas splat-transform `.voxel.json`).
     Imported { tool: String, note: String },
+    /// Baked from the scan's own LiDAR surfels; the splats are a different
+    /// look for the same place (e.g. trained on its photos, `look` names
+    /// it). They lie on the measured surfaces, not inside their voxels, so
+    /// registration asks only that they lie within a voxel of them.
+    Scan {
+        params: VoxelizeParams,
+        look: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +100,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let d = Sha256::digest(bytes);
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// Largest splat (σ, metres) a replaced look keeps: bigger ones are fog.
+const MAX_LOOK_SIGMA: f32 = 0.25;
 
 /// SPZ settings used for splats inside a bundle.
 pub const BUNDLE_SPZ: spz::WriteOptions = spz::WriteOptions {
@@ -234,13 +245,27 @@ impl Scene {
     /// splat belongs to the object whose voxels it sits in (or next to), so
     /// a knocked-over object carries its new look with it. The voxel field
     /// is re-stamped as derived from the new splats: they register to it.
-    pub fn replace_look(&mut self, splats: SplatCloud) -> Result<(), SceneError> {
+    ///
+    /// Splats farther than a voxel from the measured geometry are dropped:
+    /// a look trained on photos grows floaters and fog (on a real scan, 23 %
+    /// of the trained splats lay over 5 cm off any measured surface, some
+    /// 11 m out). Returns how many were kept.
+    pub fn replace_look(&mut self, splats: SplatCloud, name: &str) -> Result<usize, SceneError> {
         splats.validate().map_err(SceneError::Format)?;
-        let splats = spz::quantize(&splats, BUNDLE_SPZ)?;
         let v = self
             .voxels
             .as_ref()
             .ok_or_else(|| SceneError::Format("bake voxels before replacing the look".into()))?;
+        let splats = splats.retain(|i| {
+            v.grid.any_within(v.grid.key_of(splats.positions[i]), 1)
+                && splats.max_sigma(i) <= MAX_LOOK_SIGMA
+        });
+        if splats.is_empty() {
+            return Err(SceneError::Registration(
+                "no splat of the new look lies on the measured geometry: wrong frame?".into(),
+            ));
+        }
+        let splats = spz::quantize(&splats, BUNDLE_SPZ)?;
         let mut owner = std::collections::HashMap::new();
         for o in &self.objects {
             for &k in &o.voxels {
@@ -274,10 +299,22 @@ impl Scene {
         self.splats = splats;
         self.object_ids = Some(ids);
         let digest = self.splat_digest()?;
+        let kept = self.splats.len();
         if let Some(v) = &mut self.voxels {
             v.derived_from = digest;
+            let params = match &v.provenance {
+                VoxelProvenance::Baked { params } | VoxelProvenance::Scan { params, .. } => *params,
+                VoxelProvenance::Imported { .. } => VoxelizeParams {
+                    voxel_size: v.grid.voxel_size,
+                    ..Default::default()
+                },
+            };
+            v.provenance = VoxelProvenance::Scan {
+                params,
+                look: name.into(),
+            };
         }
-        Ok(())
+        Ok(kept)
     }
 
     pub fn stats(&self) -> SceneStats {

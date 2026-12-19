@@ -476,15 +476,29 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let mut splats = load_splats(path)?;
                 splats.transform(scene.gravity.world_from_source(), [0.0; 3]);
                 let n = splats.len();
-                scene.replace_look(splats).map_err(|e| e.to_string())?;
+                let name = path
+                    .file_name()
+                    .map_or(String::new(), |f| f.to_string_lossy().into_owned());
+                let kept = scene
+                    .replace_look(splats, &name)
+                    .map_err(|e| e.to_string())?;
                 let owned = scene
                     .object_ids
                     .as_ref()
                     .map_or(0, |ids| ids.iter().filter(|&&i| i != 0).count());
                 eprintln!(
-                    "look: {n} splats from {} ({owned} on objects)",
+                    "look: {kept} of {n} splats from {} lie on the measured geometry ({owned} on objects)",
                     path.display()
                 );
+                // Never write a twin the player would refuse.
+                let report = registration::check(&scene, &Thresholds::default())
+                    .map_err(|e| e.to_string())?;
+                if !report.passed {
+                    return Err(format!(
+                        "the look does not register with the scan: {}",
+                        report.reason.unwrap_or_default()
+                    ));
+                }
             }
             write(&out, &bundle::write(&scene).map_err(|e| e.to_string())?)?;
             eprintln!(

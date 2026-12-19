@@ -209,6 +209,66 @@ mod scanned_objects {
     }
 
     #[test]
+    fn a_piece_of_floor_taken_for_an_object_stays_floor() {
+        // The real scans: floor slivers segmented as "objects" left a hole
+        // the size of themselves in the floor and fell through it into the
+        // void (39 of 233 objects within 10 s). Nothing holds such a piece
+        // up, so it is not a loose thing: it stays part of the room.
+        let (mut s, _, _) = messy_room();
+        let grid = &s.voxels.as_ref().unwrap().grid;
+        let (lo, hi) = ([-0.95, -0.2, -0.3], [-0.65, 0.025, 0.0]);
+        let inside = |p: [f32; 3]| (0..3).all(|i| p[i] >= lo[i] && p[i] <= hi[i]);
+        let voxels: Vec<[i32; 3]> = grid
+            .occupied()
+            .filter(|&k| inside(grid.center_of(k)))
+            .collect();
+        assert!(voxels.len() > 50, "floor patch voxels: {}", voxels.len());
+        let id = s.objects.len() as u16 + 1;
+        let ids = s.object_ids.as_mut().unwrap();
+        for (i, p) in s.splats.positions.iter().enumerate() {
+            if inside(*p) && ids[i] == 0 {
+                ids[i] = id;
+            }
+        }
+        s.objects.push(bonk_scene::object::SceneObject {
+            id,
+            label: "object".into(),
+            bounds: bonk_scene::object::AabbDto { min: lo, max: hi },
+            material: None,
+            mass_kg: None,
+            mass_override_kg: None,
+            movable: true,
+            label_source: Default::default(),
+            voxels,
+        });
+        let (mut w, r) = PhysicsScene::from_scene(&s).unwrap();
+        assert!(r.held.contains(&id), "held: {:?}", r.held);
+        w.wake_objects();
+        run(&mut w, 3.0);
+        let floor = w
+            .surface_below([-0.8, 0.5, -0.15], 1.0)
+            .expect("floor stays");
+        assert!(floor.abs() < 0.03, "floor at {floor}");
+        // The real loose things are still free.
+        assert!(r.rigid.len() >= 6 && !r.cloth.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn an_object_lost_below_the_room_comes_back() {
+        let (s, mut w, _) = messy_room();
+        let ball = object_at(&s, [-0.2, 0.08, 0.78]);
+        let bone = w.object_bones(ball)[0];
+        let h = w.bones[bone].handle;
+        w.world.bodies[h].set_translation(rapier3d::math::Vector::new(-0.2, -5.0, 0.78), true);
+        run(&mut w, 0.1);
+        assert!(
+            bones_moved(&w, ball) < 0.05,
+            "ball still lost: {}",
+            bones_moved(&w, ball)
+        );
+    }
+
+    #[test]
     fn kicked_ball_rolls_away_and_floor_remains() {
         let (s, mut w, _) = messy_room();
         let ball = object_at(&s, [-0.2, 0.08, 0.78]);

@@ -188,6 +188,26 @@ impl SplatCloud {
     }
 
     /// Largest standard deviation of splat `i`, in metres.
+    /// The splats whose index passes `keep`, in order.
+    pub fn retain(&self, keep: impl Fn(usize) -> bool) -> SplatCloud {
+        let rest = self.sh_rest_per_splat();
+        let mut out = SplatCloud {
+            sh_degree: self.sh_degree,
+            antialiased: self.antialiased,
+            ..Default::default()
+        };
+        for i in (0..self.len()).filter(|&i| keep(i)) {
+            out.positions.push(self.positions[i]);
+            out.log_scales.push(self.log_scales[i]);
+            out.rotations.push(self.rotations[i]);
+            out.opacities.push(self.opacities[i]);
+            out.sh_dc.push(self.sh_dc[i]);
+            out.sh_rest
+                .extend_from_slice(&self.sh_rest[i * rest..(i + 1) * rest]);
+        }
+        out
+    }
+
     pub fn max_sigma(&self, i: usize) -> f32 {
         let s = self.log_scales[i];
         s[0].max(s[1]).max(s[2]).exp()

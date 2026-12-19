@@ -45,6 +45,29 @@ const CLOTH_GROUP: Group = Group::GROUP_2;
 pub struct ObjectReport {
     pub rigid: Vec<(u16, String, f32)>,
     pub cloth: Vec<(u16, String, usize, f32)>,
+    /// Objects nothing holds up (a piece of floor or wall taken for a thing):
+    /// they stay part of the static room.
+    pub held: Vec<u16>,
+}
+
+/// Share of an object's footprint that must rest on something (the room or
+/// another free object) for it to be a loose thing.
+const MIN_SUPPORT: f32 = 0.2;
+
+/// Does something in `solid` hold up the object made of `voxels`? Each
+/// footprint column counts if there is solid within two voxels under the
+/// object's lowest voxel in it.
+fn supported(voxels: &[[i32; 3]], solid: &bonk_scene::VoxelGrid) -> bool {
+    let mut bottom: HashMap<(i32, i32), i32> = HashMap::new();
+    for k in voxels {
+        let y = bottom.entry((k[0], k[2])).or_insert(k[1]);
+        *y = (*y).min(k[1]);
+    }
+    let held = bottom
+        .iter()
+        .filter(|&(&(x, z), &y)| solid.get([x, y - 1, z]) || solid.get([x, y - 2, z]))
+        .count();
+    held as f32 >= MIN_SUPPORT * bottom.len() as f32
 }
 
 fn downsample(points: &[Vec3], cell: f32) -> Vec<Vec3> {
@@ -69,14 +92,44 @@ impl PhysicsScene {
         let field = scene.voxels.as_ref().ok_or("scene has no voxel field")?;
         let mut statics = field.grid.clone();
         // Only objects that own voxels can leave the static field cleanly.
-        for o in scene
+        let candidates: Vec<&bonk_scene::object::SceneObject> = scene
             .objects
             .iter()
             .filter(|o| o.movable && !o.voxels.is_empty())
-        {
+            .collect();
+        for o in &candidates {
             for &k in &o.voxels {
                 statics.set(k, false);
             }
+        }
+        // A loose thing rests on something: the room, or another loose thing
+        // that does (a book on a book on the desk). On the real scans, pieces
+        // of floor taken for objects left a hole the size of themselves and
+        // fell through it into the void; whatever nothing holds up stays
+        // part of the room.
+        let mut free = vec![false; candidates.len()];
+        let mut solid = statics.clone();
+        loop {
+            let mut changed = false;
+            for (i, o) in candidates.iter().enumerate() {
+                if !free[i] && supported(&o.voxels, &solid) {
+                    free[i] = true;
+                    changed = true;
+                    for &k in &o.voxels {
+                        solid.set(k, true);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut held = Vec::new();
+        for (o, _) in candidates.iter().zip(&free).filter(|(_, f)| !**f) {
+            for &k in &o.voxels {
+                statics.set(k, true);
+            }
+            held.push(o.id);
         }
         let mut world = PhysicsScene::new(
             &statics,
@@ -84,16 +137,20 @@ impl PhysicsScene {
             SimMaterial::named("wood"),
         );
         world.grid = statics;
-        let mut report = ObjectReport::default();
+        let mut report = ObjectReport {
+            held,
+            ..Default::default()
+        };
         let ids = match &scene.object_ids {
             Some(ids) => ids.clone(),
             None => vec![0; scene.splats.len()],
         };
         world.splat_bones = vec![0; scene.splats.len()];
-        for o in scene
-            .objects
+        for o in candidates
             .iter()
-            .filter(|o| o.movable && !o.voxels.is_empty())
+            .zip(&free)
+            .filter(|(_, f)| **f)
+            .map(|(o, _)| *o)
         {
             let members: Vec<usize> = (0..ids.len()).filter(|&i| ids[i] == o.id).collect();
             if members.is_empty() {
