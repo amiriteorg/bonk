@@ -60,6 +60,9 @@ What these numbers do not show:
 | 500 | **60.0** (vsync) | 16.8 ms | 3.55 ms | 6.3 ms |
 | 1000 | 60.0 (vsync) | 16.7 ms | 9.31 ms | 14.0 ms |
 
+The same page on https://bonk.science, with its production CSP and 550 bodies:
+60.0 fps, 3.8 ms physics mean, 7.3 ms p95.
+
 Phase 1's performance gate is "500 active rigid bodies at 60 fps on a
 mid-range desktop". It **passes on the M5 Pro, with about 10 ms of
 headroom**. It is unverified on a mid-range discrete GPU.

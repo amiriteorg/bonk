@@ -9,6 +9,10 @@ keyboard, throw things off your real table.
 
 Everything runs locally. There's no cloud, no account and no upload.
 
+**Try it: [bonk.science](https://bonk.science)** (Chrome or Edge with WebGPU).
+It is a static page. Its Content-Security-Policy only allows connections
+back to its own origin, so a scan you drop on it cannot be sent anywhere.
+
 ![Bonk playground: 150 bodies rained onto the synthetic desk fixture](docs/playground.jpg)
 
 > The images here use the repo's **synthetic** desk fixture, not a real
@@ -104,6 +108,18 @@ bonk check scan.bonk                                           # registration re
 bonk override scan.bonk --object mug --material ceramic --mass-kg 0.35 -o scan.bonk
 bonk bench physics --bodies 500 | bench tunnel | bench mass | bench voxelize
 ```
+
+## Deploy
+
+`bonk.science` is an assets-only Cloudflare Worker ([wrangler.jsonc](wrangler.jsonc)),
+with headers in [web/_headers](web/_headers).
+
+```sh
+./scripts/build-web.sh && npx wrangler@4 deploy
+```
+
+CI redeploys on every push to `main` once the repo secret
+`CLOUDFLARE_API_TOKEN` is set.
 
 ## Layout
 

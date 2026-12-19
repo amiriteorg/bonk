@@ -1,0 +1,17 @@
+// bonk.science — the playground as an assets-only Cloudflare Worker.
+// Build first: ./scripts/build-web.sh   Deploy: npx wrangler@4 deploy
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "bonk",
+  "account_id": "0f555f1dabb5cf4e16b44d5843d2a8e5",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./web",
+    "not_found_handling": "404-page"
+  },
+  "workers_dev": false,
+  "routes": [
+    { "pattern": "bonk.science", "custom_domain": true },
+    { "pattern": "www.bonk.science", "custom_domain": true }
+  ]
+}

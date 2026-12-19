@@ -1,0 +1,14 @@
+# Served by Cloudflare static assets on bonk.science.
+# The CSP enforces principle 1: the page may only talk to its own origin.
+# Scans you open are read in the tab and never sent anywhere.
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
+  X-Content-Type-Options: nosniff
+  Cross-Origin-Opener-Policy: same-origin
+
+/pkg/*
+  Cache-Control: public, max-age=300, must-revalidate
+/scenes/*
+  Cache-Control: public, max-age=300, must-revalidate
