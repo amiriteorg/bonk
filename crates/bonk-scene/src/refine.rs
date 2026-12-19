@@ -6,8 +6,8 @@
 //! its own earlier corrections built: errors feed back) or missed real drift.
 //! Here nothing is aligned to corrected data:
 //!
-//! 1. The capture is cut into short pieces (~15 s, and at tracker snaps).
-//!    Over 15 s the tracker is locally accurate.
+//! 1. The capture is cut into short pieces (~10 s, and at tracker snaps).
+//!    Over 10 s the tracker is locally accurate.
 //! 2. Each piece is fused on its own, at the tracker's poses.
 //! 3. Every pair of pieces that overlap in space is aligned (point-to-plane
 //!    ICP over yaw about gravity and translation): "piece j sits c off piece i".
@@ -22,7 +22,7 @@ use crate::math::{length, sub};
 use crate::splat::Aabb;
 
 /// Seconds per piece.
-const PIECE_S: f64 = 15.0;
+const PIECE_S: f64 = 10.0;
 /// Alignment samples kept per piece.
 const MAX_SAMPLES: usize = 12_000;
 /// A measurement must fit the solution within this (m; yaw via the lever).
@@ -39,8 +39,10 @@ pub struct RefineReport {
     pub corrections: Vec<(f64, f64, f32, f32)>,
     /// Per piece: full correction [yaw °, tx, ty, tz] (m).
     pub piece_corrections: Vec<[f32; 4]>,
-    /// Every pair ICP accepted: (i, j, [yaw °, tx, ty, tz], inliers, rms m, share, kept).
+    /// Every pair used: (i, j, [yaw °, tx, ty, tz], inliers, rms m, share, kept by the solve).
     pub pairs: Vec<PairReport>,
+    /// Pairs ICP ran on but that were too weak to use (same layout, kept = false).
+    pub rejected_pairs: Vec<PairReport>,
 }
 
 /// (i, j, [yaw °, tx, ty, tz], inliers, rms m, overlap share, kept).
@@ -152,7 +154,8 @@ pub fn fuse_capture(cap: &Capture, params: FuseParams, skip: usize) -> (SurfelMa
         })
         .collect();
     let tried = pairs.len();
-    let measure = |&(i, j): &(usize, usize)| -> Option<(Edge, (usize, f32, f32))> {
+    // Every tried pair, with its ICP numbers; `ok` = good enough to use.
+    let measure = |&(i, j): &(usize, usize)| -> Option<(Edge, (usize, f32, f32), bool)> {
         let (c, inliers, rms, info) =
             pieces[i]
                 .map
@@ -161,11 +164,26 @@ pub fn fuse_capture(cap: &Capture, params: FuseParams, skip: usize) -> (SurfelMa
         // pairs that saw 5–7° of drift overlapped only 7–27 % but fitted to
         // ≤ 1.1 cm with 1,300–2,700 points.
         let share = inliers as f32 / pieces[j].samples.len() as f32;
-        (share >= 0.05 && rms <= 0.012 && inliers >= 800)
-            .then(|| ((i, j, c, scale_info(info, rms)), (inliers, rms, share)))
+        // A small overlap with a very tight fit still ties a piece in (a real
+        // scan's first piece matched its neighbour with 555 points at < 1 cm).
+        let enough = inliers >= 800 || (inliers >= 400 && rms <= 0.010);
+        let ok = share >= 0.05 && rms <= 0.012 && enough;
+        Some(((i, j, c, scale_info(info, rms)), (inliers, rms, share), ok))
     };
-    let (mut edges, stats): (Vec<Edge>, Vec<(usize, f32, f32)>) =
-        par_map(&pairs, measure).into_iter().flatten().unzip();
+    let all: Vec<_> = par_map(&pairs, measure).into_iter().flatten().collect();
+    let rejected: Vec<PairReport> = all
+        .iter()
+        .filter(|a| !a.2)
+        .map(|(e, st, _)| {
+            let c = [e.2.yaw.to_degrees(), e.2.t[0], e.2.t[1], e.2.t[2]];
+            (e.0, e.1, c, st.0, st.1, st.2, false)
+        })
+        .collect();
+    let (mut edges, stats): (Vec<Edge>, Vec<(usize, f32, f32)>) = all
+        .into_iter()
+        .filter(|a| a.2)
+        .map(|(e, st, _)| (e, st))
+        .unzip();
     let measured = edges.len();
     let gaps: Vec<f64> = pieces
         .windows(2)
@@ -194,7 +212,30 @@ pub fn fuse_capture(cap: &Capture, params: FuseParams, skip: usize) -> (SurfelMa
             e.3 = scale_info(info, rms);
         }
     }
-    let (x, keep) = robust_solve(n, &edges, &gaps);
+    let (mut x, keep) = robust_solve(n, &edges, &gaps);
+    // Height gauge: only relative corrections are measured. The solve holds
+    // one piece fixed; if that piece barely saw the floor, its height decided
+    // the floor's (a clean real scan's floor came out 4 cm high). Then the
+    // heights are re-levelled to keep the floor, on average over the pieces
+    // that see it, where the tracker put it.
+    let floor_w: Vec<f64> = pieces
+        .iter()
+        .map(|p| p.samples.iter().filter(|s| s.1[1] > 0.9).count() as f64)
+        .collect();
+    let fw: f64 = floor_w.iter().sum();
+    let fixed = reference(n, &edges, &keep);
+    let best_floor = floor_w.iter().copied().fold(0.0f64, f64::max);
+    if fw > 0.0 && floor_w[fixed] < 0.3 * best_floor {
+        let dy = (x
+            .iter()
+            .zip(&floor_w)
+            .map(|(c, w)| c.t[1] as f64 * w)
+            .sum::<f64>()
+            / fw) as f32;
+        for c in &mut x {
+            c.t[1] -= dy;
+        }
+    }
     // 5. Fuse once. Each frame takes its piece's correction, blended towards
     // a neighbouring piece's only when the two are contiguous in time (no
     // blending across a pause: the second pass a minute later is its own).
@@ -228,6 +269,7 @@ pub fn fuse_capture(cap: &Capture, params: FuseParams, skip: usize) -> (SurfelMa
             .iter()
             .map(|c| [c.yaw.to_degrees(), c.t[0], c.t[1], c.t[2]])
             .collect(),
+        rejected_pairs: rejected,
         pairs: edges
             .iter()
             .zip(&stats)
@@ -248,12 +290,12 @@ pub fn fuse_capture(cap: &Capture, params: FuseParams, skip: usize) -> (SurfelMa
     (map, report)
 }
 
-/// Solve, then drop measurements that don't fit the solution and solve
-/// again, until nothing changes (at most 4 rounds).
+/// Solve, then drop the worst measurement that doesn't fit the solution and
+/// solve again, until everything left fits.
 fn robust_solve(n: usize, edges: &[Edge], gaps: &[f64]) -> (Vec<Correction>, Vec<bool>) {
     let mut keep = vec![true; edges.len()];
     let mut x = vec![Correction::default(); n];
-    for _ in 0..8 {
+    for _ in 0..edges.len().max(1) {
         x = solve(n, edges, &keep, gaps);
         // Drop the single worst-fitting measurement, if it misfits, and only
         // while more measurements remain than pieces to place.
@@ -321,6 +363,24 @@ fn overlaps(a: &Aabb, b: &Aabb) -> bool {
     (0..3).all(|k| a.min[k] - m < b.max[k] && b.min[k] - m < a.max[k])
 }
 
+/// The piece held fixed: the earliest one tied in at least half as well as
+/// the best (the scan's own start when it can be, so a good first pass stays
+/// where the tracker put it), not simply the first: on a real scan piece 0
+/// was a 3 s scrap that matched nothing, which left every correction pinned
+/// near zero by the time prior.
+fn reference(n: usize, edges: &[Edge], keep: &[bool]) -> usize {
+    let mut tie = vec![0.0f64; n];
+    for (e, k) in edges.iter().zip(keep) {
+        if *k {
+            let t: f64 = (0..4).map(|r| e.3[r][r]).sum();
+            tie[e.0] += t;
+            tie[e.1] += t;
+        }
+    }
+    let best = tie.iter().copied().fold(0.0f64, f64::max);
+    (0..n).find(|&k| tie[k] >= 0.5 * best).unwrap_or(0)
+}
+
 /// Least squares for the per-piece corrections (piece 0 fixed), all four
 /// components together in [yaw·LEVER, tx, ty, tz]: each kept measurement
 /// says x_j − x_i = c_ij with its ICP information matrix as weight, so a
@@ -332,21 +392,7 @@ fn solve(n: usize, edges: &[Edge], keep: &[bool], gaps: &[f64]) -> Vec<Correctio
     if n <= 1 {
         return vec![Correction::default(); n];
     }
-    // The reference (held fixed) is the best-tied piece, not simply the first:
-    // on a real scan piece 0 was a 3 s scrap that matched nothing, which left
-    // every correction pinned near zero by the time prior.
-    let mut tie = vec![0.0f64; n];
-    for (e, k) in edges.iter().zip(keep) {
-        if *k {
-            let t: f64 = (0..4).map(|r| e.3[r][r]).sum();
-            tie[e.0] += t;
-            tie[e.1] += t;
-        }
-    }
-    // The earliest piece that is well tied in (the scan's own start, when it
-    // can be), so a good first pass stays where the tracker put it.
-    let best = tie.iter().copied().fold(0.0f64, f64::max);
-    let fixed = (0..n).find(|&k| tie[k] >= 0.5 * best).unwrap_or(0);
+    let fixed = reference(n, edges, keep);
     let slot = |k: usize| -> Option<usize> {
         match k.cmp(&fixed) {
             std::cmp::Ordering::Less => Some(k),
@@ -500,9 +546,24 @@ mod tests {
         truth
     }
 
+    /// Share of surfels on the true surfaces, after levelling the twin's
+    /// floor to the truth's (the overall height of a corrected twin is a
+    /// choice of reference, not a measurement).
     fn on_surface(truth: &Scene, map: &SurfelMap) -> f32 {
+        let mut cloud = map.to_splats();
+        let mut floor: Vec<f32> = cloud
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .filter(|y| y.abs() < 0.1)
+            .collect();
+        floor.sort_by(f32::total_cmp);
+        let dy = floor.get(floor.len() / 2).copied().unwrap_or(0.0);
+        for p in &mut cloud.positions {
+            p[1] -= dy;
+        }
         check_geometry(
-            &map.to_splats(),
+            &cloud,
             &truth.voxels.as_ref().unwrap().grid,
             &Thresholds {
                 min_coverage_strict: 0.0,
