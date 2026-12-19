@@ -454,7 +454,37 @@ pub fn segment_with(
     // support whose voxels touch merge, as long as the result still fits in
     // `max_extent`. On real scans v15 returned 3.8 objects per thing found
     // (a vacuum in up to 25), from stacks cut apart at heights and gaps.
-    let (mut objects, remap) = merge_touching(objects, &surface, vs, p.max_extent);
+    // Mean colour per voxel, to tell a piece of the same thing (the grey
+    // halves of a vacuum) from a different thing touching it (a backpack on a
+    // clothes pile, a cable by a duffel, a vacuum nozzle against a nightstand).
+    let mut vox_rgb: HashMap<[i32; 3], ([f32; 3], u32)> = HashMap::new();
+    for i in 0..splats.len() {
+        if splats.opacities[i] < 0.05 {
+            continue;
+        }
+        let e = vox_rgb
+            .entry(grid.key_of(splats.positions[i]))
+            .or_insert(([0.0; 3], 0));
+        let c = splats.rgb(i);
+        for q in 0..3 {
+            e.0[q] += c[q];
+        }
+        e.1 += 1;
+    }
+    let colour_of = |voxels: &[[i32; 3]]| {
+        let (mut sum, mut n) = ([0.0f32; 3], 0u32);
+        for k in voxels {
+            if let Some((c, m)) = vox_rgb.get(k) {
+                for q in 0..3 {
+                    sum[q] += c[q];
+                }
+                n += m;
+            }
+        }
+        sum.map(|v| v / n.max(1) as f32)
+    };
+    let colours: Vec<[f32; 3]> = objects.iter().map(|o| colour_of(&o.voxels)).collect();
+    let (mut objects, remap) = merge_touching(objects, &colours, &surface, vs, p.max_extent);
     let object_of_comp: HashMap<usize, usize> = object_of_comp
         .into_iter()
         .map(|(c, o)| (c, remap[o]))
@@ -508,13 +538,15 @@ pub fn segment_with(
 
 /// Merge a piece into a touching (26-neighbour) object on the same surface
 /// when the piece is small next to it (under a quarter of its voxels, or
-/// under 40) and the merged bounds stay within `max_extent`. Fragments join
+/// under 40), the two have about the same colour, and the merged bounds stay
+/// within `max_extent`. Fragments join
 /// their body; two substantial things side by side (a duffel and a storage
 /// box, a clothes pile and a backpack) stay apart. Surfaces, not planes: one
 /// floor comes out as several voxel layers, and pieces of one thing stand on
 /// different ones. Returns the merged objects and old index → new index.
 fn merge_touching(
     objects: Vec<Segment>,
+    colours: &[[f32; 3]],
     surface: &[usize],
     vs: f32,
     max_extent: f32,
@@ -564,6 +596,13 @@ fn merge_touching(
                 }
                 let (big, small) = (size[ri].max(size[rj]), size[ri].min(size[rj]));
                 if small * 4 >= big && small >= 40 {
+                    continue;
+                }
+                // Same thing, same colour: the pieces' own mean colours (sRGB)
+                // must be close. Geometry alone glued clothes to a backpack.
+                let (ci, cj) = (colours[i], colours[j]);
+                let dist = ((0..3).map(|q| (ci[q] - cj[q]).powi(2)).sum::<f32>()).sqrt();
+                if dist > 0.12 {
                     continue;
                 }
                 let (a, b) = (boxes[ri], boxes[rj]);
