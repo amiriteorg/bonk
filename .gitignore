@@ -1,6 +1,7 @@
 /target
 /web/pkg
 /web/scenes
+/web/local
 *.bonk
 !fixtures/*.bonk
 .DS_Store

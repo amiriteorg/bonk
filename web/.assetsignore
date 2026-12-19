@@ -1,0 +1,11 @@
+# Never publish anything in web/ that is not the playground itself.
+# Private scans for local viewing go in web/local/ (git-ignored too).
+local/
+install/*.ipa
+install/manifest.plist
+install/build.json
+# Only the generated demo scenes are public (scripts/build-web.sh).
+scenes/*
+!scenes/desk.bonk
+!scenes/room.bonk
+!scenes/room.bonkcap

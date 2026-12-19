@@ -56,10 +56,14 @@ targets:
           - UIInterfaceOrientationLandscapeRight
     postBuildScripts:
       # web/install holds the over-the-air IPA itself; never ship it inside the app.
-      - name: Strip OTA files from bundle
+      # Only the demo scenes ship: scans viewed locally (web/local, or anything
+      # else left in web/scenes) are private and stay off the app.
+      - name: Strip OTA files and private scenes from bundle
         basedOnDependencyAnalysis: false
         script: |
-          rm -rf "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/web/install"
+          W="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/web"
+          rm -rf "$W/install" "$W/local"
+          find "$W/scenes" -type f ! -name desk.bonk ! -name room.bonk ! -name room.bonkcap -delete 2>/dev/null || true
     preBuildScripts:
       - name: Check web build
         basedOnDependencyAnalysis: false
