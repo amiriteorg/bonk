@@ -676,7 +676,11 @@ impl Scanner {
             // Coarse live cells (the phone, ≥ 1 cm) need one sample per depth
             // pixel, not per colour pixel: a quarter of the work. Fine cells
             // keep every colour pixel for their noise averaging.
-            stride: if cell >= 0.01 { 0 } else { 1 },
+            stride: if cell >= 0.008 { 0 } else { 1 },
+            // Live cells see fewer samples each: three sightings, not two,
+            // before a surfel counts (the phone's twin had 7.8 % stray
+            // specks against 0.6 % in a full re-fuse).
+            min_observations: if cell >= 0.008 { 3 } else { 2 },
             // Live: the tracker's poses. Drift correction needs the whole
             // capture (see bonk_scene::refine) and runs on re-fuse.
             align: false,
@@ -823,8 +827,13 @@ impl Scanner {
             },
         )
         .map_err(|e| JsError::new(&e))?;
+        let splats = self.map.to_splats();
+        // Free the scanning map before the twin is built: WebAssembly memory
+        // never shrinks, and keeping both pushed the phone's web view to
+        // 1.3 GB right after Finish.
+        self.map = SurfelMap::new(self.map.params);
         let scene = scene_from_scan(
-            self.map.to_splats(),
+            splats,
             gravity,
             voxel_size.clamp(0.01, 0.1),
             self.semantics.as_ref(),

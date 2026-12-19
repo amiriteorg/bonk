@@ -18,12 +18,15 @@ const $ = (id) => document.getElementById(id);
 /** Finest surfel size (m): 6 mm up close, 12 mm and 24 mm further away. */
 const CELL = 0.006;
 /**
- * Live on the phone, 12 / 24 / 48 mm: a quarter of the surfels. At 6 mm a
- * 5-minute scan reached 2 million surfels and the phone ran out of memory and
- * overheated. The raw capture keeps everything: `bonk fuse` (or opening the
- * .bonkcap) rebuilds the twin at full detail, with drift correction.
+ * Live on the phone, 8 / 16 / 32 mm, one sample per depth pixel. At 6 mm,
+ * every colour pixel, a 5-minute scan reached 2 million surfels and the phone
+ * ran out of memory and overheated (alongside a costly preview, since fixed).
+ * At 12 mm a 6-minute scan fused every frame with no thermal back-off, which
+ * left room to win detail back. The raw capture keeps everything: `bonk fuse`
+ * (or opening the .bonkcap) rebuilds the twin at full detail, with drift
+ * correction.
  */
-const LIVE_CELL = 0.012;
+const LIVE_CELL = 0.008;
 /** Splats drawn in the live preview at most (sparser, larger beyond that). */
 const PREVIEW_MAX = 250_000;
 /** Coverage tiles for the phone's AR overlay. */
