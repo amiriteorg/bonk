@@ -2,117 +2,183 @@
 
 # Bonk
 
-**Your room, mirrored — then bonked.** Film a desk, a kitchen or a street
-with your phone. Seconds later the same place is a physics playground in
-your browser: drop balls on your real desk, run dominoes across your real
-keyboard, throw things off your real table.
+**Scan your room with your phone. Get a physics-true digital twin where your
+robots and experiments run.** Bonk turns a LiDAR walk-around into a metric,
+gravity-aligned twin:
+- the socks on the floor become separate objects, simulated as cloth;
+- the mug becomes a ceramic rigid body.
 
-Everything runs locally. There's no cloud, no account and no upload.
+Then drop in a rover, an arm or a drone, or your own URDF robot, and drive
+it from JavaScript in the browser or Python on your machine. Everything
+runs locally. There is no cloud, no account and no upload.
 
-**Try it: [bonk.science](https://bonk.science)** (Chrome or Edge with WebGPU).
-It is a static page. Its Content-Security-Policy only allows connections
-back to its own origin, so a scan you drop on it cannot be sent anywhere.
+**Try it: [bonk.science](https://bonk.science)** (Chrome or Edge with
+WebGPU). The page's Content-Security-Policy only allows connections back to
+its own origin, so a scan you open there can't be sent anywhere.
 
 ![Bonk playground: 150 bodies rained onto the synthetic desk fixture](docs/playground.jpg)
 
-> The images here use the repo's **synthetic** desk fixture, not a real
-> scan. A GIF of the demo on a real desk scan is still open, see
-> [GAPS](docs/GAPS.md).
+> The images are of the repo's **synthetic** scenes, not a real scan. The
+> first real-phone scan is the top open item in [GAPS](docs/GAPS.md).
 
-<img src="docs/dominoes-fixture.gif" width="640" alt="50 dominoes cascading across the keyboard of the synthetic desk (4× slow motion)">
+## The loop
+
+1. **Scan.** Bonk Scan for iPhone/iPad (`apps/ios`) records ARKit LiDAR
+   depth, colour and pose. The phone fuses it into a twin in seconds, with
+   gravity from the IMU.
+   - On the web, **Replay phone scan** streams a recorded capture through
+     the exact same fusion path.
+2. **Understand.**
+   - Support planes (floor, desk) are found.
+   - Everything resting on them becomes an object, with a convex hull for
+     rigid things and a particle-spring cloth for fabric.
+   - Apple Vision on the phone names each object, and you can relabel
+     anything. The physics follows the label.
+3. **Play and experiment.**
+   - Throw things.
+   - Run 50 dominoes across your keyboard.
+   - Add robots: their lidar and cameras see the scanned room and its
+     loose objects.
+   - Write controllers in the browser, or run headless experiments from
+     Python.
+   - On the phone, switch to **AR**: the simulation is drawn over the
+     camera, registered to the real room.
 
 ## What works today
 
-Each line below is backed by the test or benchmark named. Anything else is
+Each line is backed by the test or benchmark named. Anything not listed is
 in [docs/GAPS.md](docs/GAPS.md).
 
-- **Formats.**
-  - SPZ v2, v3 and v4 (zstd) in; v3 and v4 out.
-  - 3DGS `.ply` in and out.
-  - PlayCanvas `.voxel.json` collision octrees in.
-  - Tests: `bonk-scene` unit tests and `tests/interop.rs`. The interop test
-    uses real splat-transform 3.13.1 output.
-- **One source of truth.**
-  - The `.bonk` bundle stores splats, a voxel field derived from them, the
-    gravity frame, objects and materials.
-  - Readers and writers refuse stale or drifted voxels. The drift check
-    looks for any 2–3 voxel shift on any axis, and our own bakes are held
-    to a 1-voxel bar.
-  - Tests: `bundle::tests`, `tests/interop.rs`.
+**Scanning**
+- **RGB-D fusion.** 48 synthetic LiDAR frames fuse to 134k surfels at
+  2.6 ms per frame.
+  - The twin registers 100% with ground truth.
+  - Desk and floor heights match the ground-truth bake within 1 cm.
+  - Tests: `fuse::tests`, `bench pipeline`.
+- **The iOS app builds and runs in the simulator.**
+  - Capture, AR and Vision have **not** run on a phone yet.
+  - Details: `apps/ios/README.md`.
+
+**Understanding**
+- **Segmentation** of a messy room. Two socks, a shoe and a ball on the
+  floor, plus keyboard, mug, books and monitor on the desk, each become
+  one object (IoU > 0.6).
+  - No desk legs become objects.
+  - The floor under a sock stays floor.
+  - On a synthetic phone scan, both socks come out as fabric.
+  - Tests: `segment::tests`.
+- **Rigid and cloth bodies with splats that move with them.**
+  - A kicked ball rolls away.
+  - A steel ball crumples a sock without tearing it or falling through.
+  - Untouched objects don't drift.
+  - Tests: `scanned_objects`.
+- **Identification.** Phone classifier labels map to physics categories,
+  the most confident usable label wins, and user labels beat everything.
+  - Tests: `bonkcap_becomes_a_playable_twin_with_objects`, `priors::tests`.
+
+**Robots** (URDF + Bonk sensor tags, Rapier multibodies)
+- **Rover:**
+  - its lidar measures a known wall within 4 cm;
+  - it wanders the messy room for 15 s without tipping or leaving the
+    scan (cliff sensor);
+  - from Python: 1.96 m in 20 s.
+- **Arm:** reaches commanded joint poses within 0.05 rad on the desk.
+- **Drone:** holds a hover within 8 cm, and flies a 0.3 m square within
+  5 cm from raw thrusts or setpoints, even at 60 Hz with a frame of
+  latency.
+- **Speed:** 6.7× real time headless with three robots, 9 objects and
+  2 cloths.
+- Tests: `tests::robots`, `bench pipeline`, `python/examples/rover_explore.py`.
+
+**Foundations** (Phases 0–1)
+- **Formats:** SPZ v2–v4, PLY, PlayCanvas `.voxel.json`, and the `.bonk`
+  bundle with SHA-256 provenance. Splat↔voxel drift is refused.
 - **Gravity is never guessed.**
-  - The world frame comes from the capture's gravity vector, or from the
-    user naming the up axis or tapping three floor points.
-  - Physics stays off until one of these happens.
-  - Tests: `gravity::tests`, `fixture::tests`.
-- **Rigid bodies against the real scene.**
-  - Balls land on the desk and roll off onto the floor.
-  - 50 dominoes stand on the keyboard (within 1.2 cm of the true key-top
-    height) and all fall.
-  - Tests: the `bonk-physics` tests.
-- **No tunnelling at 30 m/s.**
-  - 0 of 50,000 swept passes through a one-voxel slab (CI gate).
-  - 0 of 2,010 rigid throws.
-  - Source: [BENCH](docs/BENCH.md).
-- **500 rigid bodies at 60 fps** in Chrome WebGPU, with 3.5 ms of physics
-  per frame.
-  - Measured on an Apple M5 Pro. A mid-range desktop GPU hasn't been
-    measured yet.
-  - Natively, the p95 frame is 2.8 ms (CI gate: < 12 ms).
-  - Source: [BENCH](docs/BENCH.md).
-- **Masses come with uncertainty, and you can override them.**
-  - Mass comes from envelope volume × density × solidity, fused with
-    category priors.
-  - `bonk override --object mug --mass-kg 0.35` wins over any estimate.
-  - Tests: `bench mass`, `bonk-material` tests.
-- **Depth-correct occlusion.** A ball behind the real mug is hidden by the
-  mug ([ADR-0004](docs/adr/0004-web-runtime.md)).
+- **No tunnelling at 30 m/s** (0 / 50,000).
+- **500 bodies at 60 fps** in the browser.
+- Details: [BENCH](docs/BENCH.md).
 
 ## Quick start
 
-You need Rust ≥ 1.99, `wasm-bindgen-cli` 0.2.130 and a WebGPU browser
-(Chrome or Edge 113+).
+You need Rust ≥ 1.99, `wasm-bindgen-cli` 0.2.130 and a WebGPU browser.
 
 ```sh
 cargo install wasm-bindgen-cli --version 0.2.130 --locked
-./scripts/build-web.sh                 # WASM + web/scenes/desk.bonk from fixtures/
-./target/release/bonk serve web        # http://127.0.0.1:8787 — bound to localhost only
+./scripts/build-web.sh                 # WASM + demo scenes (desk, messy room, recorded phone scan)
+./target/release/bonk serve web        # http://127.0.0.1:8787 — localhost only
 ```
 
-In the playground:
+- **Messy room:** loads a scanned, segmented room.
+- **Replay phone scan:** watch the fusion happen.
+- **+ Rover / + Arm / + Drone,** then click in the scene to place it.
+- **Controller code…** to drive it yourself.
 
 | Input | Action |
 |---|---|
 | Click | Drop a ball |
 | Drag | Throw |
 | Right-drag | Orbit |
-| Wheel | Zoom |
-| Shift-drag | Pan |
-| 1 / 2 / 3 / 4 | Ball / crate / dominoes / look |
-| V | Show the collision voxels |
-| R | Rain 100 bodies |
-| C | Clear |
-| Space | Pause |
+| Arrow keys | Drive the selected rover |
+| L | Lidar view |
 
-**Keyboard dominoes** runs the Phase 1 demo. Drop your own `.spz`, `.ply`
-or `.bonk` file onto the page: it is processed in the tab and never leaves
-the machine. Add `?bench=500` to the URL to reproduce the performance
-numbers.
-
-Headless use:
+### Scan with your iPhone
 
 ```sh
-bonk inspect scan.spz
-bonk import scan.spz --up +y -o scan.bonk                      # or --gravity capture.json
-bonk import scan.ply --up +y --pc-voxels scan.voxel.json -o scan.bonk   # use SuperSplat voxels
-bonk check scan.bonk                                           # registration report, exit 1 on drift
-bonk override scan.bonk --object mug --material ceramic --mass-kg 0.35 -o scan.bonk
-bonk bench physics --bodies 500 | bench tunnel | bench mass | bench voxelize
+./scripts/build-web.sh && cd apps/ios && xcodegen && open BonkScan.xcodeproj
 ```
+
+Run on a LiDAR iPhone or iPad Pro. Walk slowly around the room, tap
+**Finish**, then **AR** to see the simulation in your room. See
+[apps/ios/README.md](apps/ios/README.md).
+
+### Robots from Python
+
+```python
+from bonk_sim import Sim                       # python/bonk_sim.py, stdlib only
+with Sim("room") as sim:                       # or a .bonk scan of your own room
+    rover = sim.add_robot("rover", at=(0.2, 0.75))
+    drone = sim.add_robot("drone", at=(-0.6, 0.3))
+    obs = sim.step(120, {rover: {"joints": {"left_wheel_joint": {"velocity": 8},
+                                            "right_wheel_joint": {"velocity": 8}}},
+                         drone: {"setpoint": {"position": [-0.6, 0.7, 0.3]}}})
+    print(min(obs[rover]["lidar"]["lidar"]), obs[drone]["lidar"]["altimeter"])
+```
+
+- `python3 python/examples/rover_explore.py` runs a full example.
+- Your own robot: `sim.add_robot("urdf", urdf=open("my_robot.urdf").read(), at=(x, z))`.
+- Sensors and actuators are declared with `<bonk_lidar>`, `<bonk_camera>`,
+  `<bonk_imu>` and `<bonk_rotor>` tags. See [robots/](robots/) and
+  [ADR-0007](docs/adr/0007-robotics.md).
+
+### Headless tools
+
+```sh
+bonk fuse capture.bonkcap -o room.bonk    # phone capture → segmented twin
+bonk import scan.spz --up +y -o scan.bonk  # Scaniverse/SuperSplat splats → twin
+bonk inspect room.bonk                     # stats, objects, masses, registration
+bonk override room.bonk --object 3 --material ceramic --mass-kg 0.35 -o room.bonk
+bonk sim room.bonk                         # JSON-lines simulation server
+bonk bench pipeline | physics | tunnel | mass | voxelize
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/bonk-scene` | splats, SPZ/PLY/PlayCanvas I/O, **RGB-D fusion**, voxel bake, gravity, **segmentation**, `.bonk` bundle, registration, fixtures |
+| `crates/bonk-material` | material and category priors, volume → mass with σ, classifier-label mapping, overrides |
+| `crates/bonk-physics` | Rapier world, **scanned objects (rigid and cloth)**, **robots (URDF, sensors, controllers)**, swept guard |
+| `crates/bonk-web` | the WASM API: playground, scanner, robots |
+| `crates/bonk-cli` | the `bonk` tool, including `sim` |
+| `web/` | WebGPU renderer (WGSL), scan module, robot controller sandbox |
+| `apps/ios` | **Bonk Scan**: ARKit LiDAR capture, AR viewer, Vision identification |
+| `robots/` | built-in robots as URDF |
+| `python/` | `bonk_sim.py` client and examples |
+| `docs/` | [ADRs](docs/adr), [BENCH](docs/BENCH.md), [GAPS](docs/GAPS.md), retros ([0](docs/PHASE-0.md), [1](docs/PHASE-1.md), [2–3](docs/PHASE-2-3.md)) |
 
 ## Deploy
 
-`bonk.science` is an assets-only Cloudflare Worker ([wrangler.jsonc](wrangler.jsonc)),
-with headers in [web/_headers](web/_headers).
+`bonk.science` is an assets-only Cloudflare Worker ([wrangler.jsonc](wrangler.jsonc)):
 
 ```sh
 ./scripts/build-web.sh && npx wrangler@4 deploy
@@ -120,29 +186,6 @@ with headers in [web/_headers](web/_headers).
 
 CI redeploys on every push to `main` once the repo secret
 `CLOUDFLARE_API_TOKEN` is set.
-
-## Layout
-
-| Path | What |
-|---|---|
-| `crates/bonk-scene` | splats, SPZ/PLY/PlayCanvas I/O, voxel bake, gravity frame, `.bonk` bundle, registration, fixtures |
-| `crates/bonk-material` | material priors, volume → mass with σ, user overrides |
-| `crates/bonk-physics` | Rapier world against the voxel field, swept-sphere guard, domino spawner |
-| `crates/bonk-web` | the wasm-bindgen API the browser calls |
-| `crates/bonk-cli` | the `bonk` tool |
-| `web/` | WebGPU splat + mesh renderer (WGSL), input, depth-sort worker |
-| `docs/` | [ADRs](docs/adr), [BENCH](docs/BENCH.md), [GAPS](docs/GAPS.md), [Phase 0](docs/PHASE-0.md) and [Phase 1](docs/PHASE-1.md) retros |
-
-## Roadmap
-
-1. ~~Formats~~
-2. ~~Drop a ball on your desk~~
-3. Phone capture in under 60 s (fork of Afterfield)
-4. Segmentation and learned materials (VoMP offline), plus the mug-shatter
-   demo
-5. Water, sand and an FPV drone (ShramkoGSFPV flight model)
-
-See [ADR-0003](docs/adr/0003-build-vs-fork.md) for what we reuse and why.
 
 ## Principles
 
@@ -155,7 +198,10 @@ See [ADR-0003](docs/adr/0003-build-vs-fork.md) for what we reuse and why.
 
 ## License
 
-MIT. Upstream credits: PlayCanvas splat-transform and SuperSplat (MIT),
-Niantic spz (MIT), Rapier (Apache-2.0), ShramkoGSFPV by Andrii Shramko (MIT;
-the approach behind our swept collision) and Afterfield (MIT; planned
-capture base).
+MIT. Upstream credits:
+- PlayCanvas splat-transform and SuperSplat (MIT);
+- Niantic spz (MIT);
+- Rapier (Apache-2.0);
+- ShramkoGSFPV by Andrii Shramko (MIT; the approach behind swept
+  collision);
+- Afterfield (MIT; future on-device 3DGS).

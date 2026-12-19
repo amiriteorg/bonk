@@ -2,6 +2,7 @@
 
 mod bench;
 mod serve;
+mod sim;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -84,6 +85,36 @@ enum Cmd {
         /// Fewer splats (for quick tests).
         #[arg(long)]
         small: bool,
+    },
+    /// Fuse a raw RGB-D capture (.bonkcap from Bonk Scan) into a playable .bonk twin.
+    Fuse {
+        capture: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Surfel size in metres.
+        #[arg(long, default_value_t = 0.01)]
+        cell: f32,
+        #[arg(long, default_value_t = 0.02)]
+        voxel_size: f32,
+        /// Keep loose things as part of the floor (skip object segmentation).
+        #[arg(long)]
+        no_segment: bool,
+    },
+    /// Record a synthetic LiDAR scan of the desk fixture as a .bonkcap (for demos and tests).
+    ScanFixture {
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 36)]
+        frames: usize,
+        /// Scan the messy room (socks, a shoe and a ball on the floor).
+        #[arg(long)]
+        clutter: bool,
+    },
+    /// Headless simulation server: JSON lines on stdin/stdout (see python/bonk_sim.py).
+    Sim {
+        /// "room" (synthetic phone scan of the messy room), "desk", or a .bonk file.
+        #[arg(default_value = "room")]
+        scene: String,
     },
     /// Headless benchmarks.
     Bench {
@@ -301,6 +332,78 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 opath.display()
             );
         }
+        Cmd::Fuse {
+            capture,
+            out,
+            cell,
+            voxel_size,
+            no_segment,
+        } => {
+            let cap = bonk_scene::capture::Capture::read(&read(&capture)?)?;
+            let mut map = bonk_scene::fuse::SurfelMap::new(bonk_scene::fuse::FuseParams {
+                cell,
+                ..Default::default()
+            });
+            for f in &cap.frames {
+                map.integrate(f)?;
+            }
+            let mut scene =
+                Scene::from_source(map.to_splats(), cap.gravity).map_err(|e| e.to_string())?;
+            scene
+                .bake_voxels(VoxelizeParams {
+                    voxel_size,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            let report =
+                registration::check(&scene, &Thresholds::default()).map_err(|e| e.to_string())?;
+            if !report.passed {
+                return Err(report.reason.unwrap_or_default());
+            }
+            if !no_segment {
+                scene
+                    .segment_objects(&bonk_scene::segment::SegmentParams::default())
+                    .map_err(|e| e.to_string())?;
+                bonk_material::estimate_all(&mut scene);
+            }
+            write(&out, &bundle::write(&scene).map_err(|e| e.to_string())?)?;
+            eprintln!(
+                "fused {} frames from {:?} → {} surfels, {} solid voxels, {} objects → {}",
+                cap.frames.len(),
+                cap.device,
+                scene.splats.len(),
+                scene.voxels.as_ref().map_or(0, |v| v.grid.count()),
+                scene.objects.len(),
+                out.display()
+            );
+            for o in &scene.objects {
+                let m = o.effective_mass().map_or(String::new(), |m| {
+                    format!(" {:.0} g ±{:.0}", m.mean * 1000.0, m.std * 1000.0)
+                });
+                eprintln!("  #{:<3} {:<8} {:?}{m}", o.id, o.label, o.bounds.min);
+            }
+        }
+        Cmd::ScanFixture {
+            out,
+            frames,
+            clutter,
+        } => {
+            let f = fixture::desk(if clutter {
+                fixture::DeskOptions::cluttered()
+            } else {
+                fixture::DeskOptions::full()
+            });
+            let truth =
+                Scene::from_source(f.splats_source, f.gravity).map_err(|e| e.to_string())?;
+            let cap = fixture::scan(&truth.splats, frames);
+            write(&out, &cap.write()?)?;
+            eprintln!(
+                "wrote {} ({} synthetic LiDAR frames)",
+                out.display(),
+                cap.frames.len()
+            );
+        }
+        Cmd::Sim { scene } => sim::serve(&scene)?,
         Cmd::Bench { which } => bench::run(which)?,
         Cmd::Serve { dir, port } => serve::serve(&dir, port)?,
     }

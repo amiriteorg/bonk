@@ -40,8 +40,11 @@ jobs:
             --objects fixtures/desk.objects.json --pc-voxels fixtures/desk.voxel.json -o /tmp/desk-pc.bonk
           ./target/release/bonk check /tmp/desk-pc.bonk
           ./target/release/bonk inspect /tmp/desk-pc.bonk
+      - name: "gate: Python drives a rover and a drone in the scanned messy room"
+        run: python3 python/examples/rover_explore.py
       - name: bench report (informational)
         run: |
+          ./target/release/bonk bench pipeline
           ./target/release/bonk bench tunnel-rigid --bodies 600
           ./target/release/bonk bench voxelize
           ./target/release/bonk bench mass

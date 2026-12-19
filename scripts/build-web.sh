@@ -21,4 +21,9 @@ mkdir -p web/scenes
   --objects fixtures/desk.objects.json \
   -o web/scenes/desk.bonk
 
+# The messy room: a synthetic LiDAR walk-around (.bonkcap, for "Replay phone
+# scan") and the twin fused + segmented from it (room.bonk).
+./target/release/bonk scan-fixture --clutter --frames 48 -o web/scenes/room.bonkcap
+./target/release/bonk fuse web/scenes/room.bonkcap -o web/scenes/room.bonk
+
 echo "built. serve with: ./target/release/bonk serve web   (http://127.0.0.1:8787)"

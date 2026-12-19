@@ -10,12 +10,15 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod bundle;
+pub mod capture;
 pub mod fixture;
+pub mod fuse;
 pub mod gravity;
 pub mod math;
 pub mod object;
 pub mod ply;
 pub mod registration;
+pub mod segment;
 pub mod splat;
 pub mod spz;
 pub mod voxel;
@@ -24,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use gravity::{GravityFrame, GravitySource};
-pub use object::{Estimate, MaterialSource, ObjectId, PhysicalMaterial, SceneObject};
+pub use object::{Estimate, LabelSource, MaterialSource, ObjectId, PhysicalMaterial, SceneObject};
 pub use splat::{Aabb, SplatCloud};
 pub use voxel::{VoxelGrid, VoxelizeParams};
 
@@ -170,6 +173,46 @@ impl Scene {
             })
             .collect();
         self.object_ids = Some(ids);
+    }
+
+    /// Segment the scan into support surfaces and loose objects (see
+    /// [`segment`]). Replaces the object table with one movable object per
+    /// segment, labelled by its geometric guess, and tags every splat with
+    /// its object id. Returns the number of objects found.
+    pub fn segment_objects(
+        &mut self,
+        params: &segment::SegmentParams,
+    ) -> Result<usize, SceneError> {
+        let v = self
+            .voxels
+            .as_ref()
+            .ok_or_else(|| SceneError::Format("bake voxels before segmenting".into()))?;
+        let seg = segment::segment(&self.splats, &v.grid, params);
+        if seg.objects.len() >= ObjectId::MAX as usize {
+            return Err(SceneError::Format("too many objects".into()));
+        }
+        let mut ids = vec![object::BACKGROUND; self.splats.len()];
+        self.objects.clear();
+        self.materials.clear();
+        for (i, o) in seg.objects.iter().enumerate() {
+            let id = (i + 1) as ObjectId;
+            for &s in &o.splats {
+                ids[s as usize] = id;
+            }
+            self.objects.push(SceneObject {
+                id,
+                label: o.guess.label().into(),
+                bounds: o.bounds.into(),
+                material: None,
+                mass_kg: None,
+                mass_override_kg: None,
+                movable: true,
+                label_source: LabelSource::Geometry,
+                voxels: o.voxels.clone(),
+            });
+        }
+        self.object_ids = Some(ids);
+        Ok(seg.objects.len())
     }
 
     pub fn stats(&self) -> SceneStats {

@@ -11,6 +11,9 @@ rust-version.workspace = true
 bonk-scene.workspace = true
 bonk-material.workspace = true
 rapier3d.workspace = true
+roxmltree = "0.21"
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

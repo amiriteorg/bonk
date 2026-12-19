@@ -1,0 +1,253 @@
+import Accelerate
+import ARKit
+import Synchronization
+
+/// Keyframes packed for the web side but not yet acknowledged with `frameDone`.
+/// Bytes per frame: depth f32le (w*h*4) | confidence u8 (w*h, if hasConfidence) | rgb u8 (w*h*3).
+final class FrameStore: Sendable {
+    static let maxPending = 4
+
+    private struct State {
+        var frames: [Int: Data] = [:]
+        var nextId = 1
+        var accepting = false
+    }
+    private let state = Mutex(State())
+
+    /// Frames are only accepted after the web side said `ready`, and while scanning.
+    func setAccepting(_ on: Bool) { state.withLock { $0.accepting = on } }
+
+    var hasRoom: Bool { state.withLock { $0.accepting && $0.frames.count < Self.maxPending } }
+
+    /// Stores the bytes and returns their id, or nil when not accepting or full.
+    func insert(_ bytes: Data) -> Int? {
+        state.withLock { s -> Int? in
+            guard s.accepting, s.frames.count < Self.maxPending else { return nil }
+            let id = s.nextId
+            s.nextId += 1
+            s.frames[id] = bytes
+            return id
+        }
+    }
+
+    func bytes(for id: Int) -> Data? { state.withLock { $0.frames[id] } }
+    func remove(_ id: Int) { state.withLock { _ = $0.frames.removeValue(forKey: id) } }
+    func removeAll() { state.withLock { $0.frames.removeAll() } }
+}
+
+/// The JSON metadata passed to `window.bonkNative.frame(id, meta)`.
+struct FrameMeta: Encodable {
+    let width: Int
+    let height: Int
+    /// fx, fy, cx, cy scaled to the depth resolution.
+    let intrinsics: [Float]
+    /// camera-to-world, 16 floats column-major (ARKit camera convention, landscape-right).
+    let pose: [Float]
+    let timestamp: Double
+    let hasConfidence: Bool
+}
+
+/// ARSession delegate: picks keyframes and packs them for the web side.
+/// Runs on its own serial queue so packing never blocks the UI.
+final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
+    static let minTranslation: Float = 0.03                 // metres
+    static let minRotationCos: Float = cos(3 * .pi / 180)   // 3 degrees
+    static let minInterval: TimeInterval = 0.2              // seconds
+
+    let queue = DispatchQueue(label: "science.bonk.scan.capture", qos: .userInitiated)
+    private let store: FrameStore
+    private let images: KeyframeImages
+    private let onFrame: @MainActor (Int, String) -> Void
+    private let onTracking: @MainActor (String, Bool) -> Void
+    private let onError: @MainActor (String) -> Void
+
+    // Only touched on `queue`.
+    private var lastPose: simd_float4x4?
+    private var lastTime: TimeInterval = -.infinity
+
+    init(store: FrameStore,
+         images: KeyframeImages,
+         onFrame: @escaping @MainActor (Int, String) -> Void,
+         onTracking: @escaping @MainActor (String, Bool) -> Void,
+         onError: @escaping @MainActor (String) -> Void) {
+        self.store = store
+        self.images = images
+        self.onFrame = onFrame
+        self.onTracking = onTracking
+        self.onError = onError
+    }
+
+    func reset() {
+        queue.async { self.lastPose = nil; self.lastTime = -.infinity }
+    }
+
+    // MARK: ARSessionDelegate (called on `queue`)
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        let camera = frame.camera
+        guard case .normal = camera.trackingState,
+              frame.timestamp - lastTime >= Self.minInterval,
+              lastPose.map({ Self.moved(from: $0, to: camera.transform) }) ?? true,
+              store.hasRoom,
+              let depth = frame.smoothedSceneDepth ?? frame.sceneDepth,
+              let packed = Self.pack(frame, depth: depth),
+              let json = try? String(decoding: JSONEncoder().encode(packed.meta), as: UTF8.self),
+              let id = store.insert(packed.bytes)
+        else { return }
+        lastPose = camera.transform
+        lastTime = frame.timestamp
+        let onFrame = self.onFrame
+        DispatchQueue.main.async { MainActor.assumeIsolated { onFrame(id, json) } }
+        // Colour copy for object identification after Finish (see Classifier.swift).
+        if let jpeg = KeyframeImages.jpeg(from: frame.capturedImage) { images.insert(jpeg, for: id) }
+    }
+
+    func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
+        let (text, ok) = Self.describe(camera.trackingState)
+        let onTracking = self.onTracking
+        DispatchQueue.main.async { MainActor.assumeIsolated { onTracking(text, ok) } }
+    }
+
+    func session(_ session: ARSession, didFailWithError error: any Error) {
+        let message = "AR session failed: \(error.localizedDescription)"
+        let onError = self.onError
+        DispatchQueue.main.async { MainActor.assumeIsolated { onError(message) } }
+    }
+
+    // MARK: Keyframe selection
+
+    static func moved(from a: simd_float4x4, to b: simd_float4x4) -> Bool {
+        let ta = SIMD3(a.columns.3.x, a.columns.3.y, a.columns.3.z)
+        let tb = SIMD3(b.columns.3.x, b.columns.3.y, b.columns.3.z)
+        if simd_distance(ta, tb) > minTranslation { return true }
+        // cos(angle of Ra^T Rb) = (trace - 1) / 2
+        func c(_ v: SIMD4<Float>) -> SIMD3<Float> { SIMD3(v.x, v.y, v.z) }
+        let trace = simd_dot(c(a.columns.0), c(b.columns.0))
+            + simd_dot(c(a.columns.1), c(b.columns.1))
+            + simd_dot(c(a.columns.2), c(b.columns.2))
+        return (trace - 1) / 2 < minRotationCos
+    }
+
+    static func describe(_ state: ARCamera.TrackingState) -> (String, Bool) {
+        switch state {
+        case .normal: return ("Tracking", true)
+        case .notAvailable: return ("Tracking unavailable", false)
+        case .limited(.initializing): return ("Initializing — move slowly", false)
+        case .limited(.excessiveMotion): return ("Slow down", false)
+        case .limited(.insufficientFeatures): return ("Too few features — add light or texture", false)
+        case .limited(.relocalizing): return ("Relocalizing", false)
+        case .limited: return ("Tracking limited", false)
+        }
+    }
+
+    // MARK: Frame packing
+
+    /// Depth f32 | confidence u8 | rgb u8 at depth resolution, plus metadata.
+    /// The confidence block is present only when `hasConfidence` is true (web/scan.js reads it that way).
+    /// ARKit always supplies a confidence map with LiDAR depth, so in practice it is always there.
+    static func pack(_ frame: ARFrame, depth: ARDepthData) -> (bytes: Data, meta: FrameMeta)? {
+        let depthMap = depth.depthMap
+        guard CVPixelBufferGetPixelFormatType(depthMap) == kCVPixelFormatType_DepthFloat32 else { return nil }
+        let w = CVPixelBufferGetWidth(depthMap), h = CVPixelBufferGetHeight(depthMap)
+        guard w > 0, h > 0, w % 2 == 0, h % 2 == 0 else { return nil }
+        let n = w * h
+
+        let confidence = depth.confidenceMap.flatMap { conf in
+            CVPixelBufferGetPixelFormatType(conf) == kCVPixelFormatType_OneComponent8
+                && CVPixelBufferGetWidth(conf) == w && CVPixelBufferGetHeight(conf) == h ? conf : nil
+        }
+        let hasConfidence = confidence != nil
+        let rgbOffset = n * 4 + (hasConfidence ? n : 0)
+        var bytes = Data(count: rgbOffset + n * 3)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  copyRows(depthMap, rowBytes: w * 4, height: h, into: base) else { return false }
+            if let confidence, !copyRows(confidence, rowBytes: w, height: h, into: base + n * 4) { return false }
+            return downsampleRGB(frame.capturedImage, width: w, height: h, into: base + rgbOffset)
+        }
+        guard ok else { return nil }
+
+        let camera = frame.camera
+        let k = camera.intrinsics
+        let sx = Float(w) / Float(camera.imageResolution.width)
+        let sy = Float(h) / Float(camera.imageResolution.height)
+        let t = camera.transform
+        let pose = [t.columns.0, t.columns.1, t.columns.2, t.columns.3].flatMap { [$0.x, $0.y, $0.z, $0.w] }
+        let meta = FrameMeta(
+            width: w, height: h,
+            intrinsics: [k.columns.0.x * sx, k.columns.1.y * sy, k.columns.2.x * sx, k.columns.2.y * sy],
+            pose: pose,
+            timestamp: frame.timestamp,
+            hasConfidence: hasConfidence)
+        return (bytes: bytes, meta: meta)
+    }
+
+    /// Copies a single-plane buffer row by row, dropping any row padding.
+    static func copyRows(_ buffer: CVPixelBuffer, rowBytes: Int, height: Int, into dst: UnsafeMutableRawPointer) -> Bool {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let src = CVPixelBufferGetBaseAddress(buffer) else { return false }
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        guard stride >= rowBytes else { return false }
+        for row in 0..<height {
+            (dst + row * rowBytes).copyMemory(from: src + row * stride, byteCount: rowBytes)
+        }
+        return true
+    }
+
+    /// YCbCr 4:2:0 bi-planar camera image -> RGB8 at width x height (area-filtered by vImage).
+    static func downsampleRGB(_ image: CVPixelBuffer, width w: Int, height h: Int, into dst: UnsafeMutableRawPointer) -> Bool {
+        let argbData = UnsafeMutableRawPointer.allocate(byteCount: w * h * 4, alignment: 64)
+        defer { argbData.deallocate() }
+        guard downsampleARGB(image, width: w, height: h, into: argbData) else { return false }
+        var argb = vImage_Buffer(data: argbData, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+        var rgb = vImage_Buffer(data: dst, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 3)
+        return vImageConvert_ARGB8888toRGB888(&argb, &rgb, vImage_Flags(kvImageNoFlags)) == kvImageNoError
+    }
+
+    /// YCbCr 4:2:0 bi-planar camera image -> ARGB8888 (alpha 255) at width x height; both even.
+    static func downsampleARGB(_ image: CVPixelBuffer, width w: Int, height h: Int, into dst: UnsafeMutableRawPointer) -> Bool {
+        guard w > 0, h > 0, w % 2 == 0, h % 2 == 0 else { return false }
+        var range: vImage_YpCbCrPixelRange
+        switch CVPixelBufferGetPixelFormatType(image) {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            range = vImage_YpCbCrPixelRange(Yp_bias: 0, CbCr_bias: 128, YpRangeMax: 255, CbCrRangeMax: 255,
+                                            YpMax: 255, YpMin: 0, CbCrMax: 255, CbCrMin: 0)
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+            range = vImage_YpCbCrPixelRange(Yp_bias: 16, CbCr_bias: 128, YpRangeMax: 235, CbCrRangeMax: 240,
+                                            YpMax: 235, YpMin: 16, CbCrMax: 240, CbCrMin: 16)
+        default:
+            return false
+        }
+        guard CVPixelBufferGetPlaneCount(image) == 2 else { return false }
+
+        // ITU-R BT.601, as used for ARKit's captured image.
+        var matrix = vImage_YpCbCrToARGBMatrix(Yp: 1, Cr_R: 1.402, Cr_G: -0.714136, Cb_G: -0.344136, Cb_B: 1.772)
+        var info = vImage_YpCbCrToARGB()
+        guard vImageConvert_YpCbCrToARGB_GenerateConversion(
+            &matrix, &range, &info, kvImage420Yp8_CbCr8, kvImageARGB8888, vImage_Flags(kvImageNoFlags)) == kvImageNoError
+        else { return false }
+
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        func plane(_ i: Int) -> vImage_Buffer? {
+            guard let p = CVPixelBufferGetBaseAddressOfPlane(image, i) else { return nil }
+            return vImage_Buffer(data: p,
+                                 height: vImagePixelCount(CVPixelBufferGetHeightOfPlane(image, i)),
+                                 width: vImagePixelCount(CVPixelBufferGetWidthOfPlane(image, i)),
+                                 rowBytes: CVPixelBufferGetBytesPerRowOfPlane(image, i))
+        }
+        guard var srcY = plane(0), var srcC = plane(1) else { return false }
+
+        let n = w * h
+        let scratch = UnsafeMutableRawPointer.allocate(byteCount: n + n / 2, alignment: 64)
+        defer { scratch.deallocate() }
+        var y = vImage_Buffer(data: scratch, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w)
+        var c = vImage_Buffer(data: scratch + n, height: vImagePixelCount(h / 2), width: vImagePixelCount(w / 2), rowBytes: w)
+        var argb = vImage_Buffer(data: dst, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: w * 4)
+        let flags = vImage_Flags(kvImageNoFlags)
+        return vImageScale_Planar8(&srcY, &y, nil, flags) == kvImageNoError
+            && vImageScale_CbCr8(&srcC, &c, nil, flags) == kvImageNoError
+            && vImageConvert_420Yp8_CbCr8ToARGB8888(&y, &c, &argb, &info, nil, 255, flags) == kvImageNoError
+    }
+}

@@ -6,6 +6,9 @@
 //! a one-voxel-thick desk. [`sweep`] provides the same guarantee for
 //! kinematic movers (drone, projectiles) without a rigid body.
 
+pub mod controllers;
+pub mod objects;
+pub mod robot;
 pub mod sweep;
 
 use bonk_scene::math::{Quat, Vec3};
@@ -45,8 +48,16 @@ impl SimMaterial {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Shape {
-    Ball { radius: f32 },
-    Cuboid { half_extents: Vec3 },
+    Ball {
+        radius: f32,
+    },
+    Cuboid {
+        half_extents: Vec3,
+    },
+    /// A scanned object's convex hull; `inner` is a conservative inscribed radius.
+    Hull {
+        inner: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +99,9 @@ struct Body {
     handle: RigidBodyHandle,
     shape: Shape,
     color: [f32; 4],
+    /// Scene objects (scanned socks, mugs, cloth particles) are drawn by their
+    /// splats, not as meshes, and survive `clear`.
+    scene: bool,
 }
 
 /// Floats per body in [`PhysicsScene::write_instances`].
@@ -100,6 +114,11 @@ pub struct PhysicsScene {
     prev: Vec<Vec3>,
     guard_hits: u64,
     swept_guard: bool,
+    /// Bodies that carry splats (see `objects.rs`).
+    bones: Vec<objects::Bone>,
+    /// Per-splat bone index + 1 (0 = static scene).
+    splat_bones: Vec<u32>,
+    robots: Vec<robot::Robot>,
 }
 
 fn v(a: Vec3) -> Vector {
@@ -145,6 +164,9 @@ impl PhysicsScene {
             prev: Vec::new(),
             guard_hits: 0,
             swept_guard: true,
+            bones: Vec::new(),
+            splat_bones: Vec::new(),
+            robots: Vec::new(),
         }
     }
 
@@ -173,6 +195,7 @@ impl PhysicsScene {
         let builder = match spec.shape {
             Shape::Ball { radius } => ColliderBuilder::ball(radius),
             Shape::Cuboid { half_extents: h } => ColliderBuilder::cuboid(h[0], h[1], h[2]),
+            Shape::Hull { inner } => ColliderBuilder::ball(inner),
         };
         let mut builder = builder
             .friction(spec.material.friction)
@@ -183,6 +206,7 @@ impl PhysicsScene {
         };
         self.world.insert_collider(builder.build(), Some(handle));
         self.bodies.push(Body {
+            scene: false,
             handle,
             shape: spec.shape,
             color: spec.color,
@@ -190,11 +214,13 @@ impl PhysicsScene {
         self.bodies.len() - 1
     }
 
-    /// Remove all dynamic bodies.
+    /// Remove every body the user spawned (scanned objects stay).
     pub fn clear(&mut self) {
-        for b in self.bodies.drain(..) {
+        let (keep, gone): (Vec<Body>, Vec<Body>) = self.bodies.drain(..).partition(|b| b.scene);
+        for b in gone {
             self.world.remove_body_with_colliders(b.handle, true);
         }
+        self.bodies = keep;
     }
 
     /// Advance by one fixed step, then run the swept-voxel guard.
@@ -204,7 +230,9 @@ impl PhysicsScene {
             let t = self.world.bodies[b.handle].translation();
             [t.x, t.y, t.z]
         }));
+        self.robots_pre_step();
         self.world.step();
+        self.robots_post_step(STEP_DT);
         if self.swept_guard {
             self.guard_tunnelling();
         }
@@ -220,6 +248,7 @@ impl PhysicsScene {
             let r = match b.shape {
                 Shape::Ball { radius } => radius,
                 Shape::Cuboid { half_extents: h } => h[0].min(h[1]).min(h[2]),
+                Shape::Hull { inner } => inner,
             } * 0.8;
             let rb = &self.world.bodies[b.handle];
             let t = rb.translation();
@@ -299,6 +328,7 @@ impl PhysicsScene {
         match self.bodies[i].shape {
             Shape::Ball { radius } => radius,
             Shape::Cuboid { half_extents } => half_extents[1],
+            Shape::Hull { inner } => inner,
         }
     }
 
@@ -334,16 +364,21 @@ impl PhysicsScene {
         out.clear();
         out.reserve(self.bodies.len() * INSTANCE_FLOATS);
         for (i, b) in self.bodies.iter().enumerate() {
+            if b.scene {
+                continue;
+            }
             let (p, q) = self.body_pose(i);
             let (kind, h) = match b.shape {
                 Shape::Ball { radius } => (0.0, [radius; 3]),
                 Shape::Cuboid { half_extents } => (1.0, half_extents),
+                Shape::Hull { inner } => (0.0, [inner; 3]),
             };
             let shadow = self.surface_below(p, 5.0).unwrap_or(-1e9);
             out.extend_from_slice(&[p[0], p[1], p[2], kind, h[0], h[1], h[2], shadow]);
             out.extend_from_slice(&q);
             out.extend_from_slice(&b.color);
         }
+        self.write_robot_instances(out);
     }
 
     /// Stand `count` dominoes on the scene surface along `start → end`

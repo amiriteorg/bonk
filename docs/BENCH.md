@@ -77,6 +77,25 @@ headroom**. It is unverified on a mid-range discrete GPU.
 | Same scene baked from our encoder vs upstream SPZ | interop test | within 1.7% (was 29% before grid phase alignment, see PHASE-1.md) |
 | Domino resting height vs true keyboard top | `fifty_dominoes_fall_across_the_keyboard` | within 1.2 cm (bound: 1 voxel) |
 
+## Scan → twin → robots (native)
+
+`bonk bench pipeline` uses a synthetic 48-frame LiDAR walk-around (256×192, iPhone-like intrinsics) of the messy room:
+
+| stage | result |
+|---|---|
+| RGB-D fusion | 127 ms total, **2.6 ms per frame** → 134k surfels |
+| Voxel bake (2 cm) | 491 ms (includes SPZ quantisation of the surfels) |
+| Segmentation + materials | 39 ms → 9 objects (2 cloth socks, ball, shoe, keyboard, books, mug, monitor ×2) |
+| Physics world (static field minus objects, hulls, cloth) | 5 ms |
+| 10 s with rover (lidar wander) + arm + drone (setpoint), 9 objects, 2 cloths | 1.50 s wall time → **6.7× real time**; reading all 3 robots' sensors costs 2.15 ms |
+
+Browser (Chrome 148, M5 Pro): the messy room with rover, arm and a user-coded drone ran at 60 fps with 6 ms of physics per frame.
+
+Drone flight (tests `drone_*`): a 0.3 m square at 0.6 m altitude is tracked within **5 cm** by:
+- the 120 Hz autopilot;
+- raw-thrust control at 60 Hz with a frame of latency;
+- setpoints from 60 Hz code.
+
 ## Mass vs ground truth — synthetic only
 
 `bonk bench mass`. The fixture's "true" masses are values we chose, not

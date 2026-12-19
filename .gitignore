@@ -5,3 +5,5 @@
 !fixtures/*.bonk
 .DS_Store
 node_modules
+/apps/ios/BonkScan.xcodeproj
+/apps/ios/build

@@ -28,28 +28,42 @@ CI or a recording proves it.
 | Throw on touch devices | Pointer events work, but it hasn't been tested on a phone. Two-finger orbit and pinch aren't implemented; right-drag orbit is mouse-only. |
 | Floaters in real scans | The voxelizer keeps any opaque splat cluster, so floaters become invisible obstacles. Needs a connected-component or floater filter. splat-transform's `--filter-floaters` is an option at import time. |
 
-## Phase 2: Capture (not started)
+## Scanner (Phase 2) — built, not yet run on hardware
 
-- `bonk-capture` (fork of Afterfield): guided capture, IMU gravity, on-device bake, `.bonk` export, "open playground" handoff.
-- Thermal and latency matrix for the full capture → train → export → play loop on LiDAR iPhones.
-- `bonk-lan`: mDNS discovery and chunked transfer to the user's own GPU, storing nothing. The crate isn't created yet (ADR-0001).
+| item | status |
+|---|---|
+| **First scan on a real LiDAR iPhone** | **Open, top priority.** These have only run against synthetic frames and in the simulator (no ARKit, no WebGPU, no Metal drawables there): `apps/ios` capture, frame packing, intrinsics scaling, the WKWebView fusion bridge, the AR viewer, and Vision identification. Plug in the iPhone 18 Pro Max, click "Always Allow" on the codesign keychain prompt once, and run from Xcode. |
+| Scan-to-play time and thermals on device | Unmeasured. Native fusion is 2.6 ms per 256×192 frame on an M5 Pro; WASM on a phone will be slower. |
+| Surfel splats vs trained 3DGS | By design for now (ADR-0005). They look coarser than a trained scan. On-device 3DGS training (the Afterfield path) or a LAN GPU (`bonk-lan`, not built) would replace the render layer. |
+| Colour resolution | Fusion colour is sampled at depth resolution (256×192). |
+| Loop closure / drift | We trust ARKit's poses. Long scans with ARKit drift produce doubled surfaces; there is no pose-graph correction. |
+| Moving people and pets during a scan | No free-space carving; they leave ghosts. |
+| Android | WebXR depth-sensing scan page not built. It would feed the same `Scanner` API. |
+| Holes under moved objects | The floor under a sock was never seen, so moving the sock shows a hole in the splats (physics floor stays solid). Needs inpainting. |
 
-## Phase 3: Understanding (partially started)
+## Understanding (Phase 3) — partly built
 
-- Started: `bonk-material` has a material prior table, envelope-volume Monte Carlo → mass with σ, inverse-variance fusion with category priors, and user overrides (`bonk override`). These are stored in the bundle.
-- Missing:
-  - open-vocabulary segmentation;
-  - VoMP inference (offline, CUDA; ADR-0003);
-  - the knock-the-mug demo with fracture;
-  - the RC car;
-  - an in-playground override UI (today it's CLI only);
-  - the 5-person blind test;
-  - measured masses of five real objects.
-- Object segmentation today comes from bounding boxes in `objects.json`. Fixture objects are static scenery: they can't yet be "freed" into rigid bodies.
+| item | status |
+|---|---|
+| Segmentation | Geometric, on every scan (ADR-0006). Tested on the fixture and a synthetic phone scan. Two touching objects merge; objects thinner than a voxel stay part of their support. |
+| Identification | Apple Vision on device, plus geometric guess, plus user relabel. **Vision's label vocabulary has not been checked against real crops**: `category_for_label` maps by keyword, and real identifiers may need more synonyms. |
+| VoMP (E, ν, ρ) | Not integrated: offline, CUDA (ADR-0003). Priors plus volume × density stand in. |
+| Measured-mass benchmark (5 real objects), blind "looks right" test | Open: needs real scans. |
+| Fracture (Fracture-GS style MPM) | Not started. |
+| Cloth | Particle-spring cloth from the scanned surface. No self-collision within a cloth, no bending model beyond 2-ring springs, no wrinkles in the splats (translation-only skinning). |
 
-## Phase 4 (not started)
+## Robots — built
 
-GPU MPM particles (flood, sand, fire), FPV drone (port ShramkoGSFPV's flight model, credited), WebHID radio, WebXR hands, standalone-HTML export and PWA, the launch video.
+| item | status |
+|---|---|
+| URDF meshes (STL/DAE) | Not loaded; collision must use primitives. |
+| Camera RGB | Depth only. |
+| ROS 2 bridge | Not built. `bonk sim` JSON lines is the seam. |
+| Actuator realism | No joint friction, backlash, motor current or thermal models; wheels are ideal velocity servos with a torque limit. |
+| Closed chains | Not supported (multibody trees only). |
+| Robots after relabeling | Relabeling an object rebuilds the physics world, which removes placed robots. |
+| Teleop | Arrow keys drive the selected rover only. |
+| FPV with radio (WebHID) | Not started. |
 
 ## Brief inputs we didn't have
 

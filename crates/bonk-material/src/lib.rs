@@ -68,6 +68,13 @@ pub fn estimate_all(scene: &mut Scene) {
 
 /// Combine independent estimates by inverse-variance weighting.
 pub fn fuse(a: Estimate, b: Estimate) -> Estimate {
+    // A non-finite estimate carries no information.
+    if !(a.mean.is_finite() && a.std.is_finite()) {
+        return b;
+    }
+    if !(b.mean.is_finite() && b.std.is_finite()) {
+        return a;
+    }
     if a.std == 0.0 {
         return a;
     }
@@ -84,8 +91,10 @@ pub fn fuse(a: Estimate, b: Estimate) -> Estimate {
 /// Product of independent estimates (first-order error propagation).
 pub fn product(a: Estimate, b: Estimate) -> Estimate {
     let mean = a.mean * b.mean;
-    let rel = (a.relative().powi(2) + b.relative().powi(2)).sqrt();
-    Estimate::new(mean, mean.abs() * rel)
+    // First-order propagation written without relative errors, so a zero mean
+    // (e.g. an empty envelope) stays finite instead of 0 × ∞.
+    let std = ((a.std * b.mean).powi(2) + (b.std * a.mean).powi(2)).sqrt();
+    Estimate::new(mean, std)
 }
 
 #[cfg(test)]
@@ -94,6 +103,15 @@ mod tests {
 
     #[test]
     fn fuse_prefers_confident_estimate() {
+        assert_eq!(
+            fuse(Estimate::new(f32::NAN, f32::NAN), Estimate::new(1.0, 0.1)),
+            Estimate::new(1.0, 0.1)
+        );
+        assert!(
+            product(Estimate::new(0.0, 0.0), Estimate::new(800.0, 600.0))
+                .std
+                .is_finite()
+        );
         let f = fuse(Estimate::new(1.0, 0.1), Estimate::new(2.0, 1.0));
         assert!((f.mean - 1.0099).abs() < 1e-3);
         assert!(f.std < 0.1);

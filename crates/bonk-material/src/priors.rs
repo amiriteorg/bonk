@@ -98,6 +98,14 @@ const TABLE: &[Row] = &[
         poisson: (0.3, 0.1),
     },
     Row {
+        name: "fabric",
+        density: (350.0, 150.0),
+        friction: (0.8, 0.15),
+        restitution: (0.05, 0.05),
+        youngs_gpa: (0.005, 0.004),
+        poisson: (0.3, 0.1),
+    },
+    Row {
         name: "stone",
         density: (2400.0, 250.0),
         friction: (0.55, 0.1),
@@ -121,9 +129,12 @@ fn to_material(r: &Row) -> PhysicalMaterial {
     }
 }
 
-/// Look up a material by name (case-insensitive).
+/// Look up a material by name (case-insensitive). "unknown" is the wide prior.
 pub fn material(name: &str) -> Option<PhysicalMaterial> {
     let n = name.trim().to_ascii_lowercase();
+    if n == "unknown" {
+        return Some(unknown());
+    }
     TABLE.iter().find(|r| r.name == n).map(to_material)
 }
 
@@ -226,6 +237,52 @@ const CATEGORIES: &[Category] = &[
     },
 ];
 
+/// Categories `segment` and phone classifiers produce for loose clutter.
+const CLUTTER: &[Category] = &[
+    Category {
+        label: "fabric",
+        material: "fabric",
+        mass: Estimate::new(0.1, 0.08),
+        solidity: Estimate::new(0.3, 0.15),
+    },
+    Category {
+        label: "sock",
+        material: "fabric",
+        mass: Estimate::new(0.04, 0.02),
+        solidity: Estimate::new(0.35, 0.15),
+    },
+    Category {
+        label: "towel",
+        material: "fabric",
+        mass: Estimate::new(0.3, 0.2),
+        solidity: Estimate::new(0.3, 0.15),
+    },
+    Category {
+        label: "shirt",
+        material: "fabric",
+        mass: Estimate::new(0.18, 0.08),
+        solidity: Estimate::new(0.25, 0.15),
+    },
+    Category {
+        label: "ball",
+        material: "rubber",
+        mass: Estimate::new(0.3, 0.25),
+        solidity: Estimate::new(0.12, 0.08),
+    },
+    Category {
+        label: "shoe",
+        material: "rubber",
+        mass: Estimate::new(0.35, 0.15),
+        solidity: Estimate::new(0.3, 0.1),
+    },
+    Category {
+        label: "object",
+        material: "unknown",
+        mass: Estimate::new(0.5, 1.0),
+        solidity: Estimate::new(0.5, 0.3),
+    },
+];
+
 const UNKNOWN_CATEGORY: Category = Category {
     label: "unknown",
     material: "unknown",
@@ -238,7 +295,71 @@ pub fn category(label: &str) -> Category {
     let l = label.trim().to_ascii_lowercase();
     CATEGORIES
         .iter()
+        .chain(CLUTTER)
         .copied()
         .find(|c| c.label == l)
         .unwrap_or(UNKNOWN_CATEGORY)
+}
+
+/// Materials simulated as deformable cloth rather than rigid bodies.
+pub fn is_soft(material: &str) -> bool {
+    matches!(material.trim().to_ascii_lowercase().as_str(), "fabric")
+}
+
+/// Map an image-classifier label (Apple Vision `VNClassifyImageRequest`
+/// identifiers, or any lower-case English noun) to one of our categories.
+/// Matching is by keyword because classifier taxonomies differ; returns
+/// `None` when nothing physical is implied (e.g. "indoor", "wood_floor").
+pub fn category_for_label(identifier: &str) -> Option<&'static str> {
+    let l = identifier
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-'], "_");
+    const MAP: &[(&[&str], &str)] = &[
+        (&["sock", "hosiery"], "sock"),
+        (&["towel", "blanket", "rag", "cloth_napkin"], "towel"),
+        (
+            &[
+                "shirt", "sweater", "hoodie", "jeans", "pants", "trousers", "dress", "clothing",
+                "apparel", "garment", "textile", "fabric", "scarf",
+            ],
+            "shirt",
+        ),
+        (
+            &["shoe", "sneaker", "footwear", "boot", "sandal", "slipper"],
+            "shoe",
+        ),
+        (&["ball"], "ball"),
+        (&["mug", "cup", "teacup"], "mug"),
+        (&["book", "notebook", "magazine"], "book"),
+        (&["keyboard"], "keyboard"),
+        (&["mouse"], "mouse"),
+        (&["laptop", "notebook_computer"], "laptop"),
+        (&["phone", "smartphone"], "phone"),
+        (&["bottle"], "bottle"),
+        (&["monitor", "screen", "display"], "monitor"),
+    ];
+    MAP.iter()
+        .find(|(keys, _)| keys.iter().any(|k| l.contains(k)))
+        .map(|(_, c)| *c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifier_labels_map_to_physics() {
+        assert_eq!(category_for_label("sock"), Some("sock"));
+        assert_eq!(category_for_label("Athletic Shoe"), Some("shoe"));
+        assert_eq!(category_for_label("soccer_ball"), Some("ball"));
+        assert_eq!(category_for_label("coffee_mug"), Some("mug"));
+        assert_eq!(category_for_label("computer_keyboard"), Some("keyboard"));
+        assert_eq!(category_for_label("indoor"), None);
+        // Fabric categories are simulated as cloth.
+        for c in ["sock", "towel", "shirt"] {
+            assert!(is_soft(category(c).material), "{c}");
+        }
+        assert!(!is_soft(category("shoe").material));
+    }
 }

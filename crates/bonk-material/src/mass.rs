@@ -70,6 +70,9 @@ pub fn envelope_volume(
             inside += 1;
         }
     }
+    if inside == 0 {
+        return Err("no envelope (object thinner than a voxel or unseen from above)".into());
+    }
     let box_vol = size[0] * size[1] * size[2];
     let frac = inside as f32 / samples as f32;
     let mean = frac * box_vol;
@@ -96,7 +99,13 @@ pub fn estimate_object_mass(scene: &Scene, object_index: usize) -> Result<Estima
         .map(|m| m.density)
         .or_else(|| priors::material(cat.material).map(|m| m.density))
         .unwrap_or(priors::unknown().density);
-    let volume = envelope_volume(scene, object_index, 20_000)?;
+    // No usable geometry → the category prior alone (honestly wide).
+    let Ok(volume) = envelope_volume(scene, object_index, 20_000) else {
+        return Ok(cat.mass);
+    };
     let from_geometry = product(product(volume, cat.solidity), density);
+    if from_geometry.std.is_nan() || from_geometry.std <= 0.0 {
+        return Ok(cat.mass);
+    }
     Ok(fuse(from_geometry, cat.mass))
 }

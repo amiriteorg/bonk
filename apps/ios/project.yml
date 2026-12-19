@@ -1,0 +1,67 @@
+# XcodeGen spec for Bonk Scan. Generate the project with `xcodegen` in this
+# directory; BonkScan.xcodeproj is generated and gitignored.
+name: BonkScan
+options:
+  bundleIdPrefix: science.bonk
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: XKA8CGC2AB
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  BonkScan:
+    type: application
+    platform: iOS
+    sources:
+      - path: BonkScan
+      # The web playground, copied into the bundle as a folder reference
+      # (bundle path: web/). pkg/ and scenes/ are produced by
+      # ./scripts/build-web.sh and must exist before building.
+      - path: ../../web
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: science.bonk.scan
+        PRODUCT_NAME: BonkScan
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        INFOPLIST_FILE: BonkScan/Info.plist
+    info:
+      path: BonkScan/Info.plist
+      properties:
+        CFBundleDisplayName: Bonk Scan
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSCameraUsageDescription: Bonk Scan uses the camera and LiDAR to build a 3D copy of your room. Everything stays on this device.
+        UIRequiredDeviceCapabilities: [arkit]
+        UILaunchScreen: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    preBuildScripts:
+      - name: Check web build
+        basedOnDependencyAnalysis: false
+        script: |
+          WEB="${SRCROOT}/../../web"
+          for f in pkg/bonk_web_bg.wasm pkg/bonk_web.js scenes/desk.bonk; do
+            if [ ! -f "$WEB/$f" ]; then
+              echo "error: web/$f is missing. Run ./scripts/build-web.sh from the repo root before building Bonk Scan."
+              exit 1
+            fi
+          done

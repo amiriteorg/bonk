@@ -78,6 +78,28 @@ pub struct SceneObject {
     pub mass_override_kg: Option<f32>,
     /// Should this object become a dynamic rigid body when the user "frees" it?
     pub movable: bool,
+    /// Where `label` came from.
+    #[serde(default)]
+    pub label_source: LabelSource,
+    /// Voxel keys (in the scene grid) this object occupies. Physics removes
+    /// them from the static field and gives the object its own body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voxels: Vec<[i32; 3]>,
+}
+
+/// Provenance of an object's label, weakest first.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LabelSource {
+    /// Shipped with the scene (fixtures, hand-made object tables).
+    #[default]
+    Given,
+    /// Guessed from shape alone by `segment` (fabric / ball / object).
+    Geometry,
+    /// An image classifier on capture keyframes (e.g. Apple Vision on the phone).
+    Model { model: String, confidence: f32 },
+    /// The user said so. Always wins.
+    User,
 }
 
 impl SceneObject {

@@ -8,6 +8,9 @@
 //! or the local server, and `export_bundle` hands bytes back for a local save.
 
 use bonk_physics::{BodySpec, PhysicsScene, SimMaterial};
+use bonk_scene::LabelSource;
+use bonk_scene::capture::{Capture, Frame, Intrinsics};
+use bonk_scene::fuse::{FuseParams, SurfelMap};
 use bonk_scene::registration::{self, Thresholds};
 use bonk_scene::{
     GravityFrame, Scene, SplatCloud, VoxelGrid, VoxelProvenance, VoxelizeParams, bundle, ply, spz,
@@ -28,13 +31,79 @@ pub struct Playground {
     accumulator: f32,
     instances: Vec<f32>,
     voxel_size: f32,
+    /// Keyframe poses from a live scan (for classifier crops).
+    views: Vec<View>,
+    autopilots: Vec<Autopilot>,
+    sim_time: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct View {
+    id: u32,
+    pose: [f32; 16],
+    k: Intrinsics,
+    width: u32,
+    height: u32,
+}
+
+/// The view that sees `b` largest and most centred, and `b`'s projected box.
+fn best_view(views: &[View], b: &bonk_scene::object::AabbDto) -> Option<(u32, [f32; 4])> {
+    let mut best: Option<(f32, u32, [f32; 4])> = None;
+    for v in views {
+        let m = &v.pose;
+        let eye = [m[12], m[13], m[14]];
+        let (right, up, back) = ([m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]);
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        let mut ok = true;
+        for c in 0..8 {
+            let p = [0, 1, 2].map(|i| {
+                if (c >> i) & 1 == 0 {
+                    b.min[i]
+                } else {
+                    b.max[i]
+                }
+            });
+            let d = bonk_scene::math::sub(p, eye);
+            let (x, y, z) = (
+                bonk_scene::math::dot(d, right),
+                bonk_scene::math::dot(d, up),
+                -bonk_scene::math::dot(d, back),
+            );
+            if z < 0.1 {
+                ok = false;
+                break;
+            }
+            let u = (x / z * v.k.fx + v.k.cx) / v.width as f32;
+            let w = (-y / z * v.k.fy + v.k.cy) / v.height as f32;
+            lo = [lo[0].min(u), lo[1].min(w)];
+            hi = [hi[0].max(u), hi[1].max(w)];
+        }
+        if !ok || lo[0] < -0.05 || lo[1] < -0.05 || hi[0] > 1.05 || hi[1] > 1.05 {
+            continue;
+        }
+        let area = (hi[0] - lo[0]) * (hi[1] - lo[1]);
+        let centre = ((lo[0] + hi[0]) * 0.5 - 0.5).hypot((lo[1] + hi[1]) * 0.5 - 0.5);
+        let score = area * (1.0 - centre);
+        if best.is_none_or(|(s, _, _)| score > s) {
+            let pad = 0.15;
+            let (cw, ch) = ((hi[0] - lo[0]) * pad, (hi[1] - lo[1]) * pad);
+            let bb = [
+                (lo[0] - cw).max(0.0),
+                (lo[1] - ch).max(0.0),
+                (hi[0] + cw).min(1.0),
+                (hi[1] + ch).min(1.0),
+            ];
+            best = Some((score, v.id, bb));
+        }
+    }
+    best.map(|(_, id, bb)| (id, bb))
 }
 
 fn err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
 
-fn pack_splats(s: &SplatCloud) -> Vec<u32> {
+fn pack_splats(s: &SplatCloud, bones: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(s.len() * SPLAT_WORDS);
     for i in 0..s.len() {
         let p = s.positions[i];
@@ -44,7 +113,8 @@ fn pack_splats(s: &SplatCloud) -> Vec<u32> {
         let packed = rgba[0] | rgba[1] << 8 | rgba[2] << 16 | rgba[3] << 24;
         let cov = s.covariance(i);
         out.extend_from_slice(&[p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), packed]);
-        out.extend_from_slice(&[cov[0].to_bits(), cov[1].to_bits(), cov[2].to_bits(), 0]);
+        let bone = bones.get(i).copied().unwrap_or(0);
+        out.extend_from_slice(&[cov[0].to_bits(), cov[1].to_bits(), cov[2].to_bits(), bone]);
         out.extend_from_slice(&[cov[3].to_bits(), cov[4].to_bits(), cov[5].to_bits(), 0]);
     }
     out
@@ -57,16 +127,30 @@ impl Playground {
     #[wasm_bindgen(constructor)]
     pub fn new(bytes: &[u8], filename: &str) -> Result<Playground, JsError> {
         let name = filename.to_ascii_lowercase();
-        let mut pg = Playground {
-            source: None,
-            source_pick: None,
-            scene: None,
-            physics: None,
-            accumulator: 0.0,
-            instances: Vec::new(),
-            voxel_size: 0.02,
-        };
-        if bundle::is_bundle(bytes) {
+        let mut pg = Playground::empty();
+        if bytes.starts_with(bonk_scene::capture::MAGIC) {
+            // A raw RGB-D capture: fuse it here, in the tab.
+            let cap = bonk_scene::capture::Capture::read(bytes).map_err(err)?;
+            let mut map = SurfelMap::new(FuseParams::default());
+            for f in &cap.frames {
+                map.integrate(f).map_err(err)?;
+            }
+            let scene = scene_from_scan(map.to_splats(), cap.gravity, 0.02)?;
+            pg.views = cap
+                .frames
+                .iter()
+                .enumerate()
+                .map(|(i, f)| View {
+                    id: i as u32,
+                    pose: f.pose,
+                    k: f.intrinsics,
+                    width: f.width,
+                    height: f.height,
+                })
+                .collect();
+            pg.scene = Some(scene);
+            pg.rebuild_physics();
+        } else if bundle::is_bundle(bytes) {
             let scene = bundle::read(bytes).map_err(err)?;
             pg.voxel_size = scene.voxels.as_ref().map_or(0.02, |v| v.grid.voxel_size);
             pg.scene = Some(scene);
@@ -117,7 +201,115 @@ impl Playground {
 
     /// GPU-ready splats: per splat 12 words `[x y z rgba8] [cxx cxy cxz 0] [cyy cyz czz 0]`.
     pub fn splat_buffer(&self) -> Vec<u32> {
-        pack_splats(self.splats())
+        pack_splats(
+            self.splats(),
+            self.physics.as_ref().map_or(&[], |p| p.splat_bones()),
+        )
+    }
+
+    /// Per-splat bone index + 1 (0 = static), for the depth-sort worker.
+    pub fn splat_bones(&self) -> Vec<u32> {
+        self.physics
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.splat_bones().to_vec())
+    }
+
+    /// Current bone transforms, 12 floats each: `[rest xyz, 0, pos xyz, 0, q xyzw]`.
+    pub fn bones(&self) -> Vec<f32> {
+        let mut out = Vec::new();
+        if let Some(p) = &self.physics {
+            p.write_bones(&mut out);
+        }
+        out
+    }
+
+    /// Change what an object is ("this is a sock"). User labels beat any guess;
+    /// the object's material, mass and body (rigid vs cloth) follow the label.
+    pub fn relabel(&mut self, id: u16, label: &str) -> Result<(), JsError> {
+        self.set_label(id, label, LabelSource::User)?;
+        self.rebuild_physics();
+        Ok(())
+    }
+
+    /// Labels from an image classifier: JSON `[{objectId, identifier, confidence, model}]`.
+    /// Identifiers are mapped to categories; unknown ones and objects the user
+    /// already labelled are left alone. Returns how many objects changed.
+    pub fn apply_classifier_labels(&mut self, json: &str) -> Result<u32, JsError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct L {
+            object_id: u16,
+            identifier: String,
+            confidence: f32,
+            model: String,
+        }
+        let items: Vec<L> = serde_json::from_str(json).map_err(err)?;
+        // Per object, the most confident label that means something physical.
+        let mut best: std::collections::BTreeMap<u16, (&'static str, f32, String)> =
+            Default::default();
+        for it in &items {
+            let Some(cat) = bonk_material::priors::category_for_label(&it.identifier) else {
+                continue;
+            };
+            if it.confidence >= 0.2 && best.get(&it.object_id).is_none_or(|b| it.confidence > b.1) {
+                best.insert(it.object_id, (cat, it.confidence, it.model.clone()));
+            }
+        }
+        let mut changed = 0;
+        for (id, (cat, confidence, model)) in best {
+            let user = self
+                .scene
+                .as_ref()
+                .and_then(|s| s.objects.iter().find(|o| o.id == id))
+                .is_some_and(|o| o.label_source == LabelSource::User);
+            if user {
+                continue;
+            }
+            self.set_label(id, cat, LabelSource::Model { model, confidence })?;
+            changed += 1;
+        }
+        if changed > 0 {
+            self.rebuild_physics();
+        }
+        Ok(changed)
+    }
+
+    fn set_label(&mut self, id: u16, label: &str, source: LabelSource) -> Result<(), JsError> {
+        let scene = self
+            .scene
+            .as_mut()
+            .ok_or_else(|| JsError::new("no scene"))?;
+        let o = scene
+            .objects
+            .iter_mut()
+            .find(|o| o.id == id)
+            .ok_or_else(|| JsError::new("no such object"))?;
+        o.label = label.trim().to_ascii_lowercase();
+        o.label_source = source;
+        o.material = None;
+        o.mass_kg = None;
+        bonk_material::estimate_all(scene);
+        Ok(())
+    }
+
+    /// For each object, the keyframe that sees it best and its box in that
+    /// image (normalised 0–1, image rows downwards): JSON
+    /// `[{objectId, frameId, bbox:[x0,y0,x1,y1]}]`. Only for live scans.
+    pub fn classification_requests(&self) -> String {
+        let Some(scene) = &self.scene else {
+            return "[]".into();
+        };
+        let out: Vec<_> = scene
+            .objects
+            .iter()
+            .filter(|o| o.movable)
+            .filter_map(|o| {
+                best_view(&self.views, &o.bounds).map(
+                    |(id, bb)| serde_json::json!({"objectId": o.id, "frameId": id, "bbox": bb}),
+                )
+            })
+            .collect();
+        serde_json::Value::Array(out).to_string()
     }
 
     /// Splat centres, xyz per splat (for the depth-sort worker).
@@ -184,13 +376,34 @@ impl Playground {
         self.voxel_size = m.clamp(0.005, 0.1);
     }
 
+    fn empty() -> Playground {
+        Playground {
+            source: None,
+            source_pick: None,
+            scene: None,
+            physics: None,
+            accumulator: 0.0,
+            instances: Vec::new(),
+            voxel_size: 0.02,
+            views: Vec::new(),
+            autopilots: Vec::new(),
+            sim_time: 0.0,
+        }
+    }
+
     fn rebuild_physics(&mut self) {
         self.physics = self.scene.as_ref().and_then(|s| {
-            s.voxels.as_ref().map(|v| {
-                PhysicsScene::new(&v.grid, s.gravity.magnitude, SimMaterial::named("wood"))
-            })
+            let has_objects = s.objects.iter().any(|o| o.movable && !o.voxels.is_empty());
+            if has_objects {
+                PhysicsScene::from_scene(s).ok().map(|(p, _)| p)
+            } else {
+                s.voxels.as_ref().map(|v| {
+                    PhysicsScene::new(&v.grid, s.gravity.magnitude, SimMaterial::named("wood"))
+                })
+            }
         });
         self.accumulator = 0.0;
+        self.autopilots.clear();
     }
 
     /// Ray against the scene: collision field once gravity is known, a coarse
@@ -213,10 +426,23 @@ impl Playground {
 
     /// Advance physics by a rendered frame's `dt` (fixed 120 Hz steps inside).
     pub fn step(&mut self, frame_dt: f32) -> u32 {
-        match &mut self.physics {
-            Some(p) => p.advance(frame_dt, &mut self.accumulator),
-            None => 0,
+        if self.physics.is_none() {
+            return 0;
         }
+        let dt = bonk_physics::STEP_DT;
+        self.accumulator =
+            (self.accumulator + frame_dt).min(dt * bonk_physics::MAX_STEPS_PER_FRAME as f32);
+        let mut n = 0;
+        while self.accumulator >= dt {
+            // Robot autopilots run at the physics rate (their gains assume 120 Hz).
+            let _ = self.run_autopilots(dt);
+            if let Some(p) = &mut self.physics {
+                p.step();
+            }
+            self.accumulator -= dt;
+            n += 1;
+        }
+        n
     }
 
     fn world(&mut self) -> Result<&mut PhysicsScene, JsError> {
@@ -368,6 +594,10 @@ impl Playground {
                         serde_json::json!({
                             "id": o.id, "label": o.label, "movable": o.movable,
                             "material": m.map(|m| &m.name), "mass_kg": o.effective_mass(),
+                            "label_source": o.label_source,
+                            "segmented": !o.voxels.is_empty(),
+                            "soft": m.is_some_and(|m| bonk_material::priors::is_soft(&m.name)),
+                            "center": ([0, 1, 2].map(|i| 0.5 * (o.bounds.min[i] + o.bounds.max[i]))),
                         })
                     })
                     .collect();
@@ -393,6 +623,393 @@ impl Playground {
             .ok_or_else(|| JsError::new("set gravity first"))?;
         bundle::write(s).map_err(err)
     }
+}
+
+/// Splats fused from a gravity-aligned scan → a playable, registered scene.
+fn scene_from_scan(
+    splats: SplatCloud,
+    gravity: GravityFrame,
+    voxel_size: f32,
+) -> Result<Scene, JsError> {
+    if splats.is_empty() {
+        return Err(JsError::new(
+            "the scan has no surfaces yet — move the phone slowly over the room",
+        ));
+    }
+    let mut scene = Scene::from_source(splats, gravity).map_err(err)?;
+    scene
+        .bake_voxels(VoxelizeParams {
+            voxel_size,
+            ..Default::default()
+        })
+        .map_err(err)?;
+    let report = registration::check(&scene, &Thresholds::default()).map_err(err)?;
+    if !report.passed {
+        return Err(JsError::new(&report.reason.unwrap_or_default()));
+    }
+    // Loose things become objects (socks, mugs…), not floor.
+    scene
+        .segment_objects(&bonk_scene::segment::SegmentParams::default())
+        .map_err(err)?;
+    bonk_material::estimate_all(&mut scene);
+    Ok(scene)
+}
+
+/// Live RGB-D fusion for scanner front-ends (iOS LiDAR app, WebXR depth
+/// sensing). Frames arrive in the device's gravity-aligned world frame.
+#[wasm_bindgen]
+pub struct Scanner {
+    map: SurfelMap,
+    record: Option<Capture>,
+    imu_samples: u32,
+    views: Vec<View>,
+}
+
+#[wasm_bindgen]
+impl Scanner {
+    /// `cell`: surfel size in metres (0.01 = 1 cm). `record`: keep raw frames for `export_capture`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(device: &str, cell: f32, record: bool) -> Scanner {
+        let params = FuseParams {
+            cell: cell.clamp(0.003, 0.05),
+            ..Default::default()
+        };
+        Scanner {
+            map: SurfelMap::new(params),
+            record: record.then(|| Capture::gravity_aligned(device, 0)),
+            imu_samples: 0,
+            views: Vec::new(),
+        }
+    }
+
+    /// Fuse one frame. `pose`: camera-to-world column-major 4×4 (camera looks −Z, +Y up);
+    /// `depth`: metres, row-major; `confidence`: 0–2 per pixel or empty; `rgb`: RGB8 at depth resolution.
+    /// Returns the number of pixels fused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_frame(
+        &mut self,
+        frame_id: u32,
+        width: u32,
+        height: u32,
+        intrinsics: &[f32],
+        pose: &[f32],
+        depth: &[f32],
+        confidence: &[u8],
+        rgb: &[u8],
+        timestamp: f64,
+    ) -> Result<u32, JsError> {
+        if intrinsics.len() != 4 || pose.len() != 16 {
+            return Err(JsError::new(
+                "intrinsics must be [fx, fy, cx, cy] and pose 16 floats",
+            ));
+        }
+        let mut p = [0.0f32; 16];
+        p.copy_from_slice(pose);
+        let frame = Frame {
+            width,
+            height,
+            intrinsics: Intrinsics {
+                fx: intrinsics[0],
+                fy: intrinsics[1],
+                cx: intrinsics[2],
+                cy: intrinsics[3],
+            },
+            pose: p,
+            depth: depth.to_vec(),
+            confidence: (!confidence.is_empty()).then(|| confidence.to_vec()),
+            rgb: rgb.to_vec(),
+            timestamp,
+        };
+        let used = self.map.integrate(&frame).map_err(|e| JsError::new(&e))?;
+        self.imu_samples += 1;
+        self.views.push(View {
+            id: frame_id,
+            pose: frame.pose,
+            k: frame.intrinsics,
+            width,
+            height,
+        });
+        if let Some(c) = &mut self.record {
+            c.frames.push(frame);
+        }
+        Ok(used as u32)
+    }
+
+    pub fn surfel_count(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Current surfels, packed like `Playground::splat_buffer` (for a live preview).
+    pub fn preview_buffer(&self) -> Vec<u32> {
+        pack_splats(&self.map.to_splats(), &[])
+    }
+
+    pub fn preview_positions(&self) -> Vec<f32> {
+        self.map
+            .to_splats()
+            .positions
+            .iter()
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    pub fn stats_json(&self) -> String {
+        serde_json::to_string(&self.map.stats()).unwrap_or_default()
+    }
+
+    /// The raw capture as `.bonkcap` bytes (only when constructed with `record`).
+    pub fn export_capture(&self) -> Result<Vec<u8>, JsError> {
+        let c = self
+            .record
+            .as_ref()
+            .ok_or_else(|| JsError::new("not recording raw frames"))?;
+        let mut c = c.clone();
+        c.gravity.source = bonk_scene::GravitySource::Imu {
+            samples: self.imu_samples,
+        };
+        c.write().map_err(|e| JsError::new(&e))
+    }
+
+    /// Turn the scan into a playable twin (gravity from the device IMU).
+    pub fn finish(&self, voxel_size: f32) -> Result<Playground, JsError> {
+        let gravity = GravityFrame::new(
+            [0.0, -1.0, 0.0],
+            bonk_scene::GravitySource::Imu {
+                samples: self.imu_samples,
+            },
+        )
+        .map_err(|e| JsError::new(&e))?;
+        let scene = scene_from_scan(self.map.to_splats(), gravity, voxel_size.clamp(0.01, 0.1))?;
+        let mut pg = Playground::empty();
+        pg.voxel_size = voxel_size;
+        pg.scene = Some(scene);
+        pg.views = self.views.clone();
+        pg.rebuild_physics();
+        Ok(pg)
+    }
+}
+
+/// Read frames out of a `.bonkcap` so the browser can replay a recorded scan
+/// through exactly the same `Scanner::add_frame` path the phone uses.
+#[wasm_bindgen]
+pub struct CaptureReader {
+    cap: Capture,
+}
+
+#[wasm_bindgen]
+impl CaptureReader {
+    #[wasm_bindgen(constructor)]
+    pub fn new(bytes: &[u8]) -> Result<CaptureReader, JsError> {
+        Ok(CaptureReader {
+            cap: Capture::read(bytes).map_err(|e| JsError::new(&e))?,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.cap.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cap.frames.is_empty()
+    }
+
+    pub fn device(&self) -> String {
+        self.cap.device.clone()
+    }
+
+    /// `{width, height, intrinsics:[fx,fy,cx,cy], pose:[16], timestamp, hasConfidence}`
+    pub fn meta_json(&self, i: usize) -> String {
+        self.cap.frames.get(i).map_or_else(String::new, |f| {
+            serde_json::json!({
+                "width": f.width, "height": f.height,
+                "intrinsics": [f.intrinsics.fx, f.intrinsics.fy, f.intrinsics.cx, f.intrinsics.cy],
+                "pose": f.pose, "timestamp": f.timestamp, "hasConfidence": f.confidence.is_some(),
+            })
+            .to_string()
+        })
+    }
+
+    pub fn depth(&self, i: usize) -> Vec<f32> {
+        self.cap
+            .frames
+            .get(i)
+            .map(|f| f.depth.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn confidence(&self, i: usize) -> Vec<u8> {
+        self.cap
+            .frames
+            .get(i)
+            .and_then(|f| f.confidence.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn rgb(&self, i: usize) -> Vec<u8> {
+        self.cap
+            .frames
+            .get(i)
+            .map(|f| f.rgb.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[wasm_bindgen]
+impl Playground {
+    /// Add a robot: `kind` is "rover", "arm", "drone", or "urdf" with `urdf`
+    /// text. It is placed on whatever surface is under (x, z). Returns its index.
+    pub fn add_robot(
+        &mut self,
+        kind: &str,
+        urdf: &str,
+        x: f32,
+        z: f32,
+        yaw: f32,
+    ) -> Result<usize, JsError> {
+        let text = if kind == "urdf" {
+            urdf.to_string()
+        } else {
+            bonk_physics::robot::builtin(kind)
+                .ok_or_else(|| JsError::new(&format!("unknown robot {kind:?}")))?
+                .to_string()
+        };
+        let y = self.view_bounds()[4] + 0.5;
+        let w = self.world()?;
+        let id = w
+            .add_robot(&text, kind, [x, y, z], yaw)
+            .map_err(|e| JsError::new(&e))?;
+        let hover_at = w
+            .robot_obs(id)
+            .map(|o| o.base.position)
+            .unwrap_or([x, 0.5, z]);
+        self.autopilots.push(Autopilot::for_kind(
+            kind,
+            [hover_at[0], hover_at[1] + 0.5, hover_at[2]],
+        ));
+        Ok(id)
+    }
+
+    pub fn robot_count(&self) -> usize {
+        self.physics.as_ref().map_or(0, |p| p.robot_count())
+    }
+
+    /// Everything the robot senses, as JSON (see `bonk_physics::robot::RobotObs`).
+    pub fn robot_obs(&self, id: usize) -> Result<String, JsError> {
+        let p = self
+            .physics
+            .as_ref()
+            .ok_or_else(|| JsError::new("no physics"))?;
+        let obs = p.robot_obs(id).map_err(|e| JsError::new(&e))?;
+        serde_json::to_string(&obs).map_err(err)
+    }
+
+    /// Command a robot: JSON `{"joints": {"name": {"velocity": 5}|{"position": 0.3}}, "rotors": [..]}`.
+    pub fn robot_act(&mut self, id: usize, action: &str) -> Result<(), JsError> {
+        let a: bonk_physics::robot::RobotAction = serde_json::from_str(action).map_err(err)?;
+        self.world()?
+            .robot_act(id, &a)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    /// Run the built-in controller for every robot whose autopilot is on.
+    pub fn run_autopilots(&mut self, dt: f32) -> Result<(), JsError> {
+        let Some(p) = self.physics.as_mut() else {
+            return Ok(());
+        };
+        self.sim_time += dt;
+        for (id, ap) in self.autopilots.iter_mut().enumerate() {
+            if !ap.enabled {
+                continue;
+            }
+            let Ok(obs) = p.robot_obs(id) else { continue };
+            let mass = p.robot_total_mass(id);
+            let a = ap.step(&obs, mass, dt, self.sim_time);
+            p.robot_act(id, &a).map_err(|e| JsError::new(&e))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_autopilot(&mut self, id: usize, on: bool) {
+        if let Some(a) = self.autopilots.get_mut(id) {
+            a.enabled = on;
+        }
+    }
+
+    /// Move a drone autopilot's hover target.
+    pub fn set_drone_target(&mut self, id: usize, x: f32, y: f32, z: f32) {
+        if let Some(Autopilot { drone: Some(d), .. }) = self.autopilots.get_mut(id) {
+            d.target = [x, y, z];
+        }
+    }
+
+    pub fn remove_robots(&mut self) {
+        if let Some(p) = &mut self.physics {
+            p.remove_robots();
+        }
+        self.autopilots.clear();
+    }
+
+    /// Lidar hits of all robots (xyz each), for display.
+    pub fn lidar_points(&self) -> Vec<f32> {
+        self.physics
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.robot_lidar_points())
+    }
+
+    /// Joint names, kinds and limits as JSON (for the controller UI).
+    pub fn robot_joints(&self, id: usize) -> String {
+        let j = self
+            .physics
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.robot_joints(id));
+        serde_json::to_string(&j).unwrap_or_default()
+    }
+}
+
+/// Built-in controllers ("autopilot") for the stock robots.
+struct Autopilot {
+    kind: String,
+    enabled: bool,
+    drone: Option<bonk_physics::controllers::DroneHover>,
+}
+
+impl Autopilot {
+    fn for_kind(kind: &str, hover: [f32; 3]) -> Self {
+        Autopilot {
+            kind: kind.to_string(),
+            enabled: matches!(kind, "rover" | "drone" | "arm"),
+            drone: (kind == "drone").then(|| bonk_physics::controllers::DroneHover::new(hover)),
+        }
+    }
+
+    fn step(
+        &mut self,
+        obs: &bonk_physics::robot::RobotObs,
+        mass: f32,
+        dt: f32,
+        t: f32,
+    ) -> bonk_physics::robot::RobotAction {
+        use bonk_physics::controllers::{arm_routine, rover_wander};
+        match (self.kind.as_str(), &mut self.drone) {
+            ("rover", _) => rover_wander(obs, 0.3),
+            ("arm", _) => arm_routine(t),
+            ("drone", Some(d)) => d.step(obs, mass, dt),
+            _ => bonk_physics::robot::RobotAction::default(),
+        }
+    }
+}
+
+/// Object categories the relabel UI can offer.
+#[wasm_bindgen]
+pub fn category_names() -> Vec<String> {
+    [
+        "sock", "towel", "shirt", "fabric", "shoe", "ball", "mug", "book", "keyboard", "mouse",
+        "laptop", "phone", "bottle", "monitor", "object",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 /// Material names the UI can offer.

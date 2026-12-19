@@ -29,7 +29,19 @@ fn quat_rotate(q: vec4f, v: vec3f) -> vec3f {
 `;
 
 const SPLAT_WGSL = CAMERA_WGSL + /* wgsl */ `
-struct Splat { p: vec3f, rgba: u32, ca: vec3f, _a: u32, cb: vec3f, _b: u32 };
+struct Splat { p: vec3f, rgba: u32, ca: vec3f, bone: u32, cb: vec3f, _b: u32 };
+// A bone moves the splats of one scanned object (or one cloth particle):
+// p' = pos + R (p - rest). Bone 0 = static scenery.
+struct Bone { rest: vec4f, pos: vec4f, q: vec4f };
+@group(0) @binding(3) var<storage, read> bones: array<Bone>;
+
+fn quat_mat(q: vec4f) -> mat3x3f {
+  let x = q.x; let y = q.y; let z = q.z; let w = q.w;
+  return mat3x3f(
+    vec3f(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)),
+    vec3f(2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x)),
+    vec3f(2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)));
+}
 @group(0) @binding(1) var<storage, read> splats: array<Splat>;
 @group(0) @binding(2) var<storage, read> order: array<u32>;
 
@@ -43,14 +55,22 @@ struct VOut {
   var out: VOut;
   out.pos = vec4f(0.0, 0.0, 2.0, 1.0);
   let s = splats[order[ii]];
-  let c = cam.view * vec4f(s.p, 1.0);
+  var p = s.p;
+  var R = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
+  if (s.bone > 0u) {
+    let b = bones[s.bone - 1u];
+    R = quat_mat(b.q);
+    p = b.pos.xyz + R * (s.p - b.rest.xyz);
+  }
+  let c = cam.view * vec4f(p, 1.0);
   let clip = cam.proj * c;
   let d = -c.z;
   if (d < 0.01 || abs(clip.x) > 1.3 * clip.w || abs(clip.y) > 1.3 * clip.w) { return out; }
-  let sigma = mat3x3f(
+  let sigma0 = mat3x3f(
     vec3f(s.ca.x, s.ca.y, s.ca.z),
     vec3f(s.ca.y, s.cb.x, s.cb.y),
     vec3f(s.ca.z, s.cb.y, s.cb.z));
+  let sigma = R * sigma0 * transpose(R);
   let J = mat3x3f(
     vec3f(cam.focal.x / d, 0.0, 0.0),
     vec3f(0.0, cam.focal.y / d, 0.0),
@@ -123,7 +143,7 @@ override KIND: f32 = 0.0;
   var base = in.color.rgb;
   if (in.kind < 0.5 && abs(in.local.y) < 0.18) { base = base * 0.35; } // stripe so rolling is visible
   if (in.kind < 0.5 && abs(in.local.x) < 0.12) { base = mix(base, vec3f(1.0), 0.6); }
-  if (in.kind > 1.5) { return vec4f(base, 1.0); } // gravity arrow: unlit
+  if (abs(in.kind - 2.0) < 0.5) { return vec4f(base, 1.0); } // gravity arrow: unlit
   let diff = max(dot(n, l), 0.0);
   let sky = 0.5 + 0.5 * n.y;
   let spec = pow(max(dot(reflect(-l, n), v), 0.0), 40.0) * 0.35;
@@ -236,6 +256,31 @@ function boxMesh() {
   return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
 }
 
+/** Unit cylinder along Y: radius 1, y in [−1, 1], with caps. */
+function cylinderMesh(seg = 24) {
+  const v = [];
+  const idx = [];
+  for (let s = 0; s <= seg; s++) {
+    const a = (s / seg) * 2 * Math.PI;
+    const x = Math.cos(a), z = Math.sin(a);
+    v.push(x, -1, z, x, 0, z, x, 1, z, x, 0, z);
+  }
+  for (let s = 0; s < seg; s++) {
+    const a = s * 2, b = (s + 1) * 2;
+    idx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  for (const y of [-1, 1]) {
+    const c = v.length / 6;
+    v.push(0, y, 0, 0, y, 0);
+    for (let s = 0; s <= seg; s++) {
+      const a = (s / seg) * 2 * Math.PI;
+      v.push(Math.cos(a), y, Math.sin(a), 0, y, 0);
+    }
+    for (let s = 0; s < seg; s++) idx.push(c, c + 1 + s, c + 2 + s);
+  }
+  return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
+}
+
 /** Unit arrow along +Y from 0 to 1 (shaft radius 1, head radius 2.6 in local units). */
 function arrowMesh(seg = 18) {
   const v = [];
@@ -288,11 +333,13 @@ export class Renderer {
     this.boxBuf = this.#storage(32);
     this.splatBuf = this.#storage(48);
     this.orderBuf = this.#storage(4);
+    this.boneBuf = this.#storage(48);
 
     this.meshes = {
       sphere: this.#mesh(sphereMesh()),
       box: this.#mesh(boxMesh()),
       arrow: this.#mesh(arrowMesh()),
+      cylinder: this.#mesh(cylinderMesh()),
     };
     this.#pipelines();
     this.#rebindAll();
@@ -339,6 +386,7 @@ export class Renderer {
     this.ballPipe = meshPipe(0);
     this.boxPipe = meshPipe(1);
     this.arrowPipe = meshPipe(2);
+    this.cylPipe = meshPipe(3);
     const meshDepthPipe = (kind) =>
       d.createRenderPipeline({
         layout: 'auto',
@@ -350,6 +398,7 @@ export class Renderer {
     this.ballDepthPipe = meshDepthPipe(0);
     this.boxDepthPipe = meshDepthPipe(1);
     this.arrowDepthPipe = meshDepthPipe(2);
+    this.cylDepthPipe = meshDepthPipe(3);
 
     const proxy = d.createShaderModule({ code: PROXY_WGSL });
     this.proxyPipe = d.createRenderPipeline({
@@ -394,12 +443,15 @@ export class Renderer {
         { binding: 0, resource: { buffer: this.camBuf } },
         { binding: 1, resource: { buffer: this.splatBuf } },
         { binding: 2, resource: { buffer: this.orderBuf } },
+        { binding: 3, resource: { buffer: this.boneBuf } },
       ],
     });
     this.ballBG = this.#bind(this.ballPipe, this.instBuf);
     this.boxBG = this.#bind(this.boxPipe, this.instBuf);
     this.ballDepthBG = this.#bind(this.ballDepthPipe, this.instBuf);
     this.boxDepthBG = this.#bind(this.boxDepthPipe, this.instBuf);
+    this.cylBG = this.#bind(this.cylPipe, this.instBuf);
+    this.cylDepthBG = this.#bind(this.cylDepthPipe, this.instBuf);
     this.shadowBG = this.#bind(this.shadowPipe, this.instBuf);
     this.proxyBG = this.#bind(this.proxyPipe, this.boxBuf);
     this.overlayBG = this.#bind(this.overlayPipe, this.boxBuf);
@@ -421,6 +473,17 @@ export class Renderer {
     for (let i = 0; i < identity.length; i++) identity[i] = i;
     this.device.queue.writeBuffer(this.orderBuf, 0, identity);
     this.#rebindAll();
+  }
+
+  /** bones: Float32Array, 12 floats each ([rest xyz 0, pos xyz 0, q xyzw]). */
+  setBones(f32) {
+    if (!f32.length) return;
+    if (f32.byteLength > this.boneBuf.size) {
+      this.boneBuf.destroy();
+      this.boneBuf = this.#storage(f32.byteLength);
+      this.#rebindAll();
+    }
+    this.device.queue.writeBuffer(this.boneBuf, 0, f32);
   }
 
   setOrder(order) {
@@ -525,6 +588,7 @@ export class Renderer {
     if (this.instanceCount) {
       drawMesh(this.ballPipe, this.ballBG, this.meshes.sphere, this.instanceCount);
       drawMesh(this.boxPipe, this.boxBG, this.meshes.box, this.instanceCount);
+      drawMesh(this.cylPipe, this.cylBG, this.meshes.cylinder, this.instanceCount);
     }
     if (this.arrow) drawMesh(this.arrowPipe, this.arrowBG, this.meshes.arrow, 1);
     pass.end();
@@ -533,6 +597,7 @@ export class Renderer {
     if (this.instanceCount) {
       drawMesh(this.ballDepthPipe, this.ballDepthBG, this.meshes.sphere, this.instanceCount);
       drawMesh(this.boxDepthPipe, this.boxDepthBG, this.meshes.box, this.instanceCount);
+      drawMesh(this.cylDepthPipe, this.cylDepthBG, this.meshes.cylinder, this.instanceCount);
     }
     if (this.arrow) drawMesh(this.arrowDepthPipe, this.arrowDepthBG, this.meshes.arrow, 1);
     if (this.splatCount) {

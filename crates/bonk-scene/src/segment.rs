@@ -1,0 +1,557 @@
+//! Object segmentation: separate the things lying around (socks on the
+//! floor, a mug on the desk) from the structure that holds them up.
+//!
+//! Geometry-only, so it runs anywhere (phone, browser, CLI) on any scan:
+//! 1. **Support planes.** Horizontal layers of the voxel field with a large
+//!    connected region of top-surface voxels (floor, desk top, shelves). Each
+//!    plane is flood-filled over its whole layer so the floor under a sock
+//!    stays floor.
+//! 2. **Candidates.** 26-connected components of the remaining voxels.
+//! 3. **Objects** are components that rest on a plane, hold nothing up (a
+//!    component directly under a plane voxel is a leg or a wall) and fit in
+//!    `max_extent`.
+//!
+//! Each object gets its voxels, its splats and a geometric guess at what it
+//! is. Identification proper (sock vs. book) comes from a classifier on the
+//! capture's keyframes or from the user; see [`Guess`].
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use crate::splat::{Aabb, SplatCloud};
+use crate::voxel::VoxelGrid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SegmentParams {
+    /// Minimum area of a support plane, m². Large enough that a keyboard or a
+    /// book (≈ 0.06 m²) is an object, small enough for a side table or shelf.
+    pub min_plane_area: f32,
+    /// Largest movable object (any bounding-box side), metres.
+    pub max_extent: f32,
+    /// Smallest object, in voxels.
+    pub min_voxels: usize,
+}
+
+impl Default for SegmentParams {
+    fn default() -> Self {
+        Self {
+            min_plane_area: 0.12,
+            max_extent: 0.8,
+            min_voxels: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SupportPlane {
+    /// Voxel layer index of the plane.
+    pub layer: i32,
+    /// Measured surface height (metres, from the splats lying on it).
+    pub height: f32,
+    pub area: f32,
+}
+
+/// What the geometry suggests an object is. A real classifier or the user
+/// replaces this; it only seeds the material until then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Guess {
+    /// Thin, flat and lying on a support: clothing, a towel, a sock.
+    Fabric,
+    /// Roughly as tall as it is wide in every direction: a ball.
+    Ball,
+    Object,
+}
+
+impl Guess {
+    pub fn label(self) -> &'static str {
+        match self {
+            Guess::Fabric => "fabric",
+            Guess::Ball => "ball",
+            Guess::Object => "object",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub voxels: Vec<[i32; 3]>,
+    pub splats: Vec<u32>,
+    pub bounds: Aabb,
+    /// Index into [`Segmentation::planes`] of the surface it rests on.
+    pub support: usize,
+    pub guess: Guess,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Segmentation {
+    pub planes: Vec<SupportPlane>,
+    pub objects: Vec<Segment>,
+}
+
+const N26: [[i32; 3]; 26] = {
+    let mut out = [[0; 3]; 26];
+    let mut i = 0;
+    let mut z = -1;
+    while z <= 1 {
+        let mut y = -1;
+        while y <= 1 {
+            let mut x = -1;
+            while x <= 1 {
+                if !(x == 0 && y == 0 && z == 0) {
+                    out[i] = [x, y, z];
+                    i += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        z += 1;
+    }
+    out
+};
+
+fn add(a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segmentation {
+    let vs = grid.voxel_size;
+    let occupied: HashSet<[i32; 3]> = grid.occupied().collect();
+    let is_top = |k: [i32; 3]| occupied.contains(&k) && !occupied.contains(&add(k, [0, 1, 0]));
+
+    // 1. Support planes: per layer, connected regions of top voxels, then
+    //    flood-fill the region across the whole occupied layer.
+    let mut layers: HashMap<i32, Vec<[i32; 3]>> = HashMap::new();
+    for &k in &occupied {
+        if is_top(k) {
+            layers.entry(k[1]).or_default().push(k);
+        }
+    }
+    let min_cells = (p.min_plane_area / (vs * vs)).ceil() as usize;
+    let mut plane_of: HashMap<[i32; 3], usize> = HashMap::new();
+    let mut planes = Vec::new();
+    let mut layer_keys: Vec<i32> = layers.keys().copied().collect();
+    layer_keys.sort_unstable();
+    for y in layer_keys {
+        let tops: HashSet<[i32; 3]> = layers[&y].iter().copied().collect();
+        let mut seen: HashSet<[i32; 3]> = HashSet::new();
+        let mut seeds: Vec<[i32; 3]> = layers[&y].clone();
+        seeds.sort_unstable();
+        for seed in seeds {
+            if seen.contains(&seed) || plane_of.contains_key(&seed) {
+                continue;
+            }
+            // 2D flood over top voxels of this layer.
+            let mut region = vec![seed];
+            let mut q = VecDeque::from([seed]);
+            seen.insert(seed);
+            while let Some(k) = q.pop_front() {
+                for (dx, dz) in [
+                    (-1, 0),
+                    (1, 0),
+                    (0, -1),
+                    (0, 1),
+                    (-1, -1),
+                    (1, 1),
+                    (-1, 1),
+                    (1, -1),
+                ] {
+                    let n = [k[0] + dx, y, k[2] + dz];
+                    if tops.contains(&n) && seen.insert(n) {
+                        region.push(n);
+                        q.push_back(n);
+                    }
+                }
+            }
+            if region.len() < min_cells {
+                continue;
+            }
+            // Extend over every occupied voxel of the layer connected to it
+            // (the floor under a sock is not a top voxel, but it is floor).
+            let id = planes.len();
+            let mut q: VecDeque<[i32; 3]> = region.iter().copied().collect();
+            for &k in &region {
+                plane_of.insert(k, id);
+            }
+            while let Some(k) = q.pop_front() {
+                for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let n = [k[0] + dx, y, k[2] + dz];
+                    if occupied.contains(&n) && !plane_of.contains_key(&n) {
+                        plane_of.insert(n, id);
+                        q.push_back(n);
+                    }
+                }
+            }
+            planes.push(SupportPlane {
+                layer: y,
+                height: grid.center_of([0, y, 0])[1] + 0.5 * vs,
+                area: region.len() as f32 * vs * vs,
+            });
+        }
+    }
+
+    // Measured plane heights from the splats that lie flat on them.
+    let mut sums = vec![(0.0f64, 0usize); planes.len()];
+    for i in 0..splats.len() {
+        let k = grid.key_of(splats.positions[i]);
+        if let Some(&pid) = plane_of.get(&k)
+            && is_top(k)
+            && flat(splats, i)
+        {
+            sums[pid].0 += splats.positions[i][1] as f64;
+            sums[pid].1 += 1;
+        }
+    }
+    for (pl, (s, n)) in planes.iter_mut().zip(&sums) {
+        if *n > 0 {
+            pl.height = (*s / *n as f64) as f32;
+        }
+    }
+
+    // 2. Components of the non-plane voxels.
+    let mut comp_of: HashMap<[i32; 3], usize> = HashMap::new();
+    let mut comps: Vec<Vec<[i32; 3]>> = Vec::new();
+    let mut keys: Vec<[i32; 3]> = occupied
+        .iter()
+        .copied()
+        .filter(|k| !plane_of.contains_key(k))
+        .collect();
+    keys.sort_unstable();
+    for seed in keys {
+        if comp_of.contains_key(&seed) {
+            continue;
+        }
+        let id = comps.len();
+        let mut members = vec![seed];
+        comp_of.insert(seed, id);
+        let mut q = VecDeque::from([seed]);
+        while let Some(k) = q.pop_front() {
+            for d in N26 {
+                let n = add(k, d);
+                if occupied.contains(&n) && !plane_of.contains_key(&n) && !comp_of.contains_key(&n)
+                {
+                    comp_of.insert(n, id);
+                    members.push(n);
+                    q.push_back(n);
+                }
+            }
+        }
+        comps.push(members);
+    }
+
+    // 3. Keep components that rest on a plane and support nothing.
+    let mut objects = Vec::new();
+    let mut object_of_comp: HashMap<usize, usize> = HashMap::new();
+    for (ci, members) in comps.iter().enumerate() {
+        if members.len() < p.min_voxels {
+            continue;
+        }
+        let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+        for k in members {
+            for a in 0..3 {
+                lo[a] = lo[a].min(k[a]);
+                hi[a] = hi[a].max(k[a]);
+            }
+        }
+        let extent = (0..3)
+            .map(|a| (hi[a] - lo[a] + 1) as f32 * vs)
+            .fold(0.0, f32::max);
+        if extent > p.max_extent {
+            continue;
+        }
+        // Holding a plane up (legs, walls). A real scan rarely closes the joint
+        // between a leg and the table top, so allow a gap: 3 voxels, or 16 cm
+        // for tall posts whose tops hide under the table.
+        let tall = (hi[1] - lo[1] + 1) as f32 * vs > 0.25;
+        let gap = if tall { (0.16 / vs).ceil() as i32 } else { 3 };
+        let supports_something = members
+            .iter()
+            .any(|&k| (1..=gap).any(|dy| plane_of.contains_key(&add(k, [0, dy, 0]))));
+        if supports_something {
+            continue;
+        }
+        // Rests on a plane: a plane voxel directly (or diagonally) below, or
+        // beside it in the plane's own layer (the object sits in the layer).
+        const BELOW: [[i32; 3]; 9] = [
+            [0, -1, 0],
+            [1, -1, 0],
+            [-1, -1, 0],
+            [0, -1, 1],
+            [0, -1, -1],
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+        ];
+        let support = members.iter().find_map(|&k| {
+            BELOW
+                .iter()
+                .find_map(|&d| plane_of.get(&add(k, d)).copied())
+        });
+        let Some(support) = support else { continue };
+        object_of_comp.insert(ci, objects.len());
+        objects.push(Segment {
+            voxels: members.clone(),
+            splats: Vec::new(),
+            bounds: Aabb::EMPTY,
+            support,
+            guess: Guess::Object,
+        });
+    }
+
+    // Splats: those inside an object's voxels, plus those just above the
+    // support surface in the plane layer under the object's columns.
+    let mut columns: HashMap<(i32, i32), usize> = HashMap::new();
+    for (oi, o) in objects.iter().enumerate() {
+        for k in &o.voxels {
+            columns.insert((k[0], k[2]), oi);
+        }
+    }
+    for i in 0..splats.len() {
+        if splats.opacities[i] < 0.05 {
+            continue;
+        }
+        let k = grid.key_of(splats.positions[i]);
+        let owner = comp_of
+            .get(&k)
+            .and_then(|c| object_of_comp.get(c))
+            .copied()
+            .or_else(|| {
+                let pid = *plane_of.get(&k)?;
+                let oi = *columns.get(&(k[0], k[2]))?;
+                (objects[oi].support == pid
+                    && splats.positions[i][1] > planes[pid].height + 0.003
+                    && !flat_at(splats, i, planes[pid].height))
+                .then_some(oi)
+            });
+        if let Some(oi) = owner {
+            objects[oi].splats.push(i as u32);
+            objects[oi].bounds.grow(splats.positions[i]);
+        }
+    }
+    objects.retain(|o| !o.splats.is_empty());
+    for o in &mut objects {
+        o.guess = guess(o, &planes, splats, vs);
+    }
+    Segmentation { planes, objects }
+}
+
+/// Splat lies flat (thin axis vertical).
+fn flat(s: &SplatCloud, i: usize) -> bool {
+    let ls = s.log_scales[i];
+    let thin = if ls[0] <= ls[1] && ls[0] <= ls[2] {
+        0
+    } else if ls[1] <= ls[2] {
+        1
+    } else {
+        2
+    };
+    let m = crate::math::quat_to_mat3(crate::math::quat_normalize(s.rotations[i]));
+    m[1][thin].abs() > 0.95
+}
+
+/// A flat splat at the plane's own height is the plane, not the object.
+fn flat_at(s: &SplatCloud, i: usize, h: f32) -> bool {
+    flat(s, i) && (s.positions[i][1] - h).abs() < 0.004
+}
+
+/// Spread (std-dev, metres) of the top surface over the object's footprint
+/// columns. Fabric is curved and lumpy, its sides falling away to the
+/// floor; keyboards, books and boxes are flat right up to their edges.
+fn top_roughness(o: &Segment, splats: &SplatCloud, vs: f32) -> f32 {
+    let mut tops: HashMap<(i32, i32), f32> = HashMap::new();
+    for &i in &o.splats {
+        let p = splats.positions[i as usize];
+        let k = ((p[0] / vs).floor() as i32, (p[2] / vs).floor() as i32);
+        let t = tops.entry(k).or_insert(f32::MIN);
+        *t = t.max(p[1]);
+    }
+    let interior: Vec<f32> = tops.values().copied().collect();
+    if interior.len() < 3 {
+        return 0.0;
+    }
+    let mean = interior.iter().sum::<f32>() / interior.len() as f32;
+    (interior.iter().map(|h| (h - mean).powi(2)).sum::<f32>() / interior.len() as f32).sqrt()
+}
+
+fn guess(o: &Segment, planes: &[SupportPlane], splats: &SplatCloud, vs: f32) -> Guess {
+    let size = o.bounds.size();
+    let height = o.bounds.max[1] - planes[o.support].height;
+    let (a, b) = (size[0].max(size[2]), size[0].min(size[2]));
+    if height < 0.045 && a > 0.1 && top_roughness(o, splats, vs) > 0.003 {
+        Guess::Fabric
+    } else if (a - b).abs() < 0.2 * a && (height - a).abs() < 0.25 * a {
+        Guess::Ball
+    } else {
+        Guess::Object
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::{self, DeskOptions};
+    use crate::{Scene, VoxelizeParams};
+
+    /// IoU against the true extent (fixture bounds carry a 1 cm margin).
+    fn iou(a: &Aabb, b: &crate::object::AabbDto) -> f32 {
+        let b = crate::object::AabbDto {
+            min: b.min.map(|v| v + 0.01),
+            max: b.max.map(|v| v - 0.01),
+        };
+        let inter: f32 = (0..3)
+            .map(|i| (a.max[i].min(b.max[i]) - a.min[i].max(b.min[i])).max(0.0))
+            .product();
+        let va: f32 = a.size().iter().product();
+        inter / (va + b.volume() - inter)
+    }
+
+    #[test]
+    fn socks_are_not_floor() {
+        let f = fixture::desk(DeskOptions::cluttered());
+        let mut s = Scene::from_source(f.splats_source, f.gravity).unwrap();
+        s.bake_voxels(VoxelizeParams::default()).unwrap();
+        let grid = &s.voxels.as_ref().unwrap().grid;
+        let seg = segment(&s.splats, grid, &SegmentParams::default());
+
+        // Floor and desk top are found as support planes.
+        let heights: Vec<f32> = seg.planes.iter().map(|p| p.height).collect();
+        assert!(
+            heights.iter().any(|h| h.abs() < 0.01),
+            "no floor plane in {heights:?}"
+        );
+        assert!(
+            heights.iter().any(|h| (h - 0.75).abs() < 0.01),
+            "no desk plane in {heights:?}"
+        );
+
+        // Every movable ground-truth object is exactly one segment.
+        for o in f.objects.iter().filter(|o| o.movable) {
+            let hits: Vec<_> = seg
+                .objects
+                .iter()
+                .filter(|g| iou(&g.bounds, &o.bounds) > 0.25)
+                .collect();
+            assert_eq!(hits.len(), 1, "{} matched {} segments", o.label, hits.len());
+            let best = iou(&hits[0].bounds, &o.bounds);
+            assert!(
+                best > 0.6,
+                "{}: IoU {best} seg {:?} truth {:?}",
+                o.label,
+                hits[0].bounds,
+                o.bounds
+            );
+        }
+        // Nothing structural became an object: no segment reaches into a desk
+        // leg (legs run from the floor to the desk top) or is wall-sized.
+        for g in &seg.objects {
+            assert!(g.bounds.size().iter().all(|&d| d < 0.8), "{:?}", g.bounds);
+            let in_leg_band = g.bounds.min[1] < 0.3 && g.bounds.max[1] > 0.5;
+            assert!(!in_leg_band, "a desk leg was segmented: {:?}", g.bounds);
+        }
+        // The socks look like fabric, the ball like a ball.
+        let by_label = |label: &str| {
+            f.objects
+                .iter()
+                .filter(|o| o.label == label)
+                .map(|o| {
+                    seg.objects
+                        .iter()
+                        .max_by(|a, b| {
+                            iou(&a.bounds, &o.bounds).total_cmp(&iou(&b.bounds, &o.bounds))
+                        })
+                        .unwrap()
+                        .guess
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            by_label("sock").iter().all(|&g| g == Guess::Fabric),
+            "{:?}",
+            by_label("sock")
+        );
+        assert_eq!(by_label("ball"), vec![Guess::Ball]);
+        assert_eq!(by_label("shoe"), vec![Guess::Object]);
+        assert_eq!(
+            by_label("keyboard"),
+            vec![Guess::Object],
+            "a flat keyboard is not fabric"
+        );
+        assert_eq!(by_label("books"), vec![Guess::Object]);
+    }
+
+    #[test]
+    fn floor_under_a_sock_stays_floor() {
+        let f = fixture::desk(DeskOptions::cluttered());
+        let mut s = Scene::from_source(f.splats_source, f.gravity).unwrap();
+        s.bake_voxels(VoxelizeParams::default()).unwrap();
+        let grid = &s.voxels.as_ref().unwrap().grid;
+        let seg = segment(&s.splats, grid, &SegmentParams::default());
+        let mut statics = grid.clone();
+        for o in &seg.objects {
+            for &k in &o.voxels {
+                statics.set(k, false);
+            }
+        }
+        // Under the middle of the striped sock there must still be a floor.
+        let hit = statics
+            .raycast([0.32, 0.5, 0.31], [0.0, -1.0, 0.0], 1.0)
+            .expect("floor under the sock");
+        let y = 0.5 - hit.t;
+        assert!(y.abs() < 0.02, "floor at {y}");
+        // And the sock voxels are gone from the static field.
+        let before = 0.5
+            - grid
+                .raycast([0.32, 0.5, 0.31], [0.0, -1.0, 0.0], 1.0)
+                .unwrap()
+                .t;
+        assert!(
+            before > y + 0.005,
+            "sock was not above the floor ({before} vs {y})"
+        );
+    }
+
+    #[test]
+    fn phone_scan_of_a_messy_room_finds_the_socks() {
+        // The full phone path: synthetic LiDAR frames → fusion → twin → segments.
+        let f = fixture::desk(DeskOptions::cluttered());
+        let truth = Scene::from_source(f.splats_source, f.gravity).unwrap();
+        let cap = fixture::scan(&truth.splats, 48);
+        let mut map = crate::fuse::SurfelMap::new(crate::fuse::FuseParams::default());
+        for fr in &cap.frames {
+            map.integrate(fr).unwrap();
+        }
+        let mut s = Scene::from_source(map.to_splats(), cap.gravity).unwrap();
+        s.bake_voxels(VoxelizeParams::default()).unwrap();
+        s.segment_objects(&SegmentParams::default()).unwrap();
+        let count = |label: &str| s.objects.iter().filter(|o| o.label == label).count();
+        assert_eq!(
+            count("fabric"),
+            2,
+            "both socks: {:?}",
+            s.objects.iter().map(|o| &o.label).collect::<Vec<_>>()
+        );
+        assert_eq!(count("ball"), 1);
+        for o in &s.objects {
+            let tall = o.bounds.max[1] - o.bounds.min[1];
+            assert!(
+                !(o.bounds.min[1] < 0.05 && tall > 0.3),
+                "a desk leg became object #{}: {:?}",
+                o.id,
+                o.bounds
+            );
+        }
+        // Each sock is near where it really is.
+        for o in f.objects.iter().filter(|o| o.label == "sock") {
+            let c = [0, 1, 2].map(|i| 0.5 * (o.bounds.min[i] + o.bounds.max[i]));
+            assert!(
+                s.objects
+                    .iter()
+                    .any(|g| g.label == "fabric" && g.bounds.contains(c)),
+                "no fabric segment at sock centre {c:?}"
+            );
+        }
+    }
+}

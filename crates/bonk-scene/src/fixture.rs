@@ -9,7 +9,7 @@
 
 use crate::gravity::{GravityFrame, GravitySource};
 use crate::math::{
-    Quat, Vec3, add, cross, normalize, quat_from_axis_angle, quat_normalize, quat_rotate, scale,
+    Quat, Vec3, add, cross, normalize, quat_from_axis_angle, quat_from_basis, quat_rotate, scale,
 };
 use crate::object::{AabbDto, SceneObject};
 use crate::splat::SplatCloud;
@@ -18,16 +18,32 @@ use crate::splat::SplatCloud;
 pub struct DeskOptions {
     /// Multiplier on the sampling spacing (1.0 = full fixture, larger = fewer splats).
     pub spacing_scale: f32,
+    /// Add floor clutter (two socks, a shoe, a ball) for segmentation tests.
+    pub clutter: bool,
 }
 
 impl DeskOptions {
     pub fn full() -> Self {
-        Self { spacing_scale: 1.0 }
+        Self {
+            spacing_scale: 1.0,
+            clutter: false,
+        }
     }
 
     /// ~4× fewer splats, for fast unit tests.
     pub fn small() -> Self {
-        Self { spacing_scale: 2.0 }
+        Self {
+            spacing_scale: 2.0,
+            clutter: false,
+        }
+    }
+
+    /// The full desk plus clutter on the floor: the "messy room" scene.
+    pub fn cluttered() -> Self {
+        Self {
+            spacing_scale: 1.0,
+            clutter: true,
+        }
     }
 }
 
@@ -200,6 +216,81 @@ impl Gen {
         }
     }
 
+    /// A soft tube lying on the floor along `path` (a sock): elliptic cross
+    /// section `rx` wide × `ry` tall, tapering at both ends.
+    fn tube(
+        &mut self,
+        path: &[Vec3],
+        rx: f32,
+        ry: f32,
+        spacing: f32,
+        color: &dyn Fn(f32, f32) -> Vec3,
+    ) {
+        let s = spacing * self.spacing_scale;
+        let total: f32 = path
+            .windows(2)
+            .map(|w| crate::math::length(crate::math::sub(w[1], w[0])))
+            .sum();
+        let n_along = ((total / s).ceil() as usize).max(2);
+        let n_around = ((std::f32::consts::TAU * rx.max(ry) / s).ceil() as usize).max(8);
+        let mut walked = 0.0;
+        for w in path.windows(2) {
+            let seg = crate::math::sub(w[1], w[0]);
+            let len = crate::math::length(seg);
+            let dir = normalize(seg);
+            let side = normalize(cross(dir, [0.0, 1.0, 0.0]));
+            let steps = ((len / total) * n_along as f32).ceil() as usize;
+            for i in 0..steps {
+                let a = (i as f32 + 0.5) / steps as f32;
+                let along = walked + a * len;
+                let taper = (along / 0.03).min((total - along) / 0.03).clamp(0.35, 1.0);
+                let c = add(w[0], scale(seg, a));
+                for j in 0..n_around {
+                    let t = j as f32 / n_around as f32 * std::f32::consts::TAU;
+                    let (sn, cs) = t.sin_cos();
+                    let (rxx, ryy) = (rx * taper, ry * taper.sqrt());
+                    let p = [
+                        c[0] + side[0] * rxx * cs,
+                        ryy + ryy * sn,
+                        c[2] + side[2] * rxx * cs,
+                    ];
+                    if p[1] < 0.002 {
+                        continue; // the underside touching the floor is never seen
+                    }
+                    let nrm = normalize(add(scale(side, cs / rxx), [0.0, sn / ryy, 0.0]));
+                    let v = normalize(cross(nrm, dir));
+                    self.splat(p, dir, v, 0.65 * s, color(along, t));
+                }
+            }
+            walked += len;
+        }
+    }
+
+    /// Sphere surface (Fibonacci sampling).
+    fn sphere(&mut self, c: Vec3, r: f32, spacing: f32, color: &dyn Fn(Vec3) -> Vec3) {
+        let s = spacing * self.spacing_scale;
+        let n = ((4.0 * std::f32::consts::PI * r * r) / (s * s)).ceil() as usize;
+        let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
+        for i in 0..n {
+            let y = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+            let rad = (1.0 - y * y).sqrt();
+            let th = golden * i as f32;
+            let nrm = [rad * th.cos(), y, rad * th.sin()];
+            let p = add(c, scale(nrm, r));
+            if p[1] < 0.002 {
+                continue;
+            }
+            let helper = if nrm[1].abs() < 0.9 {
+                [0.0, 1.0, 0.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let u = normalize(cross(helper, nrm));
+            let v = cross(nrm, u);
+            self.splat(p, u, v, 0.65 * s, color(nrm));
+        }
+    }
+
     /// Mug handle: a tube following a half-ring in the XY plane.
     fn handle(&mut self, center: Vec3, ring_r: f32, tube_r: f32, spacing: f32, col: Vec3) {
         let s = spacing * self.spacing_scale;
@@ -222,46 +313,6 @@ impl Gen {
     }
 }
 
-/// Rotation whose columns are the orthonormal basis (u, v, n).
-fn quat_from_basis(u: Vec3, v: Vec3, n: Vec3) -> Quat {
-    let m = [[u[0], v[0], n[0]], [u[1], v[1], n[1]], [u[2], v[2], n[2]]];
-    let tr = m[0][0] + m[1][1] + m[2][2];
-    let q = if tr > 0.0 {
-        let s = (tr + 1.0).sqrt() * 2.0;
-        [
-            (m[2][1] - m[1][2]) / s,
-            (m[0][2] - m[2][0]) / s,
-            (m[1][0] - m[0][1]) / s,
-            0.25 * s,
-        ]
-    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
-        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0;
-        [
-            0.25 * s,
-            (m[0][1] + m[1][0]) / s,
-            (m[0][2] + m[2][0]) / s,
-            (m[2][1] - m[1][2]) / s,
-        ]
-    } else if m[1][1] > m[2][2] {
-        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0;
-        [
-            (m[0][1] + m[1][0]) / s,
-            0.25 * s,
-            (m[1][2] + m[2][1]) / s,
-            (m[0][2] - m[2][0]) / s,
-        ]
-    } else {
-        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0;
-        [
-            (m[0][2] + m[2][0]) / s,
-            (m[1][2] + m[2][1]) / s,
-            0.25 * s,
-            (m[1][0] - m[0][1]) / s,
-        ]
-    };
-    quat_normalize(q)
-}
-
 fn hash2(a: f32, b: f32) -> f32 {
     let h = (a * 127.1 + b * 311.7).sin() * 43_758.547;
     h - h.floor()
@@ -280,6 +331,8 @@ fn object(id: u16, label: &str, min: Vec3, max: Vec3, movable: bool) -> SceneObj
         mass_kg: None,
         mass_override_kg: None,
         movable,
+        label_source: crate::object::LabelSource::Given,
+        voxels: Vec::new(),
     }
 }
 
@@ -446,6 +499,63 @@ pub fn desk(opts: DeskOptions) -> DeskFixture {
         },
     );
 
+    let mut clutter_objects = Vec::new();
+    // Ground-truth bounds measured from the generated splats (+1 cm, like `object`).
+    let measured = |g: &Gen, from: usize, id: u16, label: &str| {
+        let mut b = crate::splat::Aabb::EMPTY;
+        for p in &g.cloud.positions[from..] {
+            b.grow(*p);
+        }
+        object(id, label, b.min, b.max, true)
+    };
+    if opts.clutter {
+        let start_6 = g.cloud.len();
+        // Striped navy sock, heel bent: foot along +x, leg towards +z.
+        let sock1 = [[0.20, 0.0, 0.30], [0.42, 0.0, 0.32], [0.47, 0.0, 0.43]];
+        g.tube(&sock1, 0.042, 0.014, 0.008, &|along, _| {
+            if ((along / 0.025) as i32) % 2 == 0 {
+                [0.10, 0.14, 0.35]
+            } else {
+                [0.90, 0.90, 0.88]
+            }
+        });
+        clutter_objects.push(measured(&g, start_6, 6, "sock"));
+        let start_7 = g.cloud.len();
+        // Grey sock, straight, rotated.
+        let sock2 = [[-0.62, 0.0, 0.42], [-0.38, 0.0, 0.58]];
+        g.tube(&sock2, 0.04, 0.013, 0.008, &|_, t| {
+            let h = 0.55 + 0.05 * (t * 7.0).sin();
+            [h, h, h * 1.02]
+        });
+        clutter_objects.push(measured(&g, start_7, 7, "sock"));
+        let start_8 = g.cloud.len();
+        // White sneaker.
+        g.boxy(
+            [0.66, 0.0, 0.02],
+            [0.94, 0.09, 0.13],
+            0.008,
+            true,
+            &|n, a, _| {
+                if n[1] > 0.5 && a > 0.12 {
+                    [0.15, 0.15, 0.18]
+                } else {
+                    [0.95, 0.95, 0.93]
+                }
+            },
+        );
+        clutter_objects.push(measured(&g, start_8, 8, "shoe"));
+        let start_9 = g.cloud.len();
+        // Red playground ball.
+        g.sphere([-0.20, 0.08, 0.78], 0.08, 0.008, &|n| {
+            if n[1].abs() < 0.12 {
+                [0.95, 0.9, 0.2]
+            } else {
+                [0.85, 0.12, 0.1]
+            }
+        });
+        clutter_objects.push(measured(&g, start_9, 9, "ball"));
+    }
+
     let objects = vec![
         object(1, "desk", DESK_MIN, DESK_MAX, false),
         object(2, "keyboard", KEYBOARD_MIN, KEYBOARD_MAX, true),
@@ -469,6 +579,7 @@ pub fn desk(opts: DeskOptions) -> DeskFixture {
             false,
         ),
     ];
+    let objects = [objects, clutter_objects].concat();
 
     // Into a tilted Z-up capture frame: rotate about a horizontal axis only, so
     // the shortest-arc gravity alignment recovers the world frame exactly.
@@ -483,6 +594,124 @@ pub fn desk(opts: DeskOptions) -> DeskFixture {
         objects,
         source_from_world,
     }
+}
+
+/// Render a synthetic LiDAR-like RGB-D frame of `splats` (world frame) from a
+/// camera at `eye` looking at `target`. Each splat is treated as a small flat
+/// disk (radius 2σ in its tangent plane) and every pixel ray is intersected
+/// exactly with those disks, so planar surfaces get exact depth at any angle.
+/// Used to test fusion without a phone.
+pub fn render_rgbd(
+    splats: &SplatCloud,
+    eye: Vec3,
+    target: Vec3,
+    width: u32,
+    height: u32,
+    k: crate::capture::Intrinsics,
+) -> crate::capture::Frame {
+    use crate::math::{dot, length, quat_to_mat3, sub};
+    let back = normalize(sub(eye, target));
+    let right = normalize(cross([0.0, 1.0, 0.0], back));
+    let up = cross(back, right);
+    let pose = [
+        right[0], right[1], right[2], 0.0, up[0], up[1], up[2], 0.0, back[0], back[1], back[2],
+        0.0, eye[0], eye[1], eye[2], 1.0,
+    ];
+    let to_cam = |p: Vec3| {
+        let d = sub(p, eye);
+        [dot(d, right), dot(d, up), dot(d, back)]
+    };
+    let (w, h) = (width as usize, height as usize);
+    let mut depth = vec![0.0f32; w * h];
+    let mut rgb = vec![0u8; w * h * 3];
+    for i in 0..splats.len() {
+        let c = to_cam(splats.positions[i]);
+        let z = -c[2];
+        if z < 0.1 || splats.opacities[i] < 0.5 {
+            continue;
+        }
+        let ls = splats.log_scales[i];
+        let thin = if ls[0] <= ls[1] && ls[0] <= ls[2] {
+            0
+        } else if ls[1] <= ls[2] {
+            1
+        } else {
+            2
+        };
+        let m = quat_to_mat3(splats.rotations[i]);
+        let nw = [m[0][thin], m[1][thin], m[2][thin]];
+        let n = [dot(nw, right), dot(nw, up), dot(nw, back)];
+        let radius = 2.0 * ls[0].max(ls[1]).max(ls[2]).exp();
+        let uc = c[0] / z * k.fx + k.cx - 0.5;
+        let vc = -c[1] / z * k.fy + k.cy - 0.5;
+        let rp = (radius / z * k.fx).ceil() as i64 + 1;
+        let col = splats.rgb(i).map(|v| (v * 255.0).round() as u8);
+        for v in (vc as i64 - rp).max(0)..=(vc as i64 + rp).min(h as i64 - 1) {
+            for u in (uc as i64 - rp).max(0)..=(uc as i64 + rp).min(w as i64 - 1) {
+                let ray = [
+                    (u as f32 + 0.5 - k.cx) / k.fx,
+                    -(v as f32 + 0.5 - k.cy) / k.fy,
+                    -1.0,
+                ];
+                let denom = dot(n, ray);
+                if denom.abs() < 1e-4 {
+                    continue;
+                }
+                let t = dot(n, c) / denom;
+                if t <= 0.0 || length(sub(scale(ray, t), c)) > radius {
+                    continue;
+                }
+                let idx = v as usize * w + u as usize;
+                if depth[idx] == 0.0 || t < depth[idx] {
+                    depth[idx] = t;
+                    rgb[idx * 3..idx * 3 + 3].copy_from_slice(&col);
+                }
+            }
+        }
+    }
+    crate::capture::Frame {
+        width,
+        height,
+        intrinsics: k,
+        pose,
+        depth,
+        confidence: None,
+        rgb,
+        timestamp: 0.0,
+    }
+}
+
+/// A synthetic LiDAR walk-around of `splats` (world frame): `n` frames at
+/// 256×192 with iPhone-like intrinsics, sweeping an arc in front of the desk.
+pub fn scan(splats: &SplatCloud, n: usize) -> crate::capture::Capture {
+    let k = crate::capture::Intrinsics {
+        fx: 212.0,
+        fy: 212.0,
+        cx: 128.0,
+        cy: 96.0,
+    };
+    let mut cap =
+        crate::capture::Capture::gravity_aligned("synthetic LiDAR (bonk scan-fixture)", n as u32);
+    for i in 0..n {
+        let a = -1.25 + 2.5 * i as f32 / (n.max(2) - 1) as f32;
+        let r = 1.25 + 0.2 * (i % 3) as f32;
+        let eye = [
+            r * a.sin(),
+            1.05 + 0.25 * (i % 2) as f32,
+            -0.45 + r * a.cos(),
+        ];
+        // Like a person scanning: sweep the desk, and every third frame look
+        // down at the floor in front of it.
+        let target = if i % 3 == 2 {
+            [0.6 * a.sin(), 0.0, 0.45]
+        } else {
+            [0.25 * a.sin(), 0.6, -0.5]
+        };
+        let mut f = render_rgbd(splats, eye, target, 256, 192, k);
+        f.timestamp = i as f64 * 0.2;
+        cap.frames.push(f);
+    }
+    cap
 }
 
 #[cfg(test)]

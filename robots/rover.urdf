@@ -1,0 +1,55 @@
+<?xml version="1.0"?>
+<!-- Bonk rover: a desk-scale differential-drive robot (think RC car / TurtleBot mini).
+     Coordinates follow ROS: x forward, y left, z up. Lengths in metres, mass in kg. -->
+<robot name="rover">
+  <material name="body"><color rgba="0.96 0.74 0.18 1"/></material>
+  <material name="tyre"><color rgba="0.12 0.12 0.14 1"/></material>
+  <material name="sensor"><color rgba="0.15 0.55 0.95 1"/></material>
+
+  <link name="base_link">
+    <inertial><mass value="1.2"/><origin xyz="0 0 0"/></inertial>
+    <collision><geometry><box size="0.20 0.13 0.05"/></geometry></collision>
+    <visual><geometry><box size="0.20 0.13 0.05"/></geometry><material name="body"/></visual>
+    <!-- front caster: a low-friction ball -->
+    <collision name="caster"><origin xyz="0.075 0 -0.03"/><geometry><sphere radius="0.018"/></geometry></collision>
+    <visual><origin xyz="0.075 0 -0.03"/><geometry><sphere radius="0.018"/></geometry><material name="tyre"/></visual>
+  </link>
+
+  <link name="left_wheel">
+    <inertial><mass value="0.1"/></inertial>
+    <collision><origin rpy="1.5708 0 0"/><geometry><cylinder radius="0.035" length="0.022"/></geometry></collision>
+    <visual><origin rpy="1.5708 0 0"/><geometry><cylinder radius="0.035" length="0.022"/></geometry><material name="tyre"/></visual>
+  </link>
+  <joint name="left_wheel_joint" type="continuous">
+    <parent link="base_link"/><child link="left_wheel"/>
+    <origin xyz="-0.035 0.08 -0.013"/><axis xyz="0 1 0"/>
+    <limit effort="0.8" velocity="25"/>
+  </joint>
+
+  <link name="right_wheel">
+    <inertial><mass value="0.1"/></inertial>
+    <collision><origin rpy="1.5708 0 0"/><geometry><cylinder radius="0.035" length="0.022"/></geometry></collision>
+    <visual><origin rpy="1.5708 0 0"/><geometry><cylinder radius="0.035" length="0.022"/></geometry><material name="tyre"/></visual>
+  </link>
+  <joint name="right_wheel_joint" type="continuous">
+    <parent link="base_link"/><child link="right_wheel"/>
+    <origin xyz="-0.035 -0.08 -0.013"/><axis xyz="0 1 0"/>
+    <limit effort="0.8" velocity="25"/>
+  </joint>
+
+  <link name="lidar_link">
+    <inertial><mass value="0.05"/></inertial>
+    <visual><geometry><cylinder radius="0.025" length="0.03"/></geometry><material name="sensor"/></visual>
+    <collision><geometry><cylinder radius="0.025" length="0.03"/></geometry></collision>
+  </link>
+  <joint name="lidar_mount" type="fixed">
+    <parent link="base_link"/><child link="lidar_link"/><origin xyz="0.03 0 0.04"/>
+  </joint>
+
+  <!-- Bonk extensions (ignored by other URDF tools) -->
+  <bonk_lidar name="lidar" link="lidar_link" rays="180" fov="6.2832" range="6.0"/>
+  <!-- cliff sensor: looks down and forward; a long reading means no floor ahead -->
+  <bonk_lidar name="cliff" link="base_link" xyz="0.10 0 -0.02" rpy="0 1.2 0" rays="1" fov="0" range="0.5"/>
+  <bonk_imu name="imu" link="base_link"/>
+  <bonk_friction link="base_link" collision="caster" value="0.02"/>
+</robot>

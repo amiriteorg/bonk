@@ -136,3 +136,355 @@ fn fifty_dominoes_fall_across_the_keyboard() {
         .count();
     assert_eq!(fallen, 50, "only {fallen}/50 dominoes fell");
 }
+
+mod scanned_objects {
+    use super::*;
+    use crate::objects::BONE_FLOATS;
+    use bonk_scene::segment::SegmentParams;
+
+    fn messy_room() -> (Scene, PhysicsScene, crate::objects::ObjectReport) {
+        let f = fixture::desk(fixture::DeskOptions::cluttered());
+        let mut s = Scene::from_source(f.splats_source, f.gravity).unwrap();
+        s.bake_voxels(VoxelizeParams::default()).unwrap();
+        s.segment_objects(&SegmentParams::default()).unwrap();
+        bonk_material::estimate_all(&mut s);
+        let (w, r) = PhysicsScene::from_scene(&s).unwrap();
+        (s, w, r)
+    }
+
+    fn object_at(s: &Scene, p: [f32; 3]) -> u16 {
+        s.objects
+            .iter()
+            .find(|o| o.bounds.contains(p))
+            .unwrap_or_else(|| panic!("no object at {p:?}"))
+            .id
+    }
+
+    fn bones_moved(w: &PhysicsScene, id: u16) -> f32 {
+        let mut b = Vec::new();
+        w.write_bones(&mut b);
+        w.object_bones(id)
+            .iter()
+            .map(|&i| {
+                let x = &b[i * BONE_FLOATS..(i + 1) * BONE_FLOATS];
+                ((x[4] - x[0]).powi(2) + (x[5] - x[1]).powi(2) + (x[6] - x[2]).powi(2)).sqrt()
+            })
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn socks_become_cloth_and_the_rest_rigid() {
+        let (s, w, r) = messy_room();
+        assert_eq!(r.cloth.len(), 2, "cloth: {:?}", r.cloth);
+        assert!(
+            r.cloth.iter().all(|c| c.2 >= 8),
+            "socks need a real particle sheet: {:?}",
+            r.cloth
+        );
+        assert!(r.rigid.len() >= 6, "rigid: {:?}", r.rigid);
+        // Every sock splat rides on a cloth particle; no sock splat is left on the floor.
+        let sock = object_at(&s, [0.32, 0.015, 0.31]);
+        let ids = s.object_ids.as_ref().unwrap();
+        let sock_splats = (0..ids.len()).filter(|&i| ids[i] == sock).count();
+        let skinned = (0..ids.len())
+            .filter(|&i| ids[i] == sock && w.splat_bones()[i] > 0)
+            .count();
+        assert!(sock_splats > 500 && skinned == sock_splats);
+    }
+
+    #[test]
+    fn untouched_objects_stay_put() {
+        let (s, mut w, _) = messy_room();
+        w.wake_objects();
+        run(&mut w, 2.0);
+        for o in &s.objects {
+            let moved = bones_moved(&w, o.id);
+            assert!(
+                moved < 0.02,
+                "{} (#{}) drifted {moved} m on its own",
+                o.label,
+                o.id
+            );
+        }
+    }
+
+    #[test]
+    fn kicked_ball_rolls_away_and_floor_remains() {
+        let (s, mut w, _) = messy_room();
+        let ball = object_at(&s, [-0.2, 0.08, 0.78]);
+        w.kick_object(ball, [1.2, 0.0, -0.4]);
+        run(&mut w, 1.5);
+        assert!(bones_moved(&w, ball) > 0.3, "ball barely moved");
+        let floor = w
+            .surface_below([-0.2, 0.5, 0.78], 1.0)
+            .expect("floor where the ball was");
+        assert!(floor.abs() < 0.02, "floor under the ball at {floor}");
+    }
+
+    #[test]
+    fn a_steel_ball_lands_on_a_sock() {
+        let (s, mut w, _) = messy_room();
+        let sock = object_at(&s, [0.32, 0.015, 0.31]);
+        w.wake_objects();
+        let mut spec = BodySpec::ball([0.33, 0.5, 0.31], 0.03, SimMaterial::named("steel"));
+        spec.linvel = [0.0, -2.0, 0.0];
+        let ball = w.spawn(&spec);
+        run(&mut w, 3.0);
+        let bones = w.object_bones(sock);
+        let pos: Vec<_> = bones.iter().map(|&b| w.bone_position(b)).collect();
+        assert!(
+            pos.iter().all(|p| p[1] > -0.01),
+            "a sock particle fell through the floor"
+        );
+        // Neighbouring particles stay neighbours (no tearing, no explosion).
+        let mut b = Vec::new();
+        w.write_bones(&mut b);
+        for (i, &bi) in bones.iter().enumerate() {
+            for &bj in &bones[i + 1..] {
+                let rest = ((b[bi * BONE_FLOATS] - b[bj * BONE_FLOATS]).powi(2)
+                    + (b[bi * BONE_FLOATS + 1] - b[bj * BONE_FLOATS + 1]).powi(2)
+                    + (b[bi * BONE_FLOATS + 2] - b[bj * BONE_FLOATS + 2]).powi(2))
+                .sqrt();
+                if rest < 1.5 * crate::objects::CLOTH_SPACING {
+                    let now = bonk_scene::math::length(bonk_scene::math::sub(
+                        pos[i],
+                        w.bone_position(bj),
+                    ));
+                    assert!(now < 2.0 * rest + 0.01, "sock tore: {rest} → {now}");
+                }
+            }
+        }
+        // The ball ends up resting on the sock or the floor, not inside the floor.
+        assert!(w.body_pose(ball).0[1] > 0.02);
+    }
+}
+
+mod robots {
+    use super::*;
+    use crate::controllers::{DroneHover, arm_routine, rover_wander};
+    use crate::robot::{self, JointCommand, RobotAction};
+    use bonk_scene::segment::SegmentParams;
+
+    fn messy_world() -> PhysicsScene {
+        let f = fixture::desk(fixture::DeskOptions::cluttered());
+        let mut s = Scene::from_source(f.splats_source, f.gravity).unwrap();
+        s.bake_voxels(VoxelizeParams::default()).unwrap();
+        s.segment_objects(&SegmentParams::default()).unwrap();
+        bonk_material::estimate_all(&mut s);
+        PhysicsScene::from_scene(&s).unwrap().0
+    }
+
+    fn upright(w: &PhysicsScene, id: usize) -> f32 {
+        let o = w.robot_obs(id).unwrap();
+        let up = bonk_scene::math::quat_rotate(o.base.orientation, [0.0, 0.0, 1.0]);
+        up[1]
+    }
+
+    #[test]
+    fn builtin_urdfs_parse() {
+        for name in ["rover", "arm", "drone"] {
+            let spec = robot::parse_urdf(robot::builtin(name).unwrap()).unwrap();
+            assert!(!spec.links.is_empty(), "{name}");
+        }
+        let drone = robot::parse_urdf(robot::DRONE_URDF).unwrap();
+        assert_eq!(drone.rotors.len(), 4);
+        assert!(robot::parse_urdf("<robot name='x'><link name='a'><collision><geometry><mesh filename='a.stl'/></geometry></collision></link></robot>").is_err());
+    }
+
+    #[test]
+    fn rover_lidar_sees_the_wall() {
+        let mut w = desk_world();
+        // Facing the back wall (world −z) from the open floor right of the desk.
+        let id = w
+            .add_robot(
+                robot::ROVER_URDF,
+                "rover",
+                [1.0, 0.0, 0.3],
+                std::f32::consts::FRAC_PI_2,
+            )
+            .unwrap();
+        run(&mut w, 0.5);
+        let o = w.robot_obs(id).unwrap();
+        let scan = &o.lidar["lidar"];
+        let ahead = scan[scan.len() / 2]; // ray 0 is −π, the middle ray is straight ahead
+        let lidar_z = o.base.position[2] - 0.03; // lidar sits 3 cm forward of the base
+        let expected = lidar_z - layout::WALL_Z;
+        assert!(
+            (ahead - expected).abs() < 0.04,
+            "lidar {ahead} vs wall at {expected}"
+        );
+        assert!(upright(&w, id) > 0.99);
+    }
+
+    #[test]
+    fn rover_drives_and_wanders_the_messy_room() {
+        let mut w = messy_world();
+        let id = w
+            .add_robot(robot::ROVER_URDF, "rover", [0.2, 0.0, 0.75], 0.3)
+            .unwrap();
+        run(&mut w, 0.3);
+        let start = w.robot_obs(id).unwrap().base.position;
+        let mut path = 0.0;
+        let mut last = start;
+        for step in 0..(15.0 / STEP_DT) as usize {
+            if step % 6 == 0 {
+                let a = rover_wander(&w.robot_obs(id).unwrap(), 0.3);
+                w.robot_act(id, &a).unwrap();
+            }
+            w.step();
+            if step % 60 == 0 {
+                let p = w.robot_obs(id).unwrap().base.position;
+                path += bonk_scene::math::length(bonk_scene::math::sub(p, last));
+                last = p;
+                assert!(
+                    upright(&w, id) > 0.8,
+                    "rover tipped over at step {step} at {p:?}"
+                );
+                assert!(p[1] < 0.2 && p[1] > -0.02, "rover left the floor: {p:?}");
+            }
+        }
+        // It spends much of the time negotiating clutter; what matters is that it
+        // keeps moving, never tips and never drives off the edge of the scan.
+        assert!(path > 1.0, "rover only drove {path} m in 15 s");
+    }
+
+    #[test]
+    fn arm_reaches_commanded_poses() {
+        let mut w = desk_world();
+        let id = w
+            .add_robot(robot::ARM_URDF, "arm", [0.45, 0.75, -0.2], 0.0)
+            .unwrap();
+        let target = [
+            ("base_yaw", 0.8f32),
+            ("shoulder", 0.6),
+            ("elbow", 1.0),
+            ("wrist_pitch", -0.5),
+        ];
+        let a = RobotAction {
+            joints: target
+                .iter()
+                .map(|(n, v)| (n.to_string(), JointCommand::Position(*v)))
+                .collect(),
+            rotors: vec![],
+            setpoint: None,
+        };
+        w.robot_act(id, &a).unwrap();
+        run(&mut w, 2.5);
+        let o = w.robot_obs(id).unwrap();
+        for (n, v) in target {
+            let got = o.joints[n].position;
+            assert!((got - v).abs() < 0.05, "{n}: {got} vs {v}");
+        }
+        // Base is bolted to the desk top.
+        assert!(
+            (o.base.position[1] - layout::DESK_TOP_Y).abs() < 0.03,
+            "arm base at {:?}",
+            o.base.position
+        );
+        // The routine runs without errors for a while.
+        for i in 0..240 {
+            w.robot_act(id, &arm_routine(i as f32 * STEP_DT * 10.0))
+                .unwrap();
+            w.step();
+        }
+    }
+
+    #[test]
+    fn drone_holds_a_hover() {
+        let mut w = desk_world();
+        let id = w
+            .add_robot(robot::DRONE_URDF, "drone", [1.0, 0.0, 0.5], 0.0)
+            .unwrap();
+        let mass = w.robot_total_mass(id);
+        let mut ctl = DroneHover::new([1.0, 0.6, 0.5]);
+        let mut worst = 0.0f32;
+        for step in 0..(8.0 / STEP_DT) as usize {
+            let a = ctl.step(&w.robot_obs(id).unwrap(), mass, STEP_DT);
+            w.robot_act(id, &a).unwrap();
+            w.step();
+            if step as f32 * STEP_DT > 4.0 {
+                let p = w.robot_obs(id).unwrap().base.position;
+                worst = worst
+                    .max((p[1] - 0.6).abs())
+                    .max(((p[0] - 1.0).powi(2) + (p[2] - 0.5).powi(2)).sqrt());
+            }
+        }
+        assert!(worst < 0.08, "hover error {worst} m");
+        let alt = w.robot_obs(id).unwrap().lidar["altimeter"][0];
+        assert!((alt - 0.6).abs() < 0.08, "altimeter reads {alt}");
+    }
+
+    #[test]
+    fn raw_thrust_control_tolerates_browser_latency() {
+        // Regression guard: Rapier keeps torques until `reset_torques`; when
+        // only forces were reset, rotor torques accumulated and every
+        // attitude loop diverged. Raw thrusts from a 60 Hz controller with one
+        // frame of latency must still fly a square.
+        let mut w = desk_world();
+        let id = w
+            .add_robot(robot::DRONE_URDF, "drone", [1.0, 0.0, 0.5], 0.0)
+            .unwrap();
+        let mass = w.robot_total_mass(id);
+        let mut c = DroneHover::new([1.0, 0.6, 0.5]);
+        c.inertia = w.robot_base_inertia(id);
+        let mut pending = None;
+        let mut worst = 0.0f32;
+        for f in 0..(12 * 60) {
+            let t = f as f32 / 60.0;
+            let corner = [[1.0, 0.5], [1.3, 0.5], [1.3, 0.2], [1.0, 0.2]][((t / 3.0) as usize) % 4];
+            c.target = [corner[0], 0.6, corner[1]];
+            let o = w.robot_obs(id).unwrap();
+            let a = c.step(&o, mass, 1.0 / 60.0);
+            if let Some(p) = pending.replace(a) {
+                w.robot_act(id, &p).unwrap();
+            }
+            w.step();
+            w.step();
+            if t > 3.0 && (t % 3.0) > 2.5 {
+                worst = worst.max(bonk_scene::math::length(bonk_scene::math::sub(
+                    o.base.position,
+                    c.target,
+                )));
+            }
+        }
+        assert!(worst < 0.05, "raw-thrust tracking error {worst} m");
+    }
+
+    #[test]
+    fn drone_setpoints_work_at_browser_rates_with_latency() {
+        // User code at 60 Hz with a frame of latency drives the onboard flight
+        // controller with position setpoints.
+        let mut w = desk_world();
+        let id = w
+            .add_robot(robot::DRONE_URDF, "drone", [1.0, 0.0, 0.5], 0.0)
+            .unwrap();
+        let mut pending: Option<RobotAction> = None;
+        let mut worst = 0.0f32;
+        for f in 0..(12 * 60) {
+            let t = f as f32 / 60.0;
+            let o = w.robot_obs(id).unwrap();
+            // Fly a 0.3 m square at 0.6 m altitude, 3 s per corner.
+            let corner = [[1.0, 0.5], [1.3, 0.5], [1.3, 0.2], [1.0, 0.2]][((t / 3.0) as usize) % 4];
+            let goal = [corner[0], 0.6, corner[1]];
+            let a = RobotAction {
+                setpoint: Some(robot::Setpoint {
+                    position: Some(goal),
+                    velocity: None,
+                }),
+                ..Default::default()
+            };
+            if let Some(p) = pending.replace(a) {
+                w.robot_act(id, &p).unwrap();
+            }
+            w.step();
+            w.step();
+            if t > 3.0 && (t % 3.0) > 2.5 {
+                worst = worst.max(bonk_scene::math::length(bonk_scene::math::sub(
+                    o.base.position,
+                    goal,
+                )));
+            }
+        }
+        assert!(worst < 0.05, "setpoint tracking error {worst} m");
+    }
+}

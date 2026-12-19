@@ -33,6 +33,8 @@ pub enum Which {
     Mass,
     /// Time voxel baking of the full desk fixture.
     Voxelize,
+    /// Scan → fuse → bake → segment → physics → 3 robots for 10 s.
+    Pipeline,
 }
 
 fn desk_scene() -> Scene {
@@ -221,6 +223,7 @@ pub fn run(which: Which) -> Result<(), String> {
                 );
             }
         }
+        Which::Pipeline => pipeline()?,
         Which::Voxelize => {
             let f = fixture::desk(fixture::DeskOptions::full());
             let s = Scene::from_source(f.splats_source, f.gravity).map_err(|e| e.to_string())?;
@@ -243,5 +246,86 @@ pub fn run(which: Which) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+/// Timings for the scan → twin → robots pipeline (native).
+pub fn pipeline() -> Result<(), String> {
+    let f = fixture::desk(fixture::DeskOptions::cluttered());
+    let truth = Scene::from_source(f.splats_source, f.gravity).map_err(|e| e.to_string())?;
+    let cap = fixture::scan(&truth.splats, 48);
+    let t = Instant::now();
+    let mut map = bonk_scene::fuse::SurfelMap::new(Default::default());
+    for fr in &cap.frames {
+        map.integrate(fr)?;
+    }
+    let fuse_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let splats = map.to_splats();
+    let mut s = Scene::from_source(splats, cap.gravity).map_err(|e| e.to_string())?;
+    s.bake_voxels(VoxelizeParams::default())
+        .map_err(|e| e.to_string())?;
+    let bake_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let n = s
+        .segment_objects(&bonk_scene::segment::SegmentParams::default())
+        .map_err(|e| e.to_string())?;
+    bonk_material::estimate_all(&mut s);
+    let seg_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let (mut w, report) = PhysicsScene::from_scene(&s)?;
+    let world_ms = t.elapsed().as_secs_f64() * 1e3;
+    let rover = w.add_robot(
+        bonk_physics::robot::ROVER_URDF,
+        "rover",
+        [0.2, 1.0, 0.75],
+        0.3,
+    )?;
+    let arm = w.add_robot(
+        bonk_physics::robot::ARM_URDF,
+        "arm",
+        [0.25, 1.5, -0.2],
+        1.57,
+    )?;
+    let drone = w.add_robot(
+        bonk_physics::robot::DRONE_URDF,
+        "drone",
+        [-0.6, 1.0, 0.3],
+        0.0,
+    )?;
+    w.robot_act(
+        drone,
+        &bonk_physics::robot::RobotAction {
+            setpoint: Some(bonk_physics::robot::Setpoint {
+                position: Some([-0.6, 0.7, 0.3]),
+                velocity: None,
+            }),
+            ..Default::default()
+        },
+    )?;
+    let t = Instant::now();
+    let steps = 120 * 10;
+    let mut obs_ms = 0.0;
+    for i in 0..steps {
+        if i % 12 == 0 {
+            let to = Instant::now();
+            let o = w.robot_obs(rover)?;
+            let _ = w.robot_obs(arm)?;
+            let _ = w.robot_obs(drone)?;
+            obs_ms += to.elapsed().as_secs_f64() * 1e3;
+            w.robot_act(rover, &bonk_physics::controllers::rover_wander(&o, 0.3))?;
+        }
+        w.step();
+    }
+    let sim_s = t.elapsed().as_secs_f64();
+    println!(
+        "{{\"bench\":\"pipeline\",\"frames\":{},\"frame_px\":\"256x192\",\"fuse_ms\":{fuse_ms:.0},\"fuse_ms_per_frame\":{:.1},\"surfels\":{},\"bake_ms\":{bake_ms:.0},\"segment_ms\":{seg_ms:.0},\"objects\":{n},\"cloth\":{},\"world_ms\":{world_ms:.0},\"sim_seconds\":10,\"sim_wall_s\":{sim_s:.2},\"realtime_factor\":{:.1},\"obs_ms_per_call_3_robots\":{:.2}}}",
+        cap.frames.len(),
+        fuse_ms / cap.frames.len() as f64,
+        s.splats.len(),
+        report.cloth.len(),
+        10.0 / sim_s,
+        obs_ms / (steps / 12) as f64
+    );
     Ok(())
 }

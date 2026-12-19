@@ -1,9 +1,10 @@
 // Bonk playground: input, UI and the frame loop. Physics and scene
 // logic live in Rust (pkg/bonk_web.js); the GPU work lives in renderer.js.
 
-import init, { Playground, material_names } from './pkg/bonk_web.js';
+import init, { Playground, material_names, category_names } from './pkg/bonk_web.js';
 import { Renderer } from './renderer.js';
 import { OrbitCamera } from './camera.js';
+import { Controller, DEFAULT_CODE } from './robots.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('view');
@@ -15,6 +16,11 @@ const state = {
   tool: 'ball',
   paused: false,
   dominoStart: null,
+  robots: [], // {id, kind, controller, code}
+  selected: -1,
+  showLidar: false,
+  keys: new Set(),
+  arMode: false,
   planePoints: null,
   fps: 0,
   physicsMs: 0,
@@ -61,18 +67,29 @@ async function loadBytes(bytes, name) {
     showError(`Could not load ${name}: ${e.message ?? e}`);
     return;
   }
-  state.pg?.free();
+  adopt(pg, name);
+}
+
+/** Make `pg` the live playground (from a file, a phone scan or a replay). */
+function adopt(pg, name, reframe = true) {
+  if (state.pg && state.pg !== pg) state.pg.free();
   state.pg = pg;
   state.name = name;
   state.dominoStart = null;
   state.planePoints = null;
-  uploadScene(true);
+  uploadScene(reframe);
 }
 
 function uploadScene(reframe) {
   const pg = state.pg;
+  for (const r of state.robots) r.controller?.stop();
+  state.robots = [];
+  state.selected = -1;
+  renderRobots();
   renderer.setSplats(pg.splat_buffer());
-  sorter.postMessage({ positions: pg.positions() });
+  state.hasBones = pg.splat_bones().some((b) => b > 0);
+  sorter.postMessage({ positions: pg.positions(), bones: state.hasBones ? pg.splat_bones() : null });
+  if (state.hasBones) renderer.setBones(pg.bones());
   state.sortedVersion = -1;
   renderer.setColliderBoxes(pg.collider_boxes(), pg.voxel_size());
   renderer.setInstances(new Float32Array(0));
@@ -85,7 +102,36 @@ function uploadScene(reframe) {
   $('gravity').hidden = !needs;
   updateArrow();
   updateStats();
+  renderObjects();
   defaultHint();
+}
+
+// ---------------------------------------------------------------- scanned objects
+
+/** The object list: what segmentation (or the phone's classifier) found, with a relabel picker. */
+function renderObjects() {
+  const box = $('objects');
+  const objs = (state.statsCache?.objects ?? []).filter((o) => o.segmented);
+  box.hidden = !objs.length;
+  if (!objs.length) return;
+  const cats = category_names();
+  const src = (o) => ({ geometry: 'shape guess', model: `phone: ${Math.round((o.label_source.confidence ?? 0) * 100)}%`, user: 'you', given: 'scene' }[o.label_source?.kind] ?? '');
+  box.innerHTML = '<div class="small">Objects in this scan — fix a label and its physics follow</div>' +
+    objs.map((o) => {
+      const opts = [...new Set([o.label, ...cats])].map((c) => `<option ${c === o.label ? 'selected' : ''}>${c}</option>`).join('');
+      const mass = o.mass_kg ? `${Math.round(o.mass_kg.mean * 1000)} g` : '?';
+      return `<div class="obj"><select data-id="${o.id}">${opts}</select><span>${o.soft ? 'cloth' : 'rigid'} · ${mass}</span><em>${src(o)}</em></div>`;
+    }).join('');
+  box.querySelectorAll('select').forEach((sel) =>
+    sel.addEventListener('change', () => {
+      try {
+        state.pg.relabel(parseInt(sel.dataset.id, 10), sel.value);
+        uploadScene(false);
+        hint(`Object #${sel.dataset.id} is now a <b>${sel.value}</b> — its material, mass and body follow`);
+      } catch (e) {
+        showError(e.message ?? String(e));
+      }
+    }));
 }
 
 function updateArrow() {
@@ -151,6 +197,23 @@ function onToolClick(ev, drag) {
     return;
   }
   const hit = hitAt(ev);
+  if (state.tool.startsWith('robot:')) {
+    if (!hit.p) return;
+    const kind = state.tool.slice(6);
+    const d = [camera.target[0] - camera.eye[0], 0, camera.target[2] - camera.eye[2]];
+    const yaw = Math.atan2(-d[2], d[0]);
+    try {
+      const id = pg.add_robot(kind, '', hit.p[0], hit.p[2], yaw);
+      state.robots.push({ id, kind, controller: null, code: DEFAULT_CODE[kind] });
+      state.selected = id;
+      renderRobots();
+      hint(`${kind} #${id + 1} is running its built-in controller — open <b>Controller code…</b> to drive it yourself`);
+    } catch (e) {
+      showError(e.message ?? String(e));
+    }
+    selectTool('ball');
+    return;
+  }
   if (state.tool === 'ball' || state.tool === 'box') {
     if (drag && drag.dist > 6) {
       // Throw: from just in front of the camera towards the release point.
@@ -233,6 +296,134 @@ function rain(n = 100) {
   }
 }
 
+// ---------------------------------------------------------------- robots
+
+function renderRobots() {
+  const list = $('robotList');
+  if (!list) return;
+  list.innerHTML = state.robots
+    .map((r) => `<div>${r.id === state.selected ? '▶' : '·'} ${r.kind} #${r.id + 1} — ${r.controller ? 'your code' : 'autopilot'}</div>`)
+    .join('');
+  const sel = $('codeRobot');
+  sel.innerHTML = state.robots.map((r) => `<option value="${r.id}" ${r.id === state.selected ? 'selected' : ''}>${r.kind} #${r.id + 1}</option>`).join('');
+}
+
+function selectedRobot() {
+  return state.robots.find((r) => r.id === state.selected) ?? state.robots[state.robots.length - 1];
+}
+
+function openCode() {
+  const r = selectedRobot();
+  if (!r) {
+    showError('Add a robot first (+ Rover, + Arm or + Drone).');
+    return;
+  }
+  state.selected = r.id;
+  $('codeText').value = r.code;
+  $('codePanel').hidden = false;
+  renderRobots();
+}
+
+function runCode() {
+  const r = selectedRobot();
+  if (!r) return;
+  r.code = $('codeText').value;
+  r.controller?.stop();
+  r.controller = new Controller(r.code, (msg) => showError(`${r.kind} #${r.id + 1}: ${msg}`));
+  state.pg.set_autopilot(r.id, false);
+  renderRobots();
+  hint(`${r.kind} #${r.id + 1} is running <b>your code</b>`);
+}
+
+function autopilot() {
+  const r = selectedRobot();
+  if (!r) return;
+  r.controller?.stop();
+  r.controller = null;
+  state.pg.set_autopilot(r.id, true);
+  renderRobots();
+}
+
+/** Per frame: feed controllers, apply their actions, teleop. */
+function driveRobots(dt) {
+  const pg = state.pg;
+  for (const r of state.robots) {
+    if (r.controller) {
+      const a = r.controller.takeAction();
+      if (a) {
+        try {
+          pg.robot_act(r.id, JSON.stringify(a));
+        } catch (e) {
+          showError(`${r.kind} #${r.id + 1}: ${e.message ?? e}`);
+        }
+      }
+      r.controller.tick(JSON.parse(pg.robot_obs(r.id)), dt);
+    }
+  }
+  // Arrow keys drive the selected rover when it is not under code control.
+  const sel = selectedRobot();
+  if (sel && sel.kind === 'rover' && !sel.controller && state.keys.size) {
+    const k = state.keys;
+    const fwd = (k.has('arrowup') ? 12 : 0) - (k.has('arrowdown') ? 8 : 0);
+    const turn = (k.has('arrowleft') ? 6 : 0) - (k.has('arrowright') ? 6 : 0);
+    pg.set_autopilot(sel.id, false);
+    pg.robot_act(sel.id, JSON.stringify({ joints: { left_wheel_joint: { velocity: fwd - turn }, right_wheel_joint: { velocity: fwd + turn } } }));
+  }
+}
+
+function lidarInstances() {
+  const pts = state.pg.lidar_points();
+  const out = new Float32Array((pts.length / 3) * 16);
+  for (let i = 0; i < pts.length / 3; i++) {
+    out.set([pts[3 * i], pts[3 * i + 1], pts[3 * i + 2], 0, 0.005, 0.005, 0.005, -1e9, 0, 0, 0, 1, 1, 0.15, 0.25, 1], i * 16);
+  }
+  return out;
+}
+
+document.querySelectorAll('#robotTools button').forEach((b) =>
+  b.addEventListener('click', () => {
+    if (!state.pg || state.pg.needs_gravity()) {
+      showError('Set gravity first — robots need to know which way is down.');
+      return;
+    }
+    selectTool(`robot:${b.dataset.robot}`);
+    hint(`Click where the <b>${b.dataset.robot}</b> should go`);
+  }));
+$('code').onclick = openCode;
+$('closeCode').onclick = () => ($('codePanel').hidden = true);
+$('runCode').onclick = runCode;
+$('autoCode').onclick = autopilot;
+$('resetCode').onclick = () => {
+  const r = selectedRobot();
+  if (r) $('codeText').value = DEFAULT_CODE[r.kind] ?? '';
+};
+$('codeRobot').onchange = () => {
+  const cur = selectedRobot();
+  if (cur) cur.code = $('codeText').value;
+  state.selected = parseInt($('codeRobot').value, 10);
+  $('codeText').value = selectedRobot()?.code ?? '';
+  renderRobots();
+};
+$('lidar').onclick = () => {
+  state.showLidar = !state.showLidar;
+  $('lidar').classList.toggle('on', state.showLidar);
+};
+$('clearRobots').onclick = () => {
+  for (const r of state.robots) r.controller?.stop();
+  state.robots = [];
+  state.pg?.remove_robots();
+  renderRobots();
+};
+$('codeText').addEventListener('keydown', (e) => {
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    const t = e.target, p = t.selectionStart;
+    t.value = t.value.slice(0, p) + '  ' + t.value.slice(t.selectionEnd);
+    t.selectionStart = t.selectionEnd = p + 2;
+  }
+  e.stopPropagation();
+});
+
 // ---------------------------------------------------------------- input
 
 let drag = null;
@@ -271,6 +462,7 @@ function selectTool(t) {
 
 $('demo').onclick = keyboardDominoes;
 $('rain').onclick = () => rain(100);
+$('room').onclick = () => loadUrl('scenes/room.bonk').catch((e) => showError(String(e)));
 $('clear').onclick = () => state.pg?.clear_bodies();
 $('voxels').onclick = () => {
   renderer.showVoxels = !renderer.showVoxels;
@@ -312,8 +504,15 @@ $('plane').onclick = () => {
   hint('Tap <b>3 points</b> on the floor or a table top');
 };
 
+window.addEventListener('keyup', (e) => state.keys.delete(e.key.toLowerCase()));
 window.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'SELECT') return;
+  if (e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.key.startsWith('Arrow')) {
+    state.keys.add(e.key.toLowerCase());
+    e.preventDefault();
+    return;
+  }
+  if (e.key.toLowerCase() === 'l') $('lidar').click();
   const k = e.key.toLowerCase();
   if (k === '1') selectTool('ball');
   else if (k === '2') selectTool('box');
@@ -343,9 +542,11 @@ sorter.onmessage = (e) => {
 };
 
 function requestSort() {
-  if (state.sortPending || state.sortedVersion === camera.version || !state.pg) return;
+  if (state.sortPending || !state.pg) return;
+  // Re-sort when the camera moves, and continuously while scanned objects can move.
+  if (state.sortedVersion === camera.version && !state.hasBones) return;
   state.sortPending = true;
-  sorter.postMessage({ view: camera.view(), id: camera.version });
+  sorter.postMessage({ view: camera.view(), id: camera.version, boneData: state.hasBones ? state.pg.bones() : null });
 }
 
 function updateStats() {
@@ -410,7 +611,28 @@ function frame(now) {
       state.physicsMs = state.physicsMs * 0.9 + ms * 0.1;
       if (bench.start) { bench.phys.push(ms); bench.samples.push(dt * 1000); }
     }
-    renderer.setInstances(pg.instances());
+    if (state.robots.length) driveRobots(dt);
+    let inst = pg.instances();
+    if (state.showLidar && state.robots.length) {
+      const l = lidarInstances();
+      const all = new Float32Array(inst.length + l.length);
+      all.set(inst);
+      all.set(l, inst.length);
+      inst = all;
+    }
+    renderer.setInstances(inst);
+    if (state.arMode) window.webkit?.messageHandlers?.bonk?.postMessage({ type: 'ar', t: now, instances: Array.from(inst) });
+    if (state.hasBones) renderer.setBones(pg.bones());
+    if (state.robots.length && !$('codePanel').hidden && now - (state.obsT ?? 0) > 300) {
+      state.obsT = now;
+      const r = selectedRobot();
+      if (r) {
+        const o = JSON.parse(pg.robot_obs(r.id));
+        for (const k of Object.keys(o.lidar)) if (o.lidar[k].length > 8) o.lidar[k] = `[${o.lidar[k].length} ranges, nearest ${Math.min(...o.lidar[k]).toFixed(2)} m]`;
+        for (const k of Object.keys(o.camera)) o.camera[k] = `[${o.camera[k].width}×${o.camera[k].height} depth image]`;
+        $('obsView').textContent = 'obs = ' + JSON.stringify(o, (key, v) => (typeof v === 'number' ? Math.round(v * 1000) / 1000 : v), 1);
+      }
+    }
     requestSort();
     renderer.render(camera);
     updateOverlays();
@@ -461,6 +683,20 @@ async function main() {
     if (m === 'rubber') o.selected = true;
     $('material').append(o);
   }
+  const scanCtx = {
+    renderer, camera, sorter, adopt, hint, showError, state,
+    refresh: () => uploadScene(false),
+    addRobot(kind, p, yaw) {
+      const id = state.pg.add_robot(kind, '', p[0], p[2], yaw);
+      state.robots.push({ id, kind, controller: null, code: DEFAULT_CODE[kind] });
+      renderRobots();
+      return id;
+    },
+  };
+  $('replay').onclick = async () => (await import('./scan.js')).replay('scenes/room.bonkcap', scanCtx);
+  if (params.get('mode') === 'native-scan') {
+    (await import('./scan.js')).startNative(scanCtx);
+  }
   try {
     await loadUrl(params.get('scene') ?? 'scenes/desk.bonk');
   } catch (e) {
@@ -473,7 +709,16 @@ async function main() {
     for (let w = 0; w < waves; w++) setTimeout(() => rain(Math.min(100, bench.n - w * 100)), w * 250);
     setTimeout(() => (bench.start = performance.now()), waves * 250 + 500);
   }
-  window.__bonk = { state, camera, renderer };
+  // Hooks for automated browser tests (and the curious).
+  window.__bonk = {
+    state, camera, renderer,
+    addRobot: scanCtx.addRobot,
+    runCode(id) {
+      state.selected = id;
+      $('codeText').value = selectedRobot().code;
+      runCode();
+    },
+  };
 }
 
 main();

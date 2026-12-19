@@ -125,6 +125,9 @@ dependencies = [
  "bonk-material",
  "bonk-scene",
  "rapier3d",
+ "roxmltree",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -145,6 +148,7 @@ dependencies = [
  "bonk-material",
  "bonk-physics",
  "bonk-scene",
+ "serde",
  "serde_json",
  "wasm-bindgen",
 ]
@@ -661,6 +665,15 @@ name = "robust"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839"
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "rstar"
