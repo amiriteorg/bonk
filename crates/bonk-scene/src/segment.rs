@@ -430,11 +430,14 @@ pub fn segment_with(
         if height > 0.25 && (height > 5.0 * wide || thin <= 2.0 * vs) {
             continue;
         }
-        // A standing sheet one or two voxels deep and taller than it is wide:
-        // a strip of wall or a furniture face the structure pass missed (they
-        // appear at the wall's foot when the cells are coarse). Loose things
-        // have depth.
-        if height > 0.1 && thin <= 2.0 * vs && height > wide {
+        // A standing sheet taller than it is wide, one voxel deep, or two and
+        // against a wall: a strip of the wall the structure pass missed (they
+        // appear at the wall's foot when the cells are coarse). Two-voxel
+        // slivers away from walls were as often real (a box's edge, a strap).
+        if height > 0.1
+            && height > wide
+            && (thin <= vs || (thin <= 2.0 * vs && on_wall * 10 > members.len() * 3))
+        {
             continue;
         }
         object_of_comp.insert(ci, objects.len());
@@ -451,7 +454,7 @@ pub fn segment_with(
     // support whose voxels touch merge, as long as the result still fits in
     // `max_extent`. On real scans v15 returned 3.8 objects per thing found
     // (a vacuum in up to 25), from stacks cut apart at heights and gaps.
-    let (mut objects, remap) = merge_touching(objects, vs, p.max_extent);
+    let (mut objects, remap) = merge_touching(objects, &surface, vs, p.max_extent);
     let object_of_comp: HashMap<usize, usize> = object_of_comp
         .into_iter()
         .map(|(c, o)| (c, remap[o]))
@@ -503,11 +506,19 @@ pub fn segment_with(
     Segmentation { planes, objects }
 }
 
-/// Splat lies flat (thin axis vertical).
-/// Merge objects on the same support whose voxels touch (26-neighbours),
-/// largest first, while the merged bounds stay within `max_extent`. Returns
-/// the merged objects and old index → new index.
-fn merge_touching(objects: Vec<Segment>, vs: f32, max_extent: f32) -> (Vec<Segment>, Vec<usize>) {
+/// Merge a piece into a touching (26-neighbour) object on the same surface
+/// when the piece is small next to it (under a quarter of its voxels, or
+/// under 40) and the merged bounds stay within `max_extent`. Fragments join
+/// their body; two substantial things side by side (a duffel and a storage
+/// box, a clothes pile and a backpack) stay apart. Surfaces, not planes: one
+/// floor comes out as several voxel layers, and pieces of one thing stand on
+/// different ones. Returns the merged objects and old index → new index.
+fn merge_touching(
+    objects: Vec<Segment>,
+    surface: &[usize],
+    vs: f32,
+    max_extent: f32,
+) -> (Vec<Segment>, Vec<usize>) {
     let n = objects.len();
     let mut owner: HashMap<[i32; 3], usize> = HashMap::new();
     for (i, o) in objects.iter().enumerate() {
@@ -526,6 +537,7 @@ fn merge_touching(objects: Vec<Segment>, vs: f32, max_extent: f32) -> (Vec<Segme
         (lo, hi)
     };
     let mut boxes: Vec<([i32; 3], [i32; 3])> = objects.iter().map(span).collect();
+    let mut size: Vec<usize> = objects.iter().map(|o| o.voxels.len()).collect();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(p: &mut [usize], mut i: usize) -> usize {
         while p[i] != i {
@@ -543,11 +555,15 @@ fn merge_touching(objects: Vec<Segment>, vs: f32, max_extent: f32) -> (Vec<Segme
                 let Some(&j) = owner.get(&add(*k, d)) else {
                     continue;
                 };
-                if j == i || objects[j].support != objects[i].support {
+                if j == i || surface[objects[j].support] != surface[objects[i].support] {
                     continue;
                 }
                 let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
                 if ri == rj {
+                    continue;
+                }
+                let (big, small) = (size[ri].max(size[rj]), size[ri].min(size[rj]));
+                if small * 4 >= big && small >= 40 {
                     continue;
                 }
                 let (a, b) = (boxes[ri], boxes[rj]);
@@ -556,6 +572,7 @@ fn merge_touching(objects: Vec<Segment>, vs: f32, max_extent: f32) -> (Vec<Segme
                 if (0..3).all(|q| (hi[q] - lo[q] + 1) as f32 * vs <= max_extent) {
                     parent[rj] = ri;
                     boxes[ri] = (lo, hi);
+                    size[ri] += size[rj];
                 }
             }
         }
@@ -932,6 +949,7 @@ fn normal_y(s: &SplatCloud, i: usize) -> f32 {
     m[1][thin]
 }
 
+/// Splat lies flat (thin axis vertical).
 fn flat(s: &SplatCloud, i: usize) -> bool {
     let ls = s.log_scales[i];
     let thin = if ls[0] <= ls[1] && ls[0] <= ls[2] {
