@@ -265,6 +265,12 @@ pub struct SurfelMap {
     delayed: VecDeque<(Frame, Option<Correction>)>,
     /// The most recent window estimate.
     latest: Option<Correction>,
+    /// Recent tracker step lengths (m), for spotting a snap.
+    steps: VecDeque<f32>,
+    /// When the tracker last snapped.
+    jump_time: Option<f64>,
+    /// Frames since the last alignment estimate.
+    since_align: u32,
     /// Tracker (uncorrected) eye and time of the previous frame, for jump detection.
     last_raw: Option<(f64, Vec3)>,
 }
@@ -345,6 +351,8 @@ const ALIGN_STEP: i64 = 8;
 /// Frames a frame waits before it is fused (≈ 4 s at Bonk Scan's keyframe
 /// rate): about what a revisit's window needs to settle.
 const ALIGN_DELAY: usize = 12;
+/// Estimate on every n-th frame.
+const ALIGN_EVERY: u32 = 2;
 
 /// A map surfel must have been seen in this many frames to anchor alignment.
 const MIN_ALIGN_FRAMES: u16 = 3;
@@ -432,6 +440,9 @@ impl SurfelMap {
             window: VecDeque::new(),
             delayed: VecDeque::new(),
             latest: None,
+            steps: VecDeque::new(),
+            jump_time: None,
+            since_align: 0,
             last_raw: None,
         }
     }
@@ -478,14 +489,28 @@ impl SurfelMap {
         // Pose: the tracker's, corrected for drift by aligning this frame's
         // depth to the map so far.
         let raw_eye = f.eye();
-        let jumped = self.last_raw.is_some_and(|(t, e)| {
-            let dt = (f.timestamp - t).max(1e-3) as f32;
-            let d = length(sub(raw_eye, e));
-            // People scan at ~0.1–0.3 m/s; a tracker snap moves metres per second.
-            d > 0.12 && d / dt > 2.5 && dt < 2.0
+        // A tracker snap: a step far beyond how this person is moving. The
+        // real scans: a 15 cm snap among ~2 cm steps, a 1.66 m snap back.
+        let step = self
+            .last_raw
+            .map(|(t, e)| (length(sub(raw_eye, e)), f.timestamp - t));
+        let jumped = step.is_some_and(|(d, dt)| {
+            let mut recent: Vec<f32> = self.steps.iter().copied().collect();
+            recent.sort_by(f32::total_cmp);
+            let typical = recent.get(recent.len() / 2).copied().unwrap_or(f32::MAX);
+            dt < 2.0
+                && ((d > 0.12 && d / dt.max(1e-3) as f32 > 2.5)
+                    || (recent.len() >= 5 && d > 0.10 && d > 5.0 * typical))
         });
+        if let Some((d, _)) = step {
+            self.steps.push_back(d);
+            if self.steps.len() > 15 {
+                self.steps.pop_front();
+            }
+        }
         if jumped {
             self.stats.jumps += 1;
+            self.jump_time = Some(f.timestamp);
         }
         self.last_raw = Some((f.timestamp, raw_eye));
         if !self.params.align {
@@ -501,6 +526,7 @@ impl SurfelMap {
         if jumped || gap {
             self.flush();
             self.window.clear();
+            self.pending.clear();
             self.latest = None;
         }
         let samples = self.sample_frame(f);
@@ -513,11 +539,19 @@ impl SurfelMap {
         {
             self.window.pop_front();
         }
-        let estimate = self.align(f.timestamp, jumped);
+        // Consecutive windows share 11 of 12 frames: estimating every other
+        // frame loses little and halves the cost.
+        self.since_align += 1;
+        let estimate = if jumped || self.since_align >= ALIGN_EVERY {
+            self.since_align = 0;
+            self.align(f.timestamp, jumped)
+        } else {
+            None
+        };
         if estimate.is_some() {
             self.latest = estimate;
         }
-        self.consider(estimate, jumped);
+        self.consider(estimate);
         // Fuse with a delay: by the time a frame is fused, the correction has
         // seen the next few frames too. Coming back to a part of the room,
         // the first frames of the revisit would otherwise be fused before the
@@ -918,13 +952,24 @@ impl SurfelMap {
         (inliers * 3 >= samples.len() && rms < 0.015 && dyaw < max_yaw && dt < max_t).then_some(c)
     }
 
+    /// Surfaces first seen before this time anchor alignment: ≥ 20 s old
+    /// (coming back to part of the room), or, for a while after a tracker
+    /// snap, everything seen before the snap.
+    fn anchor_cutoff(&self, now: f64) -> f64 {
+        let old = now - ALIGN_MIN_AGE_S;
+        match self.jump_time {
+            Some(j) if now - j < ALIGN_MIN_AGE_S => old.max(j - 0.05),
+            _ => old,
+        }
+    }
+
     /// Decide whether an alignment estimate moves the pose. One frame's
     /// alignment is good to ~5 mm, with occasional 1–2 cm outliers; moving the
     /// pose on every estimate lets that noise walk (on a clean synthetic scan:
     /// 4 cm over 48 frames). So the pose follows the median of the recent
-    /// estimates, and only once that is beyond the deadband (at once after a
-    /// tracking jump).
-    fn consider(&mut self, estimate: Option<Correction>, jumped: bool) {
+    /// estimates, and only once that is beyond the deadband (after a tracker
+    /// snap the anchors are everything seen before it; see `anchor_cutoff`).
+    fn consider(&mut self, estimate: Option<Correction>) {
         let dist = |a: &Correction, b: &Correction| {
             length(sub(a.t, b.t)).max((a.yaw - b.yaw).abs() * LEVER)
         };
@@ -934,12 +979,6 @@ impl SurfelMap {
         let Some(c) = estimate else {
             return;
         };
-        if jumped {
-            self.correction = c;
-            self.pending.clear();
-            self.stats.aligned += 1;
-            return;
-        }
         // Within the deadband: no news (a floor-only view, say, cannot see yaw).
         if dist(&c, &self.correction) <= ALIGN_DEADBAND {
             return;
@@ -982,6 +1021,7 @@ impl SurfelMap {
     /// Closest map surface to `pt` along its normal `n` within `gate` metres:
     /// (surfel centre, unit normal). Searches every grid level.
     fn nearest_surface(&self, pt: Vec3, n: Vec3, gate: f32, now: f64) -> Option<(Vec3, Vec3)> {
+        let cutoff = self.anchor_cutoff(now);
         let axis = (0..3)
             .max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))
             .unwrap_or(1);
@@ -999,10 +1039,7 @@ impl SurfelMap {
                 };
                 // Only surfaces confirmed by several earlier frames: aligning to
                 // what the last frame or two just added lets small errors walk.
-                if c.frames < MIN_ALIGN_FRAMES
-                    || now - c.first_seen < ALIGN_MIN_AGE_S
-                    || length(c.normal) < 1e-9
-                {
+                if c.frames < MIN_ALIGN_FRAMES || c.first_seen > cutoff || length(c.normal) < 1e-9 {
                     continue;
                 }
                 let nc = normalize(c.normal);
