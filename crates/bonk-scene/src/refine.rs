@@ -1,0 +1,509 @@
+//! Offline drift correction for a whole capture: piecewise rigid, solved
+//! globally (a small pose graph), then fused once.
+//!
+//! Why not correct frame by frame while fusing: on the real scans every
+//! online variant we tried either ran away on a clean scan (it aligns to a map
+//! its own earlier corrections built: errors feed back) or missed real drift.
+//! Here nothing is aligned to corrected data:
+//!
+//! 1. The capture is cut into short pieces (~15 s, and at tracker snaps).
+//!    Over 15 s the tracker is locally accurate.
+//! 2. Each piece is fused on its own, at the tracker's poses.
+//! 3. Every pair of pieces that overlap in space is aligned (point-to-plane
+//!    ICP over yaw about gravity and translation): "piece j sits c off piece i".
+//! 4. One correction per piece is solved for, by weighted least squares over
+//!    all pairwise measurements plus a weak "neighbours in time agree" prior,
+//!    rejecting measurements that do not fit.
+//! 5. Frames are fused once, with the correction interpolated in time.
+
+use crate::capture::Capture;
+use crate::fuse::{Correction, FuseParams, Info, LEVER, Sample, SurfelMap, eig4};
+use crate::math::{length, sub};
+use crate::splat::Aabb;
+
+/// Seconds per piece.
+const PIECE_S: f64 = 15.0;
+/// Alignment samples kept per piece.
+const MAX_SAMPLES: usize = 12_000;
+/// A measurement must fit the solution within this (m; yaw via the lever).
+const FIT_TOL: f32 = 0.03;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RefineReport {
+    pub pieces: usize,
+    /// Pairwise measurements tried / accepted by ICP / kept by the solve.
+    pub pairs_tried: usize,
+    pub pairs_measured: usize,
+    pub pairs_kept: usize,
+    /// Per piece: (start s, end s, yaw °, |t| m).
+    pub corrections: Vec<(f64, f64, f32, f32)>,
+}
+
+/// A pairwise measurement: piece j sits `c` off piece i, pinned as `info` says.
+type Edge = (usize, usize, Correction, Info);
+
+struct Piece {
+    t0: f64,
+    t1: f64,
+    map: SurfelMap,
+    samples: Vec<Sample>,
+    bounds: Aabb,
+}
+
+/// Fuse a whole capture with global drift correction. `params.align` is
+/// ignored (the pieces and the final pass fuse at the poses given).
+pub fn fuse_capture(cap: &Capture, params: FuseParams, skip: usize) -> (SurfelMap, RefineReport) {
+    let plain = FuseParams {
+        align: false,
+        ..params
+    };
+    let frames: Vec<usize> = (skip..cap.frames.len())
+        .filter(|&i| cap.frames[i].tracking_ok)
+        .collect();
+    // Tracker snaps: a step far beyond how this person moves (the real
+    // scans: a 15 cm snap among ~2 cm steps, a 1.66 m snap back).
+    let steps: Vec<f32> = (1..frames.len())
+        .map(|k| {
+            length(sub(
+                cap.frames[frames[k]].eye(),
+                cap.frames[frames[k - 1]].eye(),
+            ))
+        })
+        .collect();
+    let is_snap = |k: usize| -> bool {
+        // Step from frames[k-1] to frames[k].
+        let d = steps[k - 1];
+        let dt = (cap.frames[frames[k]].timestamp - cap.frames[frames[k - 1]].timestamp).max(1e-3);
+        let lo = k.saturating_sub(16);
+        let mut recent: Vec<f32> = steps[lo..k - 1].to_vec();
+        recent.sort_by(f32::total_cmp);
+        let typical = recent.get(recent.len() / 2).copied().unwrap_or(f32::MAX);
+        (d > 0.25 && d as f64 / dt > 2.5) || (recent.len() >= 5 && d > 0.10 && d > 5.0 * typical)
+    };
+    // 1. Pieces: by time, and cut at tracker snaps.
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for k in 1..=frames.len() {
+        let end_piece = k == frames.len() || {
+            is_snap(k)
+                || cap.frames[frames[k]].timestamp - cap.frames[frames[start]].timestamp > PIECE_S
+        };
+        if end_piece {
+            cuts.push((start, k - 1));
+            start = k;
+        }
+    }
+    // A short tail piece (< 5 s) joins the one before it when they follow on.
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in cuts {
+        let span = cap.frames[frames[b]].timestamp - cap.frames[frames[a]].timestamp;
+        if let Some(prev) = merged.last_mut() {
+            let gap = cap.frames[frames[a]].timestamp - cap.frames[frames[prev.1]].timestamp;
+            let snap = is_snap(a);
+            if span < 5.0 && gap < 2.0 && !snap {
+                prev.1 = b;
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+    let cuts = merged;
+    // 2. Fuse each piece on its own.
+    let mut pieces: Vec<Piece> = Vec::new();
+    for &(a, b) in &cuts {
+        let mut map = SurfelMap::new(plain);
+        let mut samples = Vec::new();
+        for &i in &frames[a..=b] {
+            let f = &cap.frames[i];
+            let _ = map.integrate(f);
+            samples.extend(map.sample_frame(f));
+        }
+        if samples.len() > MAX_SAMPLES {
+            let step = samples.len().div_ceil(MAX_SAMPLES);
+            samples = samples.into_iter().step_by(step).collect();
+        }
+        let mut bounds = Aabb::EMPTY;
+        for s in &samples {
+            bounds.grow(s.0);
+        }
+        pieces.push(Piece {
+            t0: cap.frames[frames[a]].timestamp,
+            t1: cap.frames[frames[b]].timestamp,
+            map,
+            samples,
+            bounds,
+        });
+    }
+    let n = pieces.len();
+    // 3. Pairwise measurements: piece j's samples against piece i's map.
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut tried = 0;
+    for i in 0..n {
+        for j in i + 1..n {
+            if !overlaps(&pieces[i].bounds, &pieces[j].bounds) || pieces[j].samples.len() < 500 {
+                continue;
+            }
+            tried += 1;
+            let Some((c, inliers, rms, info)) =
+                pieces[i]
+                    .map
+                    .icp(&pieces[j].samples, Correction::default(), f64::INFINITY)
+            else {
+                continue;
+            };
+            let share = inliers as f32 / pieces[j].samples.len() as f32;
+            if share < 0.3 || rms > 0.015 || inliers < 800 {
+                continue;
+            }
+            edges.push((i, j, c, scale_info(info, rms)));
+        }
+    }
+    let measured = edges.len();
+    let gaps: Vec<f64> = pieces
+        .windows(2)
+        .map(|w| (w[1].t0 - w[0].t1).max(0.0))
+        .collect();
+    // 4. Solve per piece (piece 0 fixed), dropping measurements that don't fit;
+    // then measure each kept pair again starting from the solution (ICP from
+    // zero can stop short of a large offset) and solve once more.
+    let (x0, keep0) = robust_solve(n, &edges, &gaps);
+    for (k, e) in edges.iter_mut().enumerate() {
+        if !keep0[k] {
+            continue;
+        }
+        let init = Correction {
+            yaw: x0[e.1].yaw - x0[e.0].yaw,
+            t: sub(x0[e.1].t, x0[e.0].t),
+        };
+        if let Some((c, inliers, rms, info)) =
+            pieces[e.0]
+                .map
+                .icp(&pieces[e.1].samples, init, f64::INFINITY)
+            && rms < 0.015
+            && inliers >= 800
+        {
+            e.2 = c;
+            e.3 = scale_info(info, rms);
+        }
+    }
+    let (x, keep) = robust_solve(n, &edges, &gaps);
+    // 5. Fuse once. Each frame takes its piece's correction, blended towards
+    // a neighbouring piece's only when the two are contiguous in time (no
+    // blending across a pause: the second pass a minute later is its own).
+    let mut map = SurfelMap::new(plain);
+    for (p, &(a, b)) in cuts.iter().enumerate() {
+        for &i in &frames[a..=b] {
+            let f = &cap.frames[i];
+            let c = blend(&pieces, &x, p, f.timestamp);
+            if c == Correction::default() {
+                let _ = map.integrate(f);
+            } else {
+                let g = crate::capture::Frame {
+                    pose: c.apply(&f.pose),
+                    ..f.clone()
+                };
+                let _ = map.integrate(&g);
+            }
+        }
+    }
+    let report = RefineReport {
+        pieces: n,
+        pairs_tried: tried,
+        pairs_measured: measured,
+        pairs_kept: keep.iter().filter(|&&k| k).count(),
+        corrections: pieces
+            .iter()
+            .zip(&x)
+            .map(|(p, c)| (p.t0, p.t1, c.yaw.to_degrees(), length(c.t)))
+            .collect(),
+    };
+    (map, report)
+}
+
+/// Solve, then drop measurements that don't fit the solution and solve
+/// again, until nothing changes (at most 4 rounds).
+fn robust_solve(n: usize, edges: &[Edge], gaps: &[f64]) -> (Vec<Correction>, Vec<bool>) {
+    let mut keep = vec![true; edges.len()];
+    let mut x = vec![Correction::default(); n];
+    for _ in 0..8 {
+        x = solve(n, edges, &keep, gaps);
+        // Drop the single worst-fitting measurement, if it misfits, and only
+        // while more measurements remain than pieces to place.
+        let mut worst: Option<(usize, f64)> = None;
+        for (k, &(i, j, c, info)) in edges.iter().enumerate() {
+            if !keep[k] {
+                continue;
+            }
+            let r = [
+                (x[j].yaw - x[i].yaw - c.yaw) * LEVER,
+                x[j].t[0] - x[i].t[0] - c.t[0],
+                x[j].t[1] - x[i].t[1] - c.t[1],
+                x[j].t[2] - x[i].t[2] - c.t[2],
+            ];
+            // Only along directions this measurement actually pins.
+            let (vals, vecs) = eig4(info);
+            let top = vals.iter().copied().fold(0.0f64, f64::max);
+            let off = (0..4)
+                .filter(|&q| vals[q] > 0.05 * top)
+                .map(|q| (0..4).map(|a| vecs[q][a] * r[a] as f64).sum::<f64>().abs())
+                .fold(0.0f64, f64::max);
+            if off > FIT_TOL as f64 && worst.is_none_or(|(_, w)| off > w) {
+                worst = Some((k, off));
+            }
+        }
+        let kept = keep.iter().filter(|&&k| k).count();
+        let changed = match worst {
+            Some((k, _)) if kept + 1 > n => {
+                keep[k] = false;
+                true
+            }
+            _ => false,
+        };
+        if !changed {
+            break;
+        }
+    }
+    (x, keep)
+}
+
+fn overlaps(a: &Aabb, b: &Aabb) -> bool {
+    let m = 0.2;
+    (0..3).all(|k| a.min[k] - m < b.max[k] && b.min[k] - m < a.max[k])
+}
+
+/// Least squares for the per-piece corrections (piece 0 fixed), all four
+/// components together in [yaw·LEVER, tx, ty, tz]: each kept measurement
+/// says x_j − x_i = c_ij with its ICP information matrix as weight, so a
+/// measurement that could not see a direction (one wall and the floor: no
+/// sliding along the wall) says nothing about it. Neighbours in time agree
+/// unless measured otherwise: when they follow on, and hardly at all across a
+/// pause of more than a few seconds (drift builds up with time).
+fn solve(n: usize, edges: &[Edge], keep: &[bool], gaps: &[f64]) -> Vec<Correction> {
+    if n <= 1 {
+        return vec![Correction::default(); n];
+    }
+    let m = 4 * (n - 1);
+    let mut a = vec![vec![0.0f64; m]; m];
+    let mut b = vec![0.0f64; m];
+    let mut add = |i: usize, j: usize, c: [f64; 4], w: &Info| {
+        for r in 0..4 {
+            for q in 0..4 {
+                let v = w[r][q];
+                if j > 0 {
+                    a[4 * (j - 1) + r][4 * (j - 1) + q] += v;
+                }
+                if i > 0 {
+                    a[4 * (i - 1) + r][4 * (i - 1) + q] += v;
+                }
+                if i > 0 && j > 0 {
+                    a[4 * (i - 1) + r][4 * (j - 1) + q] -= v;
+                    a[4 * (j - 1) + r][4 * (i - 1) + q] -= v;
+                }
+            }
+            let wc: f64 = (0..4).map(|q| w[r][q] * c[q]).sum();
+            if j > 0 {
+                b[4 * (j - 1) + r] += wc;
+            }
+            if i > 0 {
+                b[4 * (i - 1) + r] -= wc;
+            }
+        }
+    };
+    let mut mean_trace = 0.0;
+    let mut kept = 0;
+    for (e, k) in edges.iter().zip(keep) {
+        if !*k {
+            continue;
+        }
+        let c = [
+            (e.2.yaw * LEVER) as f64,
+            e.2.t[0] as f64,
+            e.2.t[1] as f64,
+            e.2.t[2] as f64,
+        ];
+        add(e.0, e.1, c, &e.3);
+        mean_trace += (0..4).map(|r| e.3[r][r]).sum::<f64>() / 4.0;
+        kept += 1;
+    }
+    let base = if kept > 0 {
+        mean_trace / kept as f64
+    } else {
+        1.0
+    };
+    for (k, gap) in gaps.iter().enumerate() {
+        let w = 0.1 * base * (-gap / 5.0).exp();
+        let mut id = [[0.0; 4]; 4];
+        for (r, row) in id.iter_mut().enumerate() {
+            row[r] = w;
+        }
+        add(k, k + 1, [0.0; 4], &id);
+    }
+    let xs = gauss(a, b);
+    let mut out = vec![Correction::default(); n];
+    for k in 1..n {
+        let v = &xs[4 * (k - 1)..4 * k];
+        out[k] = Correction {
+            yaw: (v[0] / LEVER as f64) as f32,
+            t: [v[1] as f32, v[2] as f32, v[3] as f32],
+        };
+    }
+    out
+}
+
+/// ICP information rescaled so measurements compare: per inlier, and by
+/// how well the pair fitted (a 1 cm rms fit weighs 1).
+fn scale_info(info: Info, rms: f32) -> Info {
+    let s = 1e-4 / (rms as f64).max(0.003).powi(2) / 1000.0;
+    info.map(|row| row.map(|v| v * s))
+}
+
+fn gauss(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
+    let n = b.len();
+    for col in 0..n {
+        let piv = (col..n)
+            .max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))
+            .unwrap_or(col);
+        a.swap(col, piv);
+        b.swap(col, piv);
+        let d = a[col][col];
+        if d.abs() < 1e-12 {
+            continue;
+        }
+        for row in col + 1..n {
+            let f = a[row][col] / d;
+            if f == 0.0 {
+                continue;
+            }
+            for k in col..n {
+                a[row][k] -= f * a[col][k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for row in (0..n).rev() {
+        let s: f64 = (row + 1..n).map(|k| a[row][k] * x[k]).sum();
+        x[row] = if a[row][row].abs() < 1e-12 {
+            0.0
+        } else {
+            (b[row] - s) / a[row][row]
+        };
+    }
+    x
+}
+
+/// Piece `p`'s correction at time `t`, linearly blended with the previous
+/// or next piece's between their mid-times when they follow on directly.
+fn blend(pieces: &[Piece], x: &[Correction], p: usize, t: f64) -> Correction {
+    let mid = |k: usize| 0.5 * (pieces[k].t0 + pieces[k].t1);
+    let lerp = |a: &Correction, b: &Correction, u: f32| Correction {
+        yaw: a.yaw + u * (b.yaw - a.yaw),
+        t: [0, 1, 2].map(|i| a.t[i] + u * (b.t[i] - a.t[i])),
+    };
+    let contiguous = |a: usize, b: usize| pieces[b].t0 - pieces[a].t1 < 2.0;
+    if t < mid(p) && p > 0 && contiguous(p - 1, p) {
+        let u = ((t - mid(p - 1)) / (mid(p) - mid(p - 1)).max(1e-9)) as f32;
+        return lerp(&x[p - 1], &x[p], u.clamp(0.0, 1.0));
+    }
+    if t > mid(p) && p + 1 < pieces.len() && contiguous(p, p + 1) {
+        let u = ((t - mid(p)) / (mid(p + 1) - mid(p)).max(1e-9)) as f32;
+        return lerp(&x[p], &x[p + 1], u.clamp(0.0, 1.0));
+    }
+    x[p]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture;
+    use crate::registration::{Thresholds, check_geometry};
+    use crate::{Scene, VoxelizeParams};
+
+    fn truth() -> Scene {
+        let f = fixture::desk(fixture::DeskOptions::full());
+        let mut truth = Scene::from_source(f.splats_source, f.gravity).unwrap();
+        truth.bake_voxels(VoxelizeParams::default()).unwrap();
+        truth
+    }
+
+    fn on_surface(truth: &Scene, map: &SurfelMap) -> f32 {
+        check_geometry(
+            &map.to_splats(),
+            &truth.voxels.as_ref().unwrap().grid,
+            &Thresholds {
+                min_coverage_strict: 0.0,
+                ..Default::default()
+            },
+        )
+        .coverage_strict
+    }
+
+    fn plain(cap: &Capture) -> SurfelMap {
+        let mut m = SurfelMap::new(FuseParams {
+            align: false,
+            ..Default::default()
+        });
+        for f in &cap.frames {
+            m.integrate(f).unwrap();
+        }
+        m
+    }
+
+    /// Two passes; the second comes back rotated, shifted and lower.
+    fn two_passes(truth: &Scene, drift: Correction) -> Capture {
+        let mut cap = fixture::scan(&truth.splats, 36, 1.0);
+        for (i, f) in cap.frames.iter_mut().enumerate() {
+            f.timestamp = 0.5 * i as f64;
+        }
+        let mut second = fixture::scan(&truth.splats, 36, 1.0);
+        second.frames.reverse();
+        for (i, f) in second.frames.iter_mut().enumerate() {
+            f.pose = drift.apply(&f.pose);
+            f.timestamp = 60.0 + 0.5 * i as f64;
+        }
+        cap.frames.extend(second.frames);
+        cap
+    }
+
+    #[test]
+    fn a_drifted_second_pass_is_put_back() {
+        // The real scans: second passes 6–16° and 8–15 cm off, and 6 cm lower.
+        let truth = truth();
+        let drift = Correction {
+            yaw: 6f32.to_radians(),
+            t: [0.07, -0.06, -0.055],
+        };
+        let cap = two_passes(&truth, drift);
+        let clean = on_surface(&truth, &plain(&two_passes(&truth, Correction::default())));
+        let raw = on_surface(&truth, &plain(&cap));
+        let (map, report) = fuse_capture(&cap, FuseParams::default(), 0);
+        let fixed = on_surface(&truth, &map);
+        assert!(
+            fixed > clean - 0.02 && raw < clean - 0.15,
+            "refined {fixed:.3}, raw {raw:.3}, no drift {clean:.3}; {report:?}"
+        );
+    }
+
+    #[test]
+    fn a_clean_scan_is_left_alone() {
+        // The third real scan: 5 minutes, tracker right throughout. Online
+        // alignment once walked 2.5° on it and later ran away to 37 cm.
+        let truth = truth();
+        let mut cap = fixture::scan(&truth.splats, 96, 1.0);
+        for (i, f) in cap.frames.iter_mut().enumerate() {
+            f.timestamp = 0.6 * i as f64;
+        }
+        let raw = on_surface(&truth, &plain(&cap));
+        let (map, report) = fuse_capture(&cap, FuseParams::default(), 0);
+        let refined = on_surface(&truth, &map);
+        let worst = report
+            .corrections
+            .iter()
+            .map(|c| c.2.abs() * 0.026 + c.3)
+            .fold(0.0f32, f32::max);
+        assert!(
+            refined > raw - 0.01 && worst < 0.02,
+            "refined {refined:.3} vs {raw:.3}; {report:?}"
+        );
+    }
+}

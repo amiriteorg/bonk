@@ -131,11 +131,9 @@ impl Playground {
         if bytes.starts_with(bonk_scene::capture::MAGIC) {
             // A raw RGB-D capture: fuse it here, in the tab.
             let cap = bonk_scene::capture::Capture::read(bytes).map_err(err)?;
-            let mut map = SurfelMap::new(FuseParams::default());
-            for f in cap.frames.iter().skip(cap.settled_start()) {
-                map.integrate(f).map_err(err)?;
-            }
-            map.flush();
+            // A whole recorded capture: drift-corrected globally, then fused.
+            let (map, _) =
+                bonk_scene::refine::fuse_capture(&cap, FuseParams::default(), cap.settled_start());
             let scene = scene_from_scan(map.to_splats(), cap.gravity, 0.02)?;
             pg.views = cap
                 .frames
@@ -673,9 +671,9 @@ impl Scanner {
     pub fn new(device: &str, cell: f32, record: bool) -> Scanner {
         let params = FuseParams {
             cell: cell.clamp(0.003, 0.05),
-            // Live on a phone: drift estimates every 4th frame keep fusion
-            // up with the camera (a 5-minute scan fell 37 % behind at 2).
-            align_every: 4,
+            // Live: the tracker's poses. Drift correction needs the whole
+            // capture (see bonk_scene::refine) and runs on re-fuse.
+            align: false,
             ..Default::default()
         };
         Scanner {

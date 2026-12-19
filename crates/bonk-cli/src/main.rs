@@ -348,11 +348,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             no_align,
         } => {
             let cap = bonk_scene::capture::Capture::read(&read(&capture)?)?;
-            let mut map = bonk_scene::fuse::SurfelMap::new(bonk_scene::fuse::FuseParams {
+            let params = bonk_scene::fuse::FuseParams {
                 cell,
-                align: !no_align,
                 ..Default::default()
-            });
+            };
             let settled = cap.settled_start();
             if settled > skip_frames {
                 eprintln!(
@@ -360,16 +359,29 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 );
             }
             let first = skip_frames.max(settled);
-            for f in cap.frames.iter().skip(first) {
-                map.integrate(f)?;
-            }
-            map.flush();
+            let map = if no_align {
+                let mut map = bonk_scene::fuse::SurfelMap::new(params);
+                for f in cap.frames.iter().skip(first) {
+                    map.integrate(f)?;
+                }
+                map
+            } else {
+                let (map, r) = bonk_scene::refine::fuse_capture(&cap, params, first);
+                eprintln!(
+                    "drift correction: {} pieces, {} of {} overlapping pairs measured, {} kept",
+                    r.pieces, r.pairs_measured, r.pairs_tried, r.pairs_kept
+                );
+                for (t0, t1, yaw, t) in r
+                    .corrections
+                    .iter()
+                    .filter(|c| c.2.abs() > 0.05 || c.3 > 0.005)
+                {
+                    eprintln!("  {t0:7.1}–{t1:7.1} s: {yaw:+.2}° {:.3} m", t);
+                }
+                map
+            };
             let st = map.stats();
-            let map_frames = st.frames.saturating_sub(st.held);
-            eprintln!(
-                "alignment: {} corrections, {} tracker jumps, {} frames held, {} skipped (limited tracking); final correction {:.2}° / {:.3} m",
-                st.aligned, st.jumps, st.held, st.skipped, st.correction_yaw_deg, st.correction_m
-            );
+            let map_frames = st.frames;
             let mut scene =
                 Scene::from_source(map.to_splats(), cap.gravity).map_err(|e| e.to_string())?;
             scene

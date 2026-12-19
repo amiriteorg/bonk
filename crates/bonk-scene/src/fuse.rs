@@ -116,7 +116,10 @@ impl Default for FuseParams {
             min_observations: 2,
             stride: 1,
             color_sharpness: 2.0,
-            align: true,
+            // Online (frame-by-frame) drift correction: off by default. On
+            // real scans it either ran away on a clean scan or missed real
+            // drift; `refine::fuse_capture` corrects a whole capture instead.
+            align: false,
             align_every: 2,
         }
     }
@@ -257,7 +260,11 @@ struct FrameSummary {
 type Key = (u8, [i32; 3]);
 
 /// An alignment sample: world point and normal (tracker frame), depth.
-type Sample = (Vec3, Vec3, f32);
+pub(crate) type Sample = (Vec3, Vec3, f32);
+
+/// ICP information matrix (Σ JᵀJ) over [yaw·LEVER, tx, ty, tz]: how well a
+/// measurement pins each direction (only the floor in view → yaw, x, z ≈ 0).
+pub(crate) type Info = [[f64; 4]; 4];
 
 #[derive(Debug, Clone)]
 pub struct SurfelMap {
@@ -373,10 +380,10 @@ const ALIGN_MIN_AGE_S: f64 = 20.0;
 
 /// Metres per radian of yaw in the alignment's normal equations (a typical
 /// distance from the world origin to what is being scanned).
-const LEVER: f32 = 1.5;
+pub(crate) const LEVER: f32 = 1.5;
 
 /// Eigenvalues and unit eigenvectors of a symmetric 4×4 matrix (cyclic Jacobi).
-fn eig4(mut a: [[f64; 4]; 4]) -> ([f64; 4], [[f64; 4]; 4]) {
+pub(crate) fn eig4(mut a: [[f64; 4]; 4]) -> ([f64; 4], [[f64; 4]; 4]) {
     let mut v = [[0.0f64; 4]; 4];
     for (i, row) in v.iter_mut().enumerate() {
         row[i] = 1.0;
@@ -800,7 +807,7 @@ impl SurfelMap {
     /// correction, or `None` (keep the old one) when the frame does not
     /// overlap the map well enough to trust the result.
     /// Well-measured depth samples with normals, in the tracker's (uncorrected) world frame.
-    fn sample_frame(&self, f: &Frame) -> Vec<Sample> {
+    pub(crate) fn sample_frame(&self, f: &Frame) -> Vec<Sample> {
         let (w, h) = (f.width as i64, f.height as i64);
         let rot = |v: Vec3| {
             let m = &f.pose;
@@ -875,21 +882,45 @@ impl SurfelMap {
         if samples.len() < 400 {
             return None;
         }
+        let (c, inliers, rms, _) = self.icp(&samples, self.correction, self.anchor_cutoff(now))?;
+        let dyaw = (c.yaw - self.correction.yaw).abs();
+        let dt = length(sub(c.t, self.correction.t));
+        let (max_yaw, max_t) = if jumped {
+            (15f32.to_radians(), 0.40)
+        } else {
+            // Wide enough to see a whole doubled wall (real scans: up to 16°)
+            // so those frames are held out; the votes in `consider` keep a
+            // single wild estimate from moving the pose.
+            (12f32.to_radians(), 0.25)
+        };
+        (inliers * 3 >= samples.len() && rms < 0.015 && dyaw < max_yaw && dt < max_t).then_some(c)
+    }
+
+    /// Point-to-plane ICP of `samples` (world point, normal, depth) against
+    /// this map's surfels first seen before `cutoff`, over yaw about gravity
+    /// and translation, from `init`. Returns (correction, inliers, rms).
+    pub(crate) fn icp(
+        &self,
+        samples: &[Sample],
+        init: Correction,
+        cutoff: f64,
+    ) -> Option<(Correction, usize, f32, Info)> {
         // Coarse to fine from 30 cm: a revisit can be 6–16° off (≈ 15–40 cm
         // at room scale), and a search that starts narrower settles on the
         // wrong copy of the wall.
         let gates: &[f32] = &[0.30, 0.18, 0.10, 0.06, 0.04, 0.03, 0.025, 0.02, 0.02];
-        let mut c = self.correction;
+        let mut c = init;
         let mut last = (0usize, 0.0f32);
+        let mut info = [[0.0f64; 4]; 4];
         for &gate in gates {
             let (s, co) = c.yaw.sin_cos();
             let mut hm = [[0.0f64; 4]; 4];
             let mut g = [0.0f64; 4];
             let (mut inliers, mut sse) = (0usize, 0.0f32);
-            for &(q, n0, d) in &samples {
+            for &(q, n0, d) in samples {
                 let pt = c.point(q);
                 let n = c.rot(n0);
-                let Some((cp, nc)) = self.nearest_surface(pt, n, gate, now) else {
+                let Some((cp, nc)) = self.nearest_surface(pt, n, gate, cutoff) else {
                     continue;
                 };
                 let r = dot(nc, sub(pt, cp));
@@ -923,6 +954,7 @@ impl SurfelMap {
             // just the floor and one wall in view, sliding along the wall is
             // unobservable, and solving for it anyway lets noise walk the
             // pose (seen: a 4 cm jump on a clean synthetic scan).
+            info = hm;
             let (vals, vecs) = eig4(hm);
             let top = vals.iter().copied().fold(0.0f64, f64::max);
             let mut dx = [0.0f64; 4];
@@ -947,17 +979,7 @@ impl SurfelMap {
             }
         }
         let (inliers, rms) = last;
-        let dyaw = (c.yaw - self.correction.yaw).abs();
-        let dt = length(sub(c.t, self.correction.t));
-        let (max_yaw, max_t) = if jumped {
-            (15f32.to_radians(), 0.40)
-        } else {
-            // Wide enough to see a whole doubled wall (real scans: up to 16°)
-            // so those frames are held out; the votes in `consider` keep a
-            // single wild estimate from moving the pose.
-            (12f32.to_radians(), 0.25)
-        };
-        (inliers * 3 >= samples.len() && rms < 0.015 && dyaw < max_yaw && dt < max_t).then_some(c)
+        Some((c, inliers, rms, info))
     }
 
     /// Surfaces first seen before this time anchor alignment: ≥ 20 s old
@@ -1028,8 +1050,7 @@ impl SurfelMap {
 
     /// Closest map surface to `pt` along its normal `n` within `gate` metres:
     /// (surfel centre, unit normal). Searches every grid level.
-    fn nearest_surface(&self, pt: Vec3, n: Vec3, gate: f32, now: f64) -> Option<(Vec3, Vec3)> {
-        let cutoff = self.anchor_cutoff(now);
+    fn nearest_surface(&self, pt: Vec3, n: Vec3, gate: f32, cutoff: f64) -> Option<(Vec3, Vec3)> {
         let axis = (0..3)
             .max_by(|&a, &b| n[a].abs().total_cmp(&n[b].abs()))
             .unwrap_or(1);
@@ -1051,7 +1072,10 @@ impl SurfelMap {
                     continue;
                 }
                 let nc = normalize(c.normal);
-                if dot(nc, n).abs() < 0.8 {
+                // Same side only: fused normals face the camera that saw them,
+                // and matching the far face of a desk leg or a monitor to the
+                // near one (abs) pulled pieces 4 cm sideways on clean data.
+                if dot(nc, n) < 0.8 {
                     continue;
                 }
                 let wi = 1.0 / c.weight as f64;
@@ -1316,6 +1340,19 @@ mod tests {
         truth
     }
 
+    /// With online (frame-by-frame) drift correction on.
+    fn fuse_online(cap: &Capture) -> SurfelMap {
+        let mut map = SurfelMap::new(FuseParams {
+            align: true,
+            ..Default::default()
+        });
+        for f in &cap.frames {
+            map.integrate(f).unwrap();
+        }
+        map.flush();
+        map
+    }
+
     fn fuse(cap: &Capture) -> SurfelMap {
         let mut map = SurfelMap::new(FuseParams::default());
         for f in &cap.frames {
@@ -1463,7 +1500,7 @@ mod tests {
             }
             on_surface(&truth, &m.to_splats())
         };
-        let map = fuse(&cap);
+        let map = fuse_online(&cap);
         let st = map.stats();
         let aligned = on_surface(&truth, &map.to_splats());
         // Alignment noise stays inside one 2 cm voxel and costs nothing.
@@ -1494,7 +1531,7 @@ mod tests {
             }
             on_surface(&truth, &m.to_splats())
         };
-        let map = fuse(&cap);
+        let map = fuse_online(&cap);
         let st = map.stats();
         let aligned = on_surface(&truth, &map.to_splats());
         assert!(

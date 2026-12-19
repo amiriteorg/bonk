@@ -17,6 +17,7 @@ pub mod gravity;
 pub mod math;
 pub mod object;
 pub mod ply;
+pub mod refine;
 pub mod registration;
 pub mod segment;
 pub mod splat;
