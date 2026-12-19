@@ -16,6 +16,8 @@ bonk-scene.workspace = true
 bonk-material.workspace = true
 bonk-physics.workspace = true
 serde_json.workspace = true
+flate2.workspace = true
+crc32fast = "1"
 clap = { version = "4.6", features = ["derive"] }
 
 [lints]

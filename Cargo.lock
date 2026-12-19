@@ -108,6 +108,8 @@ dependencies = [
  "bonk-physics",
  "bonk-scene",
  "clap",
+ "crc32fast",
+ "flate2",
  "serde_json",
 ]
 

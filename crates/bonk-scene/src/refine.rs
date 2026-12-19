@@ -109,8 +109,21 @@ pub fn fuse_capture_with(
     skip: usize,
     piece_cell: f32,
 ) -> (SurfelMap, RefineReport) {
+    let (map, report, _) = fuse_capture_poses(cap, params, skip, piece_cell);
+    (map, report)
+}
+
+/// `fuse_capture_with`, also returning each capture frame's pose as fused
+/// (drift-corrected), or `None` for a frame that was left out.
+pub fn fuse_capture_poses(
+    cap: &Capture,
+    params: FuseParams,
+    skip: usize,
+    piece_cell: f32,
+) -> (SurfelMap, RefineReport, Vec<Option<[f32; 16]>>) {
     let infos: Vec<FrameInfo> = cap.frames.iter().map(FrameInfo::from).collect();
     let plan = Plan::new(&infos, params, skip).with_piece_cell(piece_cell);
+    let mut poses = vec![None; cap.frames.len()];
     let ids: Vec<usize> = (0..plan.pieces()).collect();
     let pieces = par_map(&ids, |&p| {
         let mut b = plan.piece(p);
@@ -127,14 +140,16 @@ pub fn fuse_capture_with(
             match solution.pose(p, f) {
                 None => {
                     let _ = map.integrate(f);
+                    poses[i] = Some(f.pose);
                 }
                 Some(pose) => {
                     let _ = map.integrate(&Frame { pose, ..f.clone() });
+                    poses[i] = Some(pose);
                 }
             }
         }
     }
-    (map, solution.report)
+    (map, solution.report, poses)
 }
 
 /// How a capture is cut into pieces. Frames can be fed one at a time, so a

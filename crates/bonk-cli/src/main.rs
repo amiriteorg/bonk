@@ -1,6 +1,7 @@
 //! `bonk` — inspect, convert, check and bench Bonk scenes headlessly.
 
 mod bench;
+mod dataset;
 mod serve;
 mod sim;
 
@@ -112,6 +113,28 @@ enum Cmd {
         /// `--cell` (the phone uses 0.012 to save memory).
         #[arg(long)]
         piece_cell: Option<f32>,
+        /// Use these splats as the twin's look (e.g. Gaussian splats trained
+        /// on `bonk dataset` output, .ply in the capture's frame); geometry,
+        /// objects and physics stay the LiDAR's.
+        #[arg(long)]
+        look: Option<PathBuf>,
+    },
+    /// Export a raw capture as a Gaussian-splat training set (Nerfstudio
+    /// layout: transforms.json, images/, points.ply), e.g. for Brush:
+    /// drift-corrected poses, the sharpest frames, LiDAR points to start from.
+    Dataset {
+        capture: PathBuf,
+        /// Output folder.
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0.006)]
+        cell: f32,
+        /// Images to keep (the sharpest of each stretch of the scan).
+        #[arg(long, default_value_t = 400)]
+        max_images: usize,
+        /// Starting points to keep.
+        #[arg(long, default_value_t = 300_000)]
+        max_points: usize,
     },
     /// Record a synthetic LiDAR scan of the desk fixture as a .bonkcap (for demos and tests).
     ScanFixture {
@@ -355,6 +378,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             no_align,
             refine_log,
             piece_cell,
+            look,
         } => {
             let cap = bonk_scene::capture::Capture::read(&read(&capture)?)?;
             let params = bonk_scene::fuse::FuseParams {
@@ -448,6 +472,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     .map_err(|e| e.to_string())?;
                 bonk_material::estimate_all(&mut scene);
             }
+            if let Some(path) = &look {
+                let mut splats = load_splats(path)?;
+                splats.transform(scene.gravity.world_from_source(), [0.0; 3]);
+                let n = splats.len();
+                scene.replace_look(splats).map_err(|e| e.to_string())?;
+                let owned = scene
+                    .object_ids
+                    .as_ref()
+                    .map_or(0, |ids| ids.iter().filter(|&&i| i != 0).count());
+                eprintln!(
+                    "look: {n} splats from {} ({owned} on objects)",
+                    path.display()
+                );
+            }
             write(&out, &bundle::write(&scene).map_err(|e| e.to_string())?)?;
             eprintln!(
                 "fused {} of {} frames from {:?} → {} surfels, {} solid voxels, {} objects → {}",
@@ -479,6 +517,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     o.voxels.len()
                 );
             }
+        }
+        Cmd::Dataset {
+            capture,
+            out,
+            cell,
+            max_images,
+            max_points,
+        } => {
+            let cap = bonk_scene::capture::Capture::read(&read(&capture)?)?;
+            let r = dataset::export(&cap, &out, cell, max_images, max_points)?;
+            eprintln!(
+                "wrote {}: {} images (of {} usable frames), {} starting points",
+                out.display(),
+                r.images,
+                r.candidates,
+                r.points
+            );
         }
         Cmd::ScanFixture {
             out,

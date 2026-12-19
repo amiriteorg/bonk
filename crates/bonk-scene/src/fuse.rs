@@ -442,6 +442,27 @@ pub fn quality_color(q: f32) -> Vec3 {
     }
 }
 
+/// A surfel's splat: (tangential σ, normal σ) in metres.
+///
+/// A flat disc is right for a surface seen square-on, but on the real scans
+/// discs became the smears and streaks: a disc seen edge-on is a long thin
+/// line, and a surfel only ever seen at a glancing angle has a doubtful
+/// normal. So: near, well-seen surfels are flat discs; coarser (farther)
+/// ones get a little thickness; glancing-only ones become small soft blobs.
+fn disc(c: &Cell, level: u8, p: &FuseParams) -> (f32, f32) {
+    let st = 0.7 * p.cell_at(level);
+    if c.best_cos < GLANCING {
+        (0.6 * st, 0.45 * st)
+    } else if level > 0 {
+        (st, 0.12 * st)
+    } else {
+        (st, 0.001)
+    }
+}
+
+/// cos of the view angle below which a surfel counts as only seen glancing (~75°).
+const GLANCING: f32 = 0.26;
+
 impl SurfelMap {
     pub fn new(params: FuseParams) -> Self {
         Self {
@@ -1161,7 +1182,6 @@ impl SurfelMap {
 
     fn to_splats_with(&self, color: impl Fn(&Cell) -> Vec3) -> SplatCloud {
         let p = self.params;
-        let sigma_n = 0.001f32.ln();
         let mut cloud = SplatCloud::default();
         for ((level, _), c) in self.visible() {
             if length(c.normal) < 1e-9 {
@@ -1178,8 +1198,8 @@ impl SurfelMap {
             let t1 = normalize(cross(helper, n));
             let t2 = cross(n, t1);
             let q = quat_from_basis(t1, t2, n);
-            let sigma_t = (0.7 * p.cell_at(*level)).ln();
-            cloud.push(pos, [sigma_t, sigma_t, sigma_n], q, 0.95, color(c));
+            let (st, sn) = disc(c, *level, &p);
+            cloud.push(pos, [st.ln(), st.ln(), sn.ln()], q, 0.95, color(c));
         }
         cloud
     }
@@ -1220,8 +1240,9 @@ impl SurfelMap {
                 }
             }
             let n = normalize(c.normal);
-            let st = 0.7 * p.cell_at(*level) * grow;
-            let (t2, n2) = (st * st, 0.001f32 * 0.001);
+            let (st, sn) = disc(c, *level, &p);
+            let (st, sn) = (st * grow, if sn > 0.001 { sn * grow } else { sn });
+            let (t2, n2) = (st * st, sn * sn);
             // Σ = σt² (I − n nᵀ) + σn² n nᵀ
             let cov = |a: usize, b: usize| {
                 let id = if a == b { 1.0 } else { 0.0 };

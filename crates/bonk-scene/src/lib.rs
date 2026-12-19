@@ -228,6 +228,58 @@ impl Scene {
         Ok(seg.objects.len())
     }
 
+    /// Swap in a different look for the same place (e.g. Gaussian splats
+    /// trained on the scan's photos, in the world frame), keeping the
+    /// geometry: voxels, objects and materials stay as measured. Each new
+    /// splat belongs to the object whose voxels it sits in (or next to), so
+    /// a knocked-over object carries its new look with it. The voxel field
+    /// is re-stamped as derived from the new splats: they register to it.
+    pub fn replace_look(&mut self, splats: SplatCloud) -> Result<(), SceneError> {
+        splats.validate().map_err(SceneError::Format)?;
+        let splats = spz::quantize(&splats, BUNDLE_SPZ)?;
+        let v = self
+            .voxels
+            .as_ref()
+            .ok_or_else(|| SceneError::Format("bake voxels before replacing the look".into()))?;
+        let mut owner = std::collections::HashMap::new();
+        for o in &self.objects {
+            for &k in &o.voxels {
+                owner.insert(k, o.id);
+            }
+        }
+        let ids = splats
+            .positions
+            .iter()
+            .map(|&p| {
+                let k = v.grid.key_of(p);
+                if let Some(&id) = owner.get(&k) {
+                    return id;
+                }
+                // A surface splat may sit just outside its object's voxels.
+                for d in [
+                    [1, 0, 0],
+                    [-1, 0, 0],
+                    [0, 1, 0],
+                    [0, -1, 0],
+                    [0, 0, 1],
+                    [0, 0, -1],
+                ] {
+                    if let Some(&id) = owner.get(&[k[0] + d[0], k[1] + d[1], k[2] + d[2]]) {
+                        return id;
+                    }
+                }
+                object::BACKGROUND
+            })
+            .collect();
+        self.splats = splats;
+        self.object_ids = Some(ids);
+        let digest = self.splat_digest()?;
+        if let Some(v) = &mut self.voxels {
+            v.derived_from = digest;
+        }
+        Ok(())
+    }
+
     pub fn stats(&self) -> SceneStats {
         let b = self.splats.bounds();
         SceneStats {

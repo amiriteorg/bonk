@@ -150,10 +150,22 @@ impl PhysicsScene {
             pts.iter().fold([0.0; 3], |a, p| add(a, *p)),
             1.0 / pts.len() as f32,
         );
-        let hull_pts: Vec<Vector> = downsample(pts, 0.01)
-            .iter()
-            .map(|p| v(sub(*p, centroid)))
+        // Points just below the surface under them are clamped onto it: a
+        // look trained on photos puts Gaussians on both sides of a desk top,
+        // and lifting the whole body clear of them dropped a monitor 1 cm,
+        // enough to tip it over.
+        let shape: Vec<Vec3> = downsample(pts, 0.01)
+            .into_iter()
+            .map(|mut p| {
+                if let Some(top) = self.surface_below([p[0], p[1] + 0.02, p[2]], 0.04)
+                    && p[1] < top + 0.001
+                {
+                    p[1] = top + 0.001;
+                }
+                p
+            })
             .collect();
+        let hull_pts: Vec<Vector> = shape.iter().map(|p| v(sub(*p, centroid))).collect();
         let lo = pts.iter().fold([f32::MAX; 3], |a, p| {
             [a[0].min(p[0]), a[1].min(p[1]), a[2].min(p[2])]
         });
@@ -167,7 +179,7 @@ impl PhysicsScene {
             .restitution(sim.restitution)
             .mass(mass)
             .build();
-        let lift = self.lift_for(pts);
+        let lift = self.lift_for(&shape);
         let start = add(centroid, [0.0, lift, 0.0]);
         let rb = RigidBodyBuilder::dynamic()
             .pose(Pose::from_parts(v(start), Rotation::IDENTITY))
