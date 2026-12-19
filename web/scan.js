@@ -4,34 +4,59 @@
 // - Bonk Scan for iPhone/iPad (ARKit LiDAR) loads this page with
 //   ?mode=native-scan and calls window.bonkNative.frame(id, meta);
 // - "Replay phone scan" streams a recorded .bonkcap through the exact same path.
+//
+// While scanning you see what you have: the surfel cloud grows live, the 3D
+// view follows the phone, and quality (how close, how often, how square-on each
+// patch was seen) is a number, a ring, a hint and — on demand — a colour.
 
 import { Scanner, CaptureReader } from './pkg/bonk_web.js';
 
 const native = () => window.webkit?.messageHandlers?.bonk;
 const post = (msg) => native()?.postMessage(msg);
+const $ = (id) => document.getElementById(id);
+
+/** Finest surfel size (m): 6 mm up close, 12 mm and 24 mm further away. */
+const CELL = 0.006;
+/** Coverage tiles for the phone's AR overlay. */
+const TILE = 0.03;
+const MAX_TILES = 20000;
 
 function scanSession(ctx, device) {
-  const scanner = new Scanner(device, 0.01, false);
+  const scanner = new Scanner(device, CELL, false);
   let frames = 0;
   let lastPreview = 0;
+  let pose = null;
+  let quality = null;
   return {
+    showQuality: false,
     add(id, meta, depth, confidence, rgb) {
       scanner.add_frame(
         id, meta.width, meta.height,
         new Float32Array(meta.intrinsics), new Float32Array(meta.pose),
-        depth, confidence, rgb, meta.timestamp ?? 0,
+        depth, confidence, rgb, meta.colorWidth ?? 0, meta.colorHeight ?? 0, meta.timestamp ?? 0,
       );
+      pose = meta.pose;
+      quality = null;
       frames++;
     },
-    /** Show the growing surfel cloud (throttled). */
+    /** Show the growing surfel cloud (throttled), coloured or by quality. */
     preview(force = false) {
       const now = performance.now();
-      if (!force && now - lastPreview < 400) return;
+      if (!force && now - lastPreview < 400) return false;
       lastPreview = now;
-      ctx.renderer.setSplats(scanner.preview_buffer());
-      ctx.sorter.postMessage({ positions: scanner.preview_positions(), bones: null });
+      ctx.renderer.setSplats(this.showQuality ? scanner.preview_quality_buffer() : scanner.preview_buffer());
+      const positions = scanner.preview_positions();
+      ctx.sorter.postMessage({ positions, bones: null });
       ctx.state.sortedVersion = -1;
+      ctx.state.hasBones = false;
+      follow(ctx, positions, pose);
+      return true;
     },
+    quality() {
+      quality ??= JSON.parse(scanner.quality_json());
+      return quality;
+    },
+    coverage: () => scanner.coverage(TILE, MAX_TILES),
     get frames() {
       return frames;
     },
@@ -42,6 +67,78 @@ function scanSession(ctx, device) {
       return pg;
     },
   };
+}
+
+// ---------------------------------------------------------------- follow cam
+
+/**
+ * Keep the growing scan in view, seen from behind the phone so left is left.
+ * Hands off for a few seconds whenever you touch the view yourself.
+ */
+function follow(ctx, positions, pose) {
+  const { camera, state } = ctx;
+  if (!positions.length) return;
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  const stride = Math.max(1, Math.floor(positions.length / 3 / 20000)) * 3;
+  for (let i = 0; i < positions.length; i += stride)
+    for (let k = 0; k < 3; k++) {
+      const v = positions[i + k];
+      if (v < min[k]) min[k] = v;
+      if (v > max[k]) max[k] = v;
+    }
+  // Gravity is known while scanning (+Y up), the floor is the lowest surface so far.
+  ctx.renderer.setFloor(min[1], Math.max(2, 2 * Math.hypot(max[0] - min[0], max[2] - min[2])));
+  if (performance.now() - (state.lastUserCamera ?? 0) < 4000) return;
+  const aspect = ctx.renderer.canvas.clientWidth / Math.max(1, ctx.renderer.canvas.clientHeight);
+  const goal = { yaw: camera.yaw, pitch: camera.pitch };
+  const before = { target: [...camera.target], distance: camera.distance };
+  camera.frame(min, max, aspect);
+  const to = { target: [...camera.target], distance: Math.max(1.2, camera.distance) };
+  camera.target = before.target;
+  camera.distance = before.distance;
+  if (pose) {
+    // ARKit camera looks down its −Z (column 2); put the orbit eye behind it.
+    const fx = -pose[8], fz = -pose[10];
+    if (Math.hypot(fx, fz) > 0.2) goal.yaw = Math.atan2(-fx, -fz);
+  }
+  goal.pitch = 0.75;
+  ctx.animateCamera?.(to.target, to.distance, goal.yaw, goal.pitch);
+}
+
+// ---------------------------------------------------------------- HUD
+
+const RING = 2 * Math.PI * 22;
+
+function showHud(q) {
+  const hud = $('scanHud');
+  if (!hud) return;
+  hud.hidden = !q;
+  if (!q) return;
+  const good = Math.round(q.goodPct);
+  $('qRing').setAttribute('stroke-dasharray', `${((RING * q.goodPct) / 100).toFixed(1)} ${RING.toFixed(1)}`);
+  $('qRing').setAttribute('stroke', good >= 70 ? '#38d161' : good >= 40 ? '#ebb82e' : '#eb382e');
+  $('qNum').textContent = `${good}%`;
+  $('qDetail').textContent = q.detailMm ? `${q.detailMm.toFixed(0)} mm` : '–';
+  $('qArea').textContent = `${q.areaM2.toFixed(1)} m²`;
+  $('qSurfels').textContent = q.surfels.toLocaleString();
+  $('qFrames').textContent = q.frames;
+  $('qHint').textContent = q.hint;
+}
+
+function bindQualityToggle(session) {
+  const b = $('qToggle');
+  if (!b) return;
+  const sync = () => {
+    b.classList.toggle('on', session.showQuality);
+    b.textContent = session.showQuality ? 'Show colour' : 'Show quality';
+  };
+  b.onclick = () => {
+    session.showQuality = !session.showQuality;
+    sync();
+    session.preview(true);
+  };
+  sync();
 }
 
 function describe(pg) {
@@ -63,15 +160,26 @@ export async function replay(url, ctx) {
     return;
   }
   const session = scanSession(ctx, reader.device());
+  bindQualityToggle(session);
   ctx.state.pg?.clear_bodies?.();
+  ctx.state.scanning = true;
+  ctx.renderer.setArrow(null);
   for (let i = 0; i < reader.len(); i++) {
     const meta = JSON.parse(reader.meta_json(i));
     session.add(i, meta, reader.depth(i), reader.confidence(i), reader.rgb(i));
-    session.preview(i === 0);
-    ctx.hint(`Fusing LiDAR frame <b>${i + 1}/${reader.len()}</b> · ${session.surfels().toLocaleString()} surfels`);
+    if (session.preview(i === 0)) showHud(session.quality());
+    ctx.hint(`Fusing LiDAR frame <b>${i + 1}/${reader.len()}</b>`);
     await new Promise((r) => requestAnimationFrame(r));
   }
   reader.free();
+  showHud(session.quality());
+  // Let the finished scan sit in quality colours for a moment before it becomes a playground.
+  if (!session.showQuality) {
+    $('qToggle').click();
+    ctx.hint('Quality: <b>green</b> = sharp and well covered · <b>amber</b> = ok · <b>red</b> = seen once, far or at a glancing angle');
+    await new Promise((r) => setTimeout(r, 1600));
+  }
+  ctx.state.scanning = false;
   try {
     const pg = session.finish();
     ctx.adopt(pg, 'replayed phone scan', false);
@@ -79,25 +187,40 @@ export async function replay(url, ctx) {
   } catch (e) {
     ctx.showError(e.message ?? String(e));
   }
+  setTimeout(() => showHud(null), 5000);
 }
 
 /** Bonk Scan (iOS) drives this page: frames in, a playable twin out. */
 export function startNative(ctx) {
+  document.body.classList.add('native');
+  $('stats').textContent = 'scanning…';
   let session = scanSession(ctx, 'Bonk Scan (ARKit LiDAR)');
+  let lastCoverage = 0;
+  ctx.state.scanning = true;
+  /** ≤ 1 Hz: quality stats + coverage tiles for the phone's HUD and AR overlay. */
+  const sendCoverage = (force = false) => {
+    const now = performance.now();
+    if (!force && now - lastCoverage < 1000) return;
+    lastCoverage = now;
+    const cov = session.coverage();
+    post({ type: 'coverage', tile: cov[0], tiles: Array.from(cov.subarray(1)), stats: session.quality() });
+  };
   window.bonkNative = {
     async frame(id, meta) {
       try {
         const res = await fetch(`bonk://app/__frame/${id}`);
         const buf = await res.arrayBuffer();
         const n = meta.width * meta.height;
+        const cn = (meta.colorWidth || meta.width) * (meta.colorHeight || meta.height);
         const depth = new Float32Array(buf, 0, n);
         let o = n * 4;
         const confidence = meta.hasConfidence ? new Uint8Array(buf, o, n) : new Uint8Array(0);
         if (meta.hasConfidence) o += n;
-        const rgb = new Uint8Array(buf, o, n * 3);
+        const rgb = new Uint8Array(buf, o, cn * 3);
         session.add(id, meta, depth, confidence, rgb);
         session.preview();
         post({ type: 'stats', surfels: session.surfels(), frames: session.frames });
+        sendCoverage();
       } catch (e) {
         post({ type: 'error', message: String(e.message ?? e) });
       } finally {
@@ -106,6 +229,8 @@ export function startNative(ctx) {
     },
     finish() {
       try {
+        sendCoverage(true);
+        ctx.state.scanning = false;
         const pg = session.finish();
         ctx.adopt(pg, 'my room', true);
         ctx.hint(describe(pg));
@@ -115,6 +240,16 @@ export function startNative(ctx) {
       } catch (e) {
         post({ type: 'error', message: String(e.message ?? e) });
       }
+    },
+    /** 'pip': a small 3D card over the camera (just the view); 'full': the playground. */
+    setLayout(layout) {
+      document.body.classList.toggle('pip', layout === 'pip');
+      ctx.renderer.resize();
+    },
+    /** Preview colours while scanning: 'color' or 'quality'. */
+    setPreview(mode) {
+      session.showQuality = mode === 'quality';
+      session.preview(true);
     },
     /** Classifier results: [{objectId, identifier, confidence, model}]. */
     labels(list) {
@@ -152,9 +287,15 @@ export function startNative(ctx) {
         post({ type: 'error', message: String(e.message ?? e) });
       }
     },
+    /** AR joystick: drive the selected rover (or the first one). forward, turn in [−1, 1]. */
+    arDrive(forward, turn) {
+      ctx.drive(forward, turn);
+    },
     /** Start a fresh scan without reloading the page. */
     reset() {
       session = scanSession(ctx, 'Bonk Scan (ARKit LiDAR)');
+      ctx.state.scanning = true;
+      lastCoverage = 0;
     },
   };
   post({ type: 'ready' });

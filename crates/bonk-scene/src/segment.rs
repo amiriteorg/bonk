@@ -333,7 +333,10 @@ pub fn segment(splats: &SplatCloud, grid: &VoxelGrid, p: &SegmentParams) -> Segm
     }
     objects.retain(|o| !o.splats.is_empty());
     for o in &mut objects {
-        o.guess = guess(o, &planes, splats, vs);
+        let noise = surface_noise(o, &planes, splats, vs, |k| {
+            plane_of.get(&grid.key_of(k)).copied()
+        });
+        o.guess = guess(o, &planes, splats, vs, noise);
     }
     Segmentation { planes, objects }
 }
@@ -376,11 +379,52 @@ fn top_roughness(o: &Segment, splats: &SplatCloud, vs: f32) -> f32 {
     (interior.iter().map(|h| (h - mean).powi(2)).sum::<f32>() / interior.len() as f32).sqrt()
 }
 
-fn guess(o: &Segment, planes: &[SupportPlane], splats: &SplatCloud, vs: f32) -> Guess {
+/// How rough the bare support surface around an object reads — sensor noise,
+/// measured the same way as [`top_roughness`] so the two compare directly.
+fn surface_noise(
+    o: &Segment,
+    planes: &[SupportPlane],
+    splats: &SplatCloud,
+    vs: f32,
+    plane_at: impl Fn([f32; 3]) -> Option<usize>,
+) -> f32 {
+    let (lo, hi) = (o.bounds.min, o.bounds.max);
+    let h = planes[o.support].height;
+    let margin = 0.25;
+    let mut tops: HashMap<(i32, i32), f32> = HashMap::new();
+    for p in &splats.positions {
+        let inside_ring = p[0] > lo[0] - margin
+            && p[0] < hi[0] + margin
+            && p[2] > lo[2] - margin
+            && p[2] < hi[2] + margin;
+        let on_object =
+            p[0] > lo[0] - vs && p[0] < hi[0] + vs && p[2] > lo[2] - vs && p[2] < hi[2] + vs;
+        if !inside_ring || on_object || (p[1] - h).abs() > 0.03 || plane_at(*p) != Some(o.support) {
+            continue;
+        }
+        let k = ((p[0] / vs).floor() as i32, (p[2] / vs).floor() as i32);
+        let t = tops.entry(k).or_insert(f32::MIN);
+        *t = t.max(p[1]);
+    }
+    if tops.len() < 8 {
+        return 0.0;
+    }
+    let n = tops.len() as f32;
+    let mean = tops.values().sum::<f32>() / n;
+    (tops.values().map(|t| (t - mean).powi(2)).sum::<f32>() / n).sqrt()
+}
+
+fn guess(o: &Segment, planes: &[SupportPlane], splats: &SplatCloud, vs: f32, noise: f32) -> Guess {
     let size = o.bounds.size();
     let height = o.bounds.max[1] - planes[o.support].height;
     let (a, b) = (size[0].max(size[2]), size[0].min(size[2]));
-    if height < 0.045 && a > 0.1 && top_roughness(o, splats, vs) > 0.003 {
+    // Fabric: low, wide and wrinkled — wrinkled beyond what the sensor's own
+    // noise does to the bare surface next to it (a noisy keyboard is not a sock).
+    let rough = || top_roughness(o, splats, vs);
+    if height < 0.045 && a > 0.1 && {
+        let r = rough();
+        r > 0.003 && r > 1.3 * noise
+    } {
         Guess::Fabric
     } else if (a - b).abs() < 0.2 * a && (height - a).abs() < 0.25 * a {
         Guess::Ball
@@ -518,7 +562,7 @@ mod tests {
         // The full phone path: synthetic LiDAR frames → fusion → twin → segments.
         let f = fixture::desk(DeskOptions::cluttered());
         let truth = Scene::from_source(f.splats_source, f.gravity).unwrap();
-        let cap = fixture::scan(&truth.splats, 48);
+        let cap = fixture::scan(&truth.splats, 48, 1.0);
         let mut map = crate::fuse::SurfelMap::new(crate::fuse::FuseParams::default());
         for fr in &cap.frames {
             map.integrate(fr).unwrap();

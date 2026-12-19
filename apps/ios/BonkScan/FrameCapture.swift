@@ -3,7 +3,8 @@ import ARKit
 import Synchronization
 
 /// Keyframes packed for the web side but not yet acknowledged with `frameDone`.
-/// Bytes per frame: depth f32le (w*h*4) | confidence u8 (w*h, if hasConfidence) | rgb u8 (w*h*3).
+/// Bytes per frame: depth f32le (w*h*4) | confidence u8 (w*h, if hasConfidence) | rgb u8 (cw*ch*3),
+/// where w×h is the depth resolution and cw×ch the colour resolution (2× depth).
 final class FrameStore: Sendable {
     static let maxPending = 4
 
@@ -37,8 +38,12 @@ final class FrameStore: Sendable {
 
 /// The JSON metadata passed to `window.bonkNative.frame(id, meta)`.
 struct FrameMeta: Encodable {
+    /// Depth (and confidence) resolution.
     let width: Int
     let height: Int
+    /// RGB resolution: 2× depth (e.g. 512×384), same aspect and field of view as capturedImage.
+    let colorWidth: Int
+    let colorHeight: Int
     /// fx, fy, cx, cy scaled to the depth resolution.
     let intrinsics: [Float]
     /// camera-to-world, 16 floats column-major (ARKit camera convention, landscape-right).
@@ -53,6 +58,8 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
     static let minTranslation: Float = 0.03                 // metres
     static let minRotationCos: Float = cos(3 * .pi / 180)   // 3 degrees
     static let minInterval: TimeInterval = 0.2              // seconds
+    /// RGB is sent at this multiple of the depth resolution (256×192 depth -> 512×384 colour).
+    static let colorScale = 2
 
     let queue = DispatchQueue(label: "science.bonk.scan.capture", qos: .userInitiated)
     private let store: FrameStore
@@ -142,7 +149,7 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
 
     // MARK: Frame packing
 
-    /// Depth f32 | confidence u8 | rgb u8 at depth resolution, plus metadata.
+    /// Depth f32 | confidence u8 at depth resolution | rgb u8 at `colorScale`× depth resolution, plus metadata.
     /// The confidence block is present only when `hasConfidence` is true (web/scan.js reads it that way).
     /// ARKit always supplies a confidence map with LiDAR depth, so in practice it is always there.
     static func pack(_ frame: ARFrame, depth: ARDepthData) -> (bytes: Data, meta: FrameMeta)? {
@@ -157,13 +164,14 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
                 && CVPixelBufferGetWidth(conf) == w && CVPixelBufferGetHeight(conf) == h ? conf : nil
         }
         let hasConfidence = confidence != nil
+        let (cw, ch) = colorSize(depthWidth: w, depthHeight: h, image: frame.capturedImage)
         let rgbOffset = n * 4 + (hasConfidence ? n : 0)
-        var bytes = Data(count: rgbOffset + n * 3)
+        var bytes = Data(count: rgbOffset + cw * ch * 3)
         let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
             guard let base = raw.baseAddress,
                   copyRows(depthMap, rowBytes: w * 4, height: h, into: base) else { return false }
             if let confidence, !copyRows(confidence, rowBytes: w, height: h, into: base + n * 4) { return false }
-            return downsampleRGB(frame.capturedImage, width: w, height: h, into: base + rgbOffset)
+            return downsampleRGB(frame.capturedImage, width: cw, height: ch, into: base + rgbOffset)
         }
         guard ok else { return nil }
 
@@ -175,11 +183,20 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
         let pose = [t.columns.0, t.columns.1, t.columns.2, t.columns.3].flatMap { [$0.x, $0.y, $0.z, $0.w] }
         let meta = FrameMeta(
             width: w, height: h,
+            colorWidth: cw, colorHeight: ch,
             intrinsics: [k.columns.0.x * sx, k.columns.1.y * sy, k.columns.2.x * sx, k.columns.2.y * sy],
             pose: pose,
             timestamp: frame.timestamp,
             hasConfidence: hasConfidence)
         return (bytes: bytes, meta: meta)
+    }
+
+    /// `colorScale`× the depth size, capped at the camera image size; both even. Depth and
+    /// capturedImage share aspect and field of view, so the colour does too.
+    static func colorSize(depthWidth w: Int, depthHeight h: Int, image: CVPixelBuffer) -> (Int, Int) {
+        let iw = CVPixelBufferGetWidth(image), ih = CVPixelBufferGetHeight(image)
+        let s = max(1, min(colorScale, iw / w, ih / h))
+        return (w * s, h * s)
     }
 
     /// Copies a single-plane buffer row by row, dropping any row padding.
@@ -195,7 +212,7 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
         return true
     }
 
-    /// YCbCr 4:2:0 bi-planar camera image -> RGB8 at width x height (area-filtered by vImage).
+    /// YCbCr 4:2:0 bi-planar camera image -> RGB8 at width x height (vImage Lanczos resampling).
     static func downsampleRGB(_ image: CVPixelBuffer, width w: Int, height h: Int, into dst: UnsafeMutableRawPointer) -> Bool {
         let argbData = UnsafeMutableRawPointer.allocate(byteCount: w * h * 4, alignment: 64)
         defer { argbData.deallocate() }

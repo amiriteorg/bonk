@@ -32,10 +32,12 @@ CI or a recording proves it.
 
 | item | status |
 |---|---|
-| **First scan on a real LiDAR iPhone** | **Open, top priority.** These have only run against synthetic frames and in the simulator (no ARKit, no WebGPU, no Metal drawables there): `apps/ios` capture, frame packing, intrinsics scaling, the WKWebView fusion bridge, the AR viewer, and Vision identification. Plug in the iPhone 18 Pro Max, click "Always Allow" on the codesign keychain prompt once, and run from Xcode. |
-| Scan-to-play time and thermals on device | Unmeasured. Native fusion is 2.6 ms per 256×192 frame on an M5 Pro; WASM on a phone will be slower. |
+| **First scan on a real LiDAR iPhone** | **Open, top priority.** The app is installed on an iPhone 18 Pro Max (wireless, from the MacBook), but every fusion, quality and segmentation number here still comes from synthetic frames: the live coverage overlay, the quality HUD, 2× colour capture, the 3D picture-in-picture and the AR joystick are untested on real LiDAR. |
+| Scan-to-play time and thermals on device | Unmeasured. Native fusion is ~12 ms per frame (256×192 depth, 512×384 colour) on an M5 Pro; WASM on a phone will be slower, and the budget is 200 ms (5 frames/s). |
 | Surfel splats vs trained 3DGS | By design for now (ADR-0005). They look coarser than a trained scan. On-device 3DGS training (the Afterfield path) or a LAN GPU (`bonk-lan`, not built) would replace the render layer. |
-| Colour resolution | Fusion colour is sampled at depth resolution (256×192). |
+| Colour resolution | Colour is now captured at 2× depth resolution (512×384) and each colour pixel gets its own bilinear depth sample. On the synthetic room this shows **no measurable colour gain** (its textures are coarser than a surfel); the real gain, if any, is on real camera images, unmeasured. The denser sampling does measurably average depth noise. |
+| Scan quality score | Per-surfel quality = how often × how close × how square-on it was seen. It is a heuristic, not tied to measured error on real scans yet; the thresholds (good ≥ 0.6) are tuned on synthetic data. |
+| Fabric vs rigid guess | Geometric only: low, wide, and wrinkled beyond the sensor noise measured on the bare surface beside it. A flat towel or a crumpled paper bag will be guessed wrong until the phone's classifier (or you) relabels it. |
 | Loop closure / drift | We trust ARKit's poses. Long scans with ARKit drift produce doubled surfaces; there is no pose-graph correction. |
 | Moving people and pets during a scan | No free-space carving; they leave ghosts. |
 | Android | WebXR depth-sensing scan page not built. It would feed the same `Scanner` API. |

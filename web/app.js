@@ -48,12 +48,17 @@ function hint(html) {
 
 function defaultHint() {
   const tool = {
-    ball: '<b>Click</b> to drop a ball · <b>drag</b> to throw',
-    box: '<b>Click</b> to drop a crate · <b>drag</b> to throw',
+    ball: '<b>Tap</b> to drop a ball · <b>long-press-drag</b> or <b>shift-drag</b> to throw',
+    box: '<b>Tap</b> to drop a crate · <b>long-press-drag</b> or <b>shift-drag</b> to throw',
     domino: '<b>Click</b> start, then end, of a domino run on any surface',
     orbit: '<b>Drag</b> to look around',
   }[state.tool];
-  hint(`${tool} · <b>right-drag</b> orbit · <b>wheel</b> zoom · <b>shift-drag</b> pan`);
+  if (matchMedia('(max-width: 760px)').matches) {
+    const short = { ball: '<b>Tap</b> ball', box: '<b>Tap</b> crate', domino: '<b>Tap</b> start, then end', orbit: '' }[state.tool];
+    hint(`${short ? `${short} · ` : ''}<b>hold-drag</b> throw · <b>drag</b> look · <b>pinch</b> zoom · <b>double-tap</b> fly`);
+    return;
+  }
+  hint(`${tool} · <b>drag</b> to look · <b>pinch</b>/<b>wheel</b> zoom · <b>double-tap</b> to fly there`);
 }
 
 // ---------------------------------------------------------------- loading
@@ -93,10 +98,11 @@ function uploadScene(reframe) {
   state.sortedVersion = -1;
   renderer.setColliderBoxes(pg.collider_boxes(), pg.voxel_size());
   renderer.setInstances(new Float32Array(0));
-  if (reframe) {
-    const b = pg.view_bounds();
-    camera.frame([b[0], b[1], b[2]], [b[3], b[4], b[5]]);
-  }
+  const b = pg.view_bounds();
+  if (reframe) camera.frame([b[0], b[1], b[2]], [b[3], b[4], b[5]], canvas.clientWidth / Math.max(1, canvas.clientHeight));
+  // Floor grid at the scan's lowest surface — only once "down" is known.
+  const span = Math.hypot(b[3] - b[0], b[5] - b[2]);
+  renderer.setFloor(b[1], pg.needs_gravity() ? 0 : Math.max(2, span * 2));
   state.statsCache = JSON.parse(pg.stats_json());
   const needs = pg.needs_gravity();
   $('gravity').hidden = !needs;
@@ -360,15 +366,30 @@ function driveRobots(dt) {
       r.controller.tick(JSON.parse(pg.robot_obs(r.id)), dt);
     }
   }
-  // Arrow keys drive the selected rover when it is not under code control.
-  const sel = selectedRobot();
-  if (sel && sel.kind === 'rover' && !sel.controller && state.keys.size) {
+  // Arrow keys (or the phone's AR joystick) drive the selected rover — or the
+  // first one — when it is not under code control.
+  const joy = state.joy && performance.now() - state.joy.t < 500 ? state.joy : null;
+  if (!state.keys.size && !joy) return;
+  const sel = selectedRobot()?.kind === 'rover' ? selectedRobot() : state.robots.find((r) => r.kind === 'rover');
+  if (!sel || sel.controller) return;
+  let fwd, turn;
+  if (joy) {
+    fwd = joy.forward * (joy.forward > 0 ? 12 : 8);
+    turn = joy.turn * 6;
+  } else {
     const k = state.keys;
-    const fwd = (k.has('arrowup') ? 12 : 0) - (k.has('arrowdown') ? 8 : 0);
-    const turn = (k.has('arrowleft') ? 6 : 0) - (k.has('arrowright') ? 6 : 0);
-    pg.set_autopilot(sel.id, false);
-    pg.robot_act(sel.id, JSON.stringify({ joints: { left_wheel_joint: { velocity: fwd - turn }, right_wheel_joint: { velocity: fwd + turn } } }));
+    fwd = (k.has('arrowup') ? 12 : 0) - (k.has('arrowdown') ? 8 : 0);
+    turn = (k.has('arrowleft') ? 6 : 0) - (k.has('arrowright') ? 6 : 0);
   }
+  pg.set_autopilot(sel.id, false);
+  pg.robot_act(sel.id, JSON.stringify({ joints: { left_wheel_joint: { velocity: fwd - turn }, right_wheel_joint: { velocity: fwd + turn } } }));
+}
+
+/** Teleop from the phone's joystick: forward and turn in [−1, 1] (turn > 0 = right); (0, 0) stops. */
+function drive(forward, turn) {
+  const c = (v) => Math.max(-1, Math.min(1, Number(v) || 0));
+  // Wheel maths below steers left for positive turn.
+  state.joy = { forward: c(forward), turn: -c(turn), t: performance.now() };
 }
 
 function lidarInstances() {
@@ -426,30 +447,133 @@ $('codeText').addEventListener('keydown', (e) => {
 
 // ---------------------------------------------------------------- input
 
-let drag = null;
+// One gesture model for mouse, pen and touch:
+//   drag = orbit · tap/click = use the tool · pinch = zoom · two fingers = pan
+//   double-tap = fly to that spot · long-press-drag (touch) or shift-drag = throw
+//   mouse: right-drag = pan, wheel = zoom
+const pointers = new Map();
+let gesture = null;
+let lastTap = { t: 0, x: 0, y: 0 };
+
+const twoFinger = () => {
+  const [a, b] = [...pointers.values()];
+  return { dist: Math.hypot(a.x - b.x, a.y - b.y), mid: [(a.x + b.x) / 2, (a.y + b.y) / 2] };
+};
+
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
   canvas.setPointerCapture(e.pointerId);
-  const mode = e.button === 2 || state.tool === 'orbit' ? 'orbit' : e.button === 1 || e.shiftKey ? 'pan' : 'tool';
-  drag = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, mode, dist: 0, t: performance.now() };
+  userCamera();
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) {
+    clearTimeout(gesture?.timer);
+    gesture = { kind: 'pinch', ...twoFinger() };
+    return;
+  }
+  if (pointers.size > 2) return;
+  const kind = e.button === 2 || e.button === 1 ? 'pan' : e.shiftKey ? 'throw' : 'pending';
+  gesture = { kind, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, t0: performance.now(), dist: 0 };
+  if (kind === 'pending' && e.pointerType !== 'mouse') {
+    // Long-press turns a touch into a throw.
+    gesture.timer = setTimeout(() => {
+      if (gesture?.kind === 'pending' && gesture.dist < 8) {
+        gesture.kind = 'throw';
+        navigator.vibrate?.(15);
+        hint('Drag and release to <b>throw</b>');
+      }
+    }, 380);
+  }
 });
 canvas.addEventListener('pointermove', (e) => {
-  if (!drag) return;
-  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-  drag.x = e.clientX;
-  drag.y = e.clientY;
-  drag.dist = Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0);
-  if (drag.mode === 'orbit') camera.orbit(dx, dy);
-  else if (drag.mode === 'pan') camera.pan(dx, dy);
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (!gesture) return;
+  if (gesture.kind === 'pinch' && pointers.size === 2) {
+    const t = twoFinger();
+    camera.zoom(gesture.dist / Math.max(1, t.dist));
+    camera.pan((t.mid[0] - gesture.mid[0]) * 1.2, (t.mid[1] - gesture.mid[1]) * 1.2);
+    Object.assign(gesture, t);
+    return;
+  }
+  const dx = e.clientX - gesture.x, dy = e.clientY - gesture.y;
+  gesture.x = e.clientX;
+  gesture.y = e.clientY;
+  gesture.dist = Math.hypot(e.clientX - gesture.x0, e.clientY - gesture.y0);
+  if (gesture.kind === 'pending' && gesture.dist > 7) gesture.kind = 'orbit';
+  if (gesture.kind === 'orbit') camera.orbit(dx * 1.1, dy * 1.1);
+  else if (gesture.kind === 'pan') camera.pan(dx, dy);
 });
-canvas.addEventListener('pointerup', (e) => {
-  if (drag?.mode === 'tool') onToolClick(e, drag);
-  drag = null;
-});
+const endPointer = (e) => {
+  pointers.delete(e.pointerId);
+  if (!gesture) return;
+  clearTimeout(gesture.timer);
+  if (gesture.kind === 'pinch') {
+    if (pointers.size === 0) gesture = null;
+    return;
+  }
+  if (e.type === 'pointerup') {
+    if (gesture.kind === 'pending') {
+      const now = performance.now();
+      const dbl = now - lastTap.t < 320 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 30;
+      lastTap = { t: now, x: e.clientX, y: e.clientY };
+      if (dbl) flyTo(e);
+      else onToolClick(e, null);
+    } else if (gesture.kind === 'throw') {
+      onToolClick(e, { dist: Math.max(gesture.dist, 40) });
+      defaultHint();
+    }
+  }
+  gesture = null;
+};
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
+  userCamera();
   camera.zoom(Math.exp(e.deltaY * 0.0012));
 }, { passive: false });
+
+/** The user is steering: stop any automatic camera move (the scan follow-cam backs off). */
+function userCamera() {
+  state.lastUserCamera = performance.now();
+  state.camGoal = null;
+}
+
+/** Glide the orbit camera towards a goal (used by the scan follow-cam). */
+function animateCamera(target, distance, yaw, pitch) {
+  state.camGoal = { target, distance, yaw, pitch };
+}
+
+function stepCamera(dt) {
+  const g = state.camGoal;
+  if (!g) return;
+  const k = 1 - Math.exp(-dt * 2.5);
+  let dyaw = g.yaw - camera.yaw;
+  dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));
+  camera.yaw += dyaw * k;
+  camera.pitch += (g.pitch - camera.pitch) * k;
+  camera.distance += (g.distance - camera.distance) * k;
+  for (let i = 0; i < 3; i++) camera.target[i] += (g.target[i] - camera.target[i]) * k;
+  camera.version++;
+  if (Math.abs(dyaw) < 1e-3 && Math.abs(g.distance - camera.distance) < 1e-3) state.camGoal = null;
+}
+
+/** Double-tap: glide the orbit centre to the tapped surface. */
+function flyTo(ev) {
+  const hit = state.pg && hitAt(ev);
+  if (!hit?.p) return;
+  const from = [...camera.target];
+  const t0 = performance.now();
+  const step = (now) => {
+    const k = Math.min(1, (now - t0) / 350);
+    const e = 1 - (1 - k) ** 3;
+    for (let i = 0; i < 3; i++) camera.target[i] = from[i] + (hit.p[i] - from[i]) * e;
+    camera.distance = Math.max(0.25, camera.distance * (1 - 0.06 * e));
+    camera.version++;
+    if (k < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
 
 document.querySelectorAll('#tools button').forEach((b) =>
   b.addEventListener('click', () => selectTool(b.dataset.tool)));
@@ -462,6 +586,13 @@ function selectTool(t) {
 
 $('demo').onclick = keyboardDominoes;
 $('rain').onclick = () => rain(100);
+// Phones: the HUD is a bottom sheet, collapsed to the tool row until opened.
+$('sheetToggle').onclick = () => {
+  const open = $('hud').classList.toggle('open');
+  $('sheetToggle').setAttribute('aria-expanded', open);
+  $('sheetToggle').textContent = open ? '▾' : '▴';
+};
+
 $('room').onclick = () => loadUrl('scenes/room.bonk').catch((e) => showError(String(e)));
 $('clear').onclick = () => state.pg?.clear_bodies();
 $('voxels').onclick = () => {
@@ -542,11 +673,11 @@ sorter.onmessage = (e) => {
 };
 
 function requestSort() {
-  if (state.sortPending || !state.pg) return;
+  if (state.sortPending || (!state.pg && !state.scanning)) return;
   // Re-sort when the camera moves, and continuously while scanned objects can move.
   if (state.sortedVersion === camera.version && !state.hasBones) return;
   state.sortPending = true;
-  sorter.postMessage({ view: camera.view(), id: camera.version, boneData: state.hasBones ? state.pg.bones() : null });
+  sorter.postMessage({ view: camera.view(), id: camera.version, boneData: state.hasBones && state.pg ? state.pg.bones() : null });
 }
 
 function updateStats() {
@@ -579,7 +710,7 @@ function updateOverlays() {
   const len = Math.hypot(gx, gy);
   const s = 30 * Math.min(1, len / 0.98);
   const ex = len > 1e-3 ? (gx / len) * s : 0, ey = len > 1e-3 ? (-gy / len) * s : 0;
-  const known = state.pg && !state.pg.needs_gravity();
+  const known = state.pg && !state.scanning && !state.pg.needs_gravity();
   $('compass').style.opacity = known ? 1 : 0.25;
   $('garrow').setAttribute('x2', ex);
   $('garrow').setAttribute('y2', ey);
@@ -633,9 +764,12 @@ function frame(now) {
         $('obsView').textContent = 'obs = ' + JSON.stringify(o, (key, v) => (typeof v === 'number' ? Math.round(v * 1000) / 1000 : v), 1);
       }
     }
+  }
+  stepCamera(dt);
+  if (pg || state.scanning) {
     requestSort();
     renderer.render(camera);
-    updateOverlays();
+    if (pg) updateOverlays();
   }
   frames++;
   if (now - fpsT > 500) {
@@ -684,7 +818,7 @@ async function main() {
     $('material').append(o);
   }
   const scanCtx = {
-    renderer, camera, sorter, adopt, hint, showError, state,
+    renderer, camera, sorter, adopt, hint, showError, state, animateCamera, drive,
     refresh: () => uploadScene(false),
     addRobot(kind, p, yaw) {
       const id = state.pg.add_robot(kind, '', p[0], p[2], yaw);
@@ -694,13 +828,17 @@ async function main() {
     },
   };
   $('replay').onclick = async () => (await import('./scan.js')).replay('scenes/room.bonkcap', scanCtx);
-  if (params.get('mode') === 'native-scan') {
+  const nativeScan = params.get('mode') === 'native-scan';
+  if (nativeScan) {
+    // The phone streams the room in; start from an empty stage, not the demo desk.
     (await import('./scan.js')).startNative(scanCtx);
-  }
-  try {
-    await loadUrl(params.get('scene') ?? 'scenes/desk.bonk');
-  } catch (e) {
-    showError(`${e.message ?? e} — run scripts/build-web.sh, or open your own file.`);
+    hint('Scanning — the 3D view follows your phone');
+  } else {
+    try {
+      await loadUrl(params.get('scene') ?? 'scenes/desk.bonk');
+    } catch (e) {
+      showError(`${e.message ?? e} — run scripts/build-web.sh, or open your own file.`);
+    }
   }
   requestAnimationFrame(frame);
   if (bench.n && state.pg && !state.pg.needs_gravity()) {

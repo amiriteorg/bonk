@@ -18,7 +18,8 @@ struct Camera {
   viewport: vec2f,
   focal: vec2f,
   eye: vec4f,
-  params: vec4f, // x: proxy depth bias (m), y: overlay alpha
+  params: vec4f, // x: proxy depth bias (m), y: overlay alpha, z: floor height, w: grid radius (0 = off)
+  inv_view_proj: mat4x4f,
 };
 @group(0) @binding(0) var<uniform> cam: Camera;
 
@@ -104,6 +105,58 @@ struct VOut {
   let alpha = min(0.99, in.color.a * exp(-0.5 * dot(in.uv, in.uv)));
   if (alpha < 1.0 / 255.0) { discard; }
   return vec4f(in.color.rgb * alpha, alpha);
+}
+`;
+
+// Backdrop: a soft studio gradient and an endless floor grid at the scan's
+// floor height (ray-cast per pixel, so it writes true depth). Scanned floor
+// splats paint over it; past the scan's edge the grid keeps you oriented.
+const BACKDROP_WGSL = CAMERA_WGSL + /* wgsl */ `
+struct VOut { @builtin(position) pos: vec4f, @location(0) ndc: vec2f };
+struct FOut { @location(0) color: vec4f, @builtin(frag_depth) depth: f32 };
+
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> VOut {
+  let xy = vec2f(f32((vi << 1u) & 2u), f32(vi & 2u)) * 2.0 - 1.0;
+  var out: VOut;
+  out.pos = vec4f(xy, 1.0, 1.0);
+  out.ndc = xy;
+  return out;
+}
+
+fn grid_line(p: vec2f, step: f32, width: f32) -> f32 {
+  let g = p / step;
+  let w = fwidth(g) * width;
+  let d = abs(fract(g - 0.5) - 0.5);
+  return 1.0 - min(min(d.x / max(w.x, 1e-5), d.y / max(w.y, 1e-5)), 1.0);
+}
+
+@fragment fn fs(in: VOut) -> FOut {
+  let near = cam.inv_view_proj * vec4f(in.ndc, 0.0, 1.0);
+  let far = cam.inv_view_proj * vec4f(in.ndc, 1.0, 1.0);
+  let o = near.xyz / near.w;
+  let dir = normalize(far.xyz / far.w - o);
+  // Studio sky: lighter towards the horizon, deep below it.
+  let h = dir.y;
+  var c = mix(vec3f(0.16, 0.17, 0.215), vec3f(0.07, 0.075, 0.1), smoothstep(0.0, 0.8, h));
+  c = mix(c, vec3f(0.06, 0.064, 0.08), smoothstep(0.0, -0.4, h));
+  var out: FOut;
+  out.depth = 1.0;
+  let radius = cam.params.w;
+  // Grid lines need derivatives in uniform control flow: compute them for every pixel.
+  let t = (cam.params.z - o.y) / select(dir.y, -1e-4, abs(dir.y) < 1e-4);
+  let p = o + dir * t;
+  let minor = grid_line(p.xz, 0.1, 1.0) * 0.35;
+  let major = grid_line(p.xz, 1.0, 1.6);
+  if (radius > 0.0 && t > 0.0) {
+    let r = length(p.xz - cam.eye.xz);
+    let fade = exp(-r / radius);
+    c = mix(c, vec3f(0.11, 0.115, 0.14), 0.9 * fade);
+    c = c + vec3f(0.6, 0.65, 0.75) * max(minor, major) * fade * 0.55;
+    let clip = cam.proj * cam.view * vec4f(p, 1.0);
+    out.depth = clamp(clip.z / clip.w, 0.0, 1.0);
+  }
+  out.color = vec4f(c, 1.0);
+  return out;
 }
 `;
 
@@ -303,6 +356,38 @@ function arrowMesh(seg = 18) {
   return { vertices: new Float32Array(v), indices: new Uint32Array(idx) };
 }
 
+/** Column-major 4×4 helpers for the backdrop's inverse view-projection. */
+function mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++)
+    for (let r = 0; r < 4; r++) {
+      let s = 0;
+      for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      o[c * 4 + r] = s;
+    }
+  return o;
+}
+
+function invert(m) {
+  const [a00, a01, a02, a03, a10, a11, a12, a13, a20, a21, a22, a23, a30, a31, a32, a33] = m;
+  const b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10, b02 = a00 * a13 - a03 * a10;
+  const b03 = a01 * a12 - a02 * a11, b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12;
+  const b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30, b08 = a20 * a33 - a23 * a30;
+  const b09 = a21 * a32 - a22 * a31, b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
+  const det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+  const i = det ? 1 / det : 0;
+  return new Float32Array([
+    (a11 * b11 - a12 * b10 + a13 * b09) * i, (a02 * b10 - a01 * b11 - a03 * b09) * i,
+    (a31 * b05 - a32 * b04 + a33 * b03) * i, (a22 * b04 - a21 * b05 - a23 * b03) * i,
+    (a12 * b08 - a10 * b11 - a13 * b07) * i, (a00 * b11 - a02 * b08 + a03 * b07) * i,
+    (a32 * b02 - a30 * b05 - a33 * b01) * i, (a20 * b05 - a22 * b02 + a23 * b01) * i,
+    (a10 * b10 - a11 * b08 + a13 * b06) * i, (a01 * b08 - a00 * b10 - a03 * b06) * i,
+    (a30 * b04 - a31 * b02 + a33 * b00) * i, (a21 * b02 - a20 * b04 - a23 * b00) * i,
+    (a11 * b07 - a10 * b09 - a12 * b06) * i, (a00 * b09 - a01 * b07 + a02 * b06) * i,
+    (a31 * b01 - a30 * b03 - a32 * b00) * i, (a20 * b03 - a21 * b01 + a22 * b00) * i,
+  ]);
+}
+
 export class Renderer {
   static async create(canvas) {
     if (!navigator.gpu) throw new Error('WebGPU is not available in this browser (try Chrome or Edge 113+).');
@@ -327,6 +412,8 @@ export class Renderer {
     this.showVoxels = false;
     this.voxelSize = 0.02;
     this.arrow = null;
+    this.floorY = 0;
+    this.gridRadius = 0;
 
     this.camBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.instBuf = this.#storage(16 * 4 * 16);
@@ -416,6 +503,15 @@ export class Renderer {
       depthStencil: depth(false, 'always'),
     });
 
+    const backdrop = d.createShaderModule({ code: BACKDROP_WGSL });
+    this.backdropPipe = d.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: backdrop, entryPoint: 'vs' },
+      fragment: { module: backdrop, entryPoint: 'fs', targets: [{ format: this.format }] },
+      primitive: { topology: 'triangle-list' },
+      depthStencil: depth(true, 'always'),
+    });
+
     const shadow = d.createShaderModule({ code: SHADOW_WGSL });
     this.shadowPipe = d.createRenderPipeline({
       layout: 'auto',
@@ -446,6 +542,7 @@ export class Renderer {
         { binding: 3, resource: { buffer: this.boneBuf } },
       ],
     });
+    this.backdropBG = this.#bind(this.backdropPipe, null);
     this.ballBG = this.#bind(this.ballPipe, this.instBuf);
     this.boxBG = this.#bind(this.boxPipe, this.instBuf);
     this.ballDepthBG = this.#bind(this.ballDepthPipe, this.instBuf);
@@ -503,6 +600,12 @@ export class Renderer {
     this.boxBuf = this.#storage(padded.byteLength);
     this.device.queue.writeBuffer(this.boxBuf, 0, padded);
     this.#rebindAll();
+  }
+
+  /** Floor grid at height `y` (world, +Y up), fading out over `radius` metres; radius 0 hides it. */
+  setFloor(y, radius) {
+    this.floorY = y;
+    this.gridRadius = radius;
   }
 
   /** Gravity arrow: base point, direction (unit), length, radius. */
@@ -564,7 +667,8 @@ export class Renderer {
     u.set(proj, 16);
     u.set([w, h, fy, fy], 32);
     u.set([...camera.eye, 1], 36);
-    u.set([1.5 * this.voxelSize, this.showVoxels ? 0.28 : 0, 0, 0], 40);
+    u.set([1.5 * this.voxelSize, this.showVoxels ? 0.28 : 0, this.floorY, this.gridRadius], 40);
+    u.set(invert(mul(proj, view)), 44);
     this.device.queue.writeBuffer(this.camBuf, 0, u);
 
     const enc = this.device.createCommandEncoder();
@@ -584,6 +688,9 @@ export class Renderer {
     };
     // A: proxy depth + lit meshes, occluded by the real scene.
     pass = begin(true, this.depthTex, true);
+    pass.setPipeline(this.backdropPipe);
+    pass.setBindGroup(0, this.backdropBG);
+    pass.draw(3);
     if (this.boxCount) drawMesh(this.proxyPipe, this.proxyBG, this.meshes.box, this.boxCount);
     if (this.instanceCount) {
       drawMesh(this.ballPipe, this.ballBG, this.meshes.sphere, this.instanceCount);

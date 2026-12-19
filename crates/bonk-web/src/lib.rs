@@ -696,6 +696,8 @@ impl Scanner {
         depth: &[f32],
         confidence: &[u8],
         rgb: &[u8],
+        color_width: u32,
+        color_height: u32,
         timestamp: f64,
     ) -> Result<u32, JsError> {
         if intrinsics.len() != 4 || pose.len() != 16 {
@@ -718,6 +720,12 @@ impl Scanner {
             depth: depth.to_vec(),
             confidence: (!confidence.is_empty()).then(|| confidence.to_vec()),
             rgb: rgb.to_vec(),
+            color_width: if color_width == 0 { width } else { color_width },
+            color_height: if color_height == 0 {
+                height
+            } else {
+                color_height
+            },
             timestamp,
         };
         let used = self.map.integrate(&frame).map_err(|e| JsError::new(&e))?;
@@ -737,6 +745,23 @@ impl Scanner {
 
     pub fn surfel_count(&self) -> usize {
         self.map.len()
+    }
+
+    /// Scan quality for the HUD: `{frames, surfels, areaM2, goodPct, quality, detailMm, hint}`.
+    pub fn quality_json(&self) -> String {
+        serde_json::to_string(&self.map.quality()).unwrap_or_default()
+    }
+
+    /// Coverage tiles for the AR overlay: `[tile_size, x,y,z, nx,ny,nz, q, …]`.
+    pub fn coverage(&self, tile: f32, max_tiles: usize) -> Vec<f32> {
+        let (size, mut tiles) = self.map.coverage(tile, max_tiles);
+        tiles.insert(0, size);
+        tiles
+    }
+
+    /// Preview splats coloured by quality (red → amber → green).
+    pub fn preview_quality_buffer(&self) -> Vec<u32> {
+        pack_splats(&self.map.to_quality_splats(), &[])
     }
 
     /// Current surfels, packed like `Playground::splat_buffer` (for a live preview).
@@ -825,6 +850,7 @@ impl CaptureReader {
                 "width": f.width, "height": f.height,
                 "intrinsics": [f.intrinsics.fx, f.intrinsics.fy, f.intrinsics.cx, f.intrinsics.cy],
                 "pose": f.pose, "timestamp": f.timestamp, "hasConfidence": f.confidence.is_some(),
+                "colorWidth": f.color_width, "colorHeight": f.color_height,
             })
             .to_string()
         })

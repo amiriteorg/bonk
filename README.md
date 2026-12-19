@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/brand/bonk-3d.png" width="120" alt="Bonk: a shiba getting bonked by a mallet">
 
 # Bonk
 
@@ -26,8 +26,12 @@ its own origin, so a scan you open there can't be sent anywhere.
 1. **Scan.** Bonk Scan for iPhone/iPad (`apps/ios`) records ARKit LiDAR
    depth, colour and pose. The phone fuses it into a twin in seconds, with
    gravity from the IMU.
+   - While you scan you see what you have: quality tiles (red → amber →
+     green) painted onto the room in the camera view, a live 3D
+     picture-in-picture that follows the phone, a % good / detail (mm) / area
+     readout and a hint ("Move closer for more detail").
    - On the web, **Replay phone scan** streams a recorded capture through
-     the exact same fusion path.
+     the exact same fusion path, with the same quality readout.
 2. **Understand.**
    - Support planes (floor, desk) are found.
    - Everything resting on them becomes an object, with a convex hull for
@@ -50,13 +54,15 @@ Each line is backed by the test or benchmark named. Anything not listed is
 in [docs/GAPS.md](docs/GAPS.md).
 
 **Scanning**
-- **RGB-D fusion.** 48 synthetic LiDAR frames fuse to 134k surfels at
-  2.6 ms per frame.
-  - The twin registers 100% with ground truth.
+- **RGB-D fusion.** 48 noisy synthetic LiDAR frames (512×384 colour) fuse
+  to 185k surfels (6 / 12 / 24 mm by range) at ~12 ms per frame.
+  - Noise along the surface normal is snapped back onto the surface, so the
+    floor stays one surfel thick (σ < 6 mm) under realistic LiDAR noise.
+  - The twin registers with ground truth.
   - Desk and floor heights match the ground-truth bake within 1 cm.
   - Tests: `fuse::tests`, `bench pipeline`.
-- **The iOS app builds and runs in the simulator.**
-  - Capture, AR and Vision have **not** run on a phone yet.
+- **The iOS app is installed on an iPhone 18 Pro Max** (wireless, `devicectl`).
+  - Real-LiDAR scan quality is **not** measured yet: all numbers here are synthetic.
   - Details: `apps/ios/README.md`.
 
 **Understanding**

@@ -79,17 +79,19 @@ headroom**. It is unverified on a mid-range discrete GPU.
 
 ## Scan → twin → robots (native)
 
-`bonk bench pipeline` uses a synthetic 48-frame LiDAR walk-around (256×192, iPhone-like intrinsics) of the messy room:
+`bonk bench pipeline` uses a synthetic 48-frame LiDAR walk-around of the messy room: 256×192 depth with realistic range noise (σ ≈ 4 mm + 0.4 % of range), 512×384 colour, iPhone-like intrinsics:
 
 | stage | result |
 |---|---|
-| RGB-D fusion | 127 ms total, **2.6 ms per frame** → 134k surfels |
-| Voxel bake (2 cm) | 491 ms (includes SPZ quantisation of the surfels) |
-| Segmentation + materials | 39 ms → 9 objects (2 cloth socks, ball, shoe, keyboard, books, mug, monitor ×2) |
+| RGB-D fusion (6 / 12 / 24 mm surfels by range, one bilinear depth sample per colour pixel) | 554 ms total, **11.5 ms per frame** → 185k surfels |
+| Voxel bake (2 cm) | 504 ms (includes SPZ quantisation of the surfels) |
+| Segmentation + materials | 82 ms → 8 objects (2 cloth socks, ball, shoe, keyboard, books, mug, monitor) |
 | Physics world (static field minus objects, hulls, cloth) | 5 ms |
-| 10 s with rover (lidar wander) + arm + drone (setpoint), 9 objects, 2 cloths | 1.50 s wall time → **6.7× real time**; reading all 3 robots' sensors costs 2.15 ms |
+| 10 s with rover (lidar wander) + arm + drone (setpoint), 8 objects, 2 cloths | 2.39 s wall time → **4.2× real time**; reading all 3 robots' sensors costs 1.83 ms |
 
 Browser (Chrome 148, M5 Pro): the messy room with rover, arm and a user-coded drone ran at 60 fps with 6 ms of physics per frame.
+
+Fusion got ~4× slower than the earlier noise-free, 1×-colour, 1 cm version (2.6 ms/frame) because it now takes 4× the samples. That density is what averages LiDAR noise out of thin surfaces: sampling once per depth pixel instead (`FuseParams { stride: 0 }`) is no faster in practice and leaves the floor ~7 mm thick, which breaks segmentation. Bonk Scan sends ≤ 5 frames/s, so the budget per frame is 200 ms.
 
 Drone flight (tests `drone_*`): a 0.3 m square at 0.6 m altitude is tracked within **5 cm** by:
 - the 120 Hz autopilot;

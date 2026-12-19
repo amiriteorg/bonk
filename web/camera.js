@@ -43,12 +43,15 @@ export class OrbitCamera {
     this.version = 0;
   }
 
-  frame(min, max) {
-    this.target = [(min[0] + max[0]) / 2, min[1] + (max[1] - min[1]) * 0.45, (min[2] + max[2]) / 2];
+  /** Frame a box so it fits the view — in portrait (phones) too, where the width is the limit. */
+  frame(min, max, aspect = 16 / 10) {
+    this.target = [(min[0] + max[0]) / 2, min[1] + (max[1] - min[1]) * 0.4, (min[2] + max[2]) / 2];
     const r = Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) / 2;
-    this.distance = Math.max(0.3, r * 1.55);
+    const tanY = Math.tan(this.fovy / 2);
+    const tan = Math.min(tanY, tanY * aspect);
+    this.distance = Math.max(0.3, (r * 0.78) / tan);
     this.yaw = 0.35;
-    this.pitch = 0.55;
+    this.pitch = 0.62;
     this.version++;
   }
 

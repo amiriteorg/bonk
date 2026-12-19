@@ -7,7 +7,7 @@ use bonk_scene::{Scene, fixture};
 fn room_capture() -> Vec<u8> {
     let f = fixture::desk(fixture::DeskOptions::cluttered());
     let truth = Scene::from_source(f.splats_source, f.gravity).unwrap();
-    fixture::scan(&truth.splats, 48).write().unwrap()
+    fixture::scan(&truth.splats, 48, 1.0).write().unwrap()
 }
 
 #[test]

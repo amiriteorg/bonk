@@ -91,8 +91,8 @@ enum Cmd {
         capture: PathBuf,
         #[arg(short, long)]
         out: PathBuf,
-        /// Surfel size in metres.
-        #[arg(long, default_value_t = 0.01)]
+        /// Finest surfel size in metres (near-range; 2× and 4× further away).
+        #[arg(long, default_value_t = 0.006)]
         cell: f32,
         #[arg(long, default_value_t = 0.02)]
         voxel_size: f32,
@@ -395,7 +395,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             });
             let truth =
                 Scene::from_source(f.splats_source, f.gravity).map_err(|e| e.to_string())?;
-            let cap = fixture::scan(&truth.splats, frames);
+            let cap = fixture::scan(&truth.splats, frames, 1.0);
             write(&out, &cap.write()?)?;
             eprintln!(
                 "wrote {} ({} synthetic LiDAR frames)",

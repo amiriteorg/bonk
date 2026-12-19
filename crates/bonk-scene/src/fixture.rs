@@ -597,10 +597,12 @@ pub fn desk(opts: DeskOptions) -> DeskFixture {
 }
 
 /// Render a synthetic LiDAR-like RGB-D frame of `splats` (world frame) from a
-/// camera at `eye` looking at `target`. Each splat is treated as a small flat
-/// disk (radius 2σ in its tangent plane) and every pixel ray is intersected
-/// exactly with those disks, so planar surfaces get exact depth at any angle.
-/// Used to test fusion without a phone.
+/// camera at `eye` looking at `target`: depth at `width × height`, colour at
+/// `color_scale ×` that (phones send 2×). Each splat is a small flat disk
+/// (radius 2σ in its tangent plane) and every pixel ray is intersected exactly
+/// with those disks, so planar surfaces get exact depth at any angle.
+/// `noise` scales LiDAR-like depth noise (σ = noise · (4 mm + 0.4 % of range)).
+#[allow(clippy::too_many_arguments)]
 pub fn render_rgbd(
     splats: &SplatCloud,
     eye: Vec3,
@@ -608,15 +610,62 @@ pub fn render_rgbd(
     width: u32,
     height: u32,
     k: crate::capture::Intrinsics,
+    color_scale: u32,
+    noise: f32,
+    seed: u32,
 ) -> crate::capture::Frame {
-    use crate::math::{dot, length, quat_to_mat3, sub};
-    let back = normalize(sub(eye, target));
+    let back = normalize(crate::math::sub(eye, target));
     let right = normalize(cross([0.0, 1.0, 0.0], back));
     let up = cross(back, right);
     let pose = [
         right[0], right[1], right[2], 0.0, up[0], up[1], up[2], 0.0, back[0], back[1], back[2],
         0.0, eye[0], eye[1], eye[2], 1.0,
     ];
+    let (mut depth, _) = raster(splats, eye, [right, up, back], width, height, k);
+    let s = color_scale.max(1);
+    let kc = crate::capture::Intrinsics {
+        fx: k.fx * s as f32,
+        fy: k.fy * s as f32,
+        cx: k.cx * s as f32,
+        cy: k.cy * s as f32,
+    };
+    let (_, rgb) = raster(splats, eye, [right, up, back], width * s, height * s, kc);
+    if noise > 0.0 {
+        let mut st = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+        let mut uni = || {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((st >> 8) as f32 + 0.5) / (1u32 << 24) as f32
+        };
+        for d in depth.iter_mut().filter(|d| **d > 0.0) {
+            let g = (-2.0 * uni().ln()).sqrt() * (std::f32::consts::TAU * uni()).cos();
+            *d += g * noise * (0.004 + 0.004 * *d);
+        }
+    }
+    crate::capture::Frame {
+        width,
+        height,
+        intrinsics: k,
+        pose,
+        depth,
+        confidence: None,
+        rgb,
+        color_width: width * s,
+        color_height: height * s,
+        timestamp: 0.0,
+    }
+}
+
+/// Exact ray–disk rasterisation of splats: (depth along −z, RGB8).
+fn raster(
+    splats: &SplatCloud,
+    eye: Vec3,
+    basis: [Vec3; 3],
+    width: u32,
+    height: u32,
+    k: crate::capture::Intrinsics,
+) -> (Vec<f32>, Vec<u8>) {
+    use crate::math::{dot, length, quat_to_mat3, sub};
+    let [right, up, back] = basis;
     let to_cam = |p: Vec3| {
         let d = sub(p, eye);
         [dot(d, right), dot(d, up), dot(d, back)]
@@ -669,21 +718,22 @@ pub fn render_rgbd(
             }
         }
     }
-    crate::capture::Frame {
-        width,
-        height,
-        intrinsics: k,
-        pose,
-        depth,
-        confidence: None,
-        rgb,
-        timestamp: 0.0,
-    }
+    (depth, rgb)
 }
 
-/// A synthetic LiDAR walk-around of `splats` (world frame): `n` frames at
-/// 256×192 with iPhone-like intrinsics, sweeping an arc in front of the desk.
-pub fn scan(splats: &SplatCloud, n: usize) -> crate::capture::Capture {
+/// A synthetic LiDAR walk-around of `splats` (world frame): `n` frames, depth
+/// 256×192 with iPhone-like intrinsics and colour at 2× (like Bonk Scan),
+/// sweeping an arc in front of the desk. `noise`: see [`render_rgbd`].
+pub fn scan(splats: &SplatCloud, n: usize, noise: f32) -> crate::capture::Capture {
+    scan_with(splats, n, noise, 2)
+}
+
+pub fn scan_with(
+    splats: &SplatCloud,
+    n: usize,
+    noise: f32,
+    color_scale: u32,
+) -> crate::capture::Capture {
     let k = crate::capture::Intrinsics {
         fx: 212.0,
         fy: 212.0,
@@ -707,7 +757,17 @@ pub fn scan(splats: &SplatCloud, n: usize) -> crate::capture::Capture {
         } else {
             [0.25 * a.sin(), 0.6, -0.5]
         };
-        let mut f = render_rgbd(splats, eye, target, 256, 192, k);
+        let mut f = render_rgbd(
+            splats,
+            eye,
+            target,
+            256,
+            192,
+            k,
+            color_scale,
+            noise,
+            i as u32,
+        );
         f.timestamp = i as f64 * 0.2;
         cap.frames.push(f);
     }

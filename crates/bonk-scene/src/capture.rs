@@ -40,8 +40,11 @@ pub struct Frame {
     pub depth: Vec<f32>,
     /// Per-pixel confidence 0 (low) … 2 (high), ARKit convention. Optional.
     pub confidence: Option<Vec<u8>>,
-    /// RGB8, row-major, same resolution as depth.
+    /// RGB8, row-major, at `color_width × color_height` (same field of view
+    /// as the depth map; phones send 2× the depth resolution).
     pub rgb: Vec<u8>,
+    pub color_width: u32,
+    pub color_height: u32,
     pub timestamp: f64,
 }
 
@@ -57,11 +60,13 @@ impl Frame {
                 self.depth.len()
             ));
         }
-        if self.rgb.len() != n * 3 {
+        let cn = self.color_width as usize * self.color_height as usize;
+        if cn == 0 || self.rgb.len() != cn * 3 {
             return Err(format!(
-                "rgb has {} bytes, expected {}",
+                "rgb has {} bytes, expected {}×{}×3",
                 self.rgb.len(),
-                n * 3
+                self.color_width,
+                self.color_height
             ));
         }
         if self.confidence.as_ref().is_some_and(|c| c.len() != n) {
@@ -107,6 +112,11 @@ pub struct FrameMeta {
     pub pose: Vec<f32>,
     pub timestamp: f64,
     pub has_confidence: bool,
+    /// Colour resolution (0 in older captures = same as depth).
+    #[serde(default)]
+    pub color_width: u32,
+    #[serde(default)]
+    pub color_height: u32,
     pub offset: u64,
     pub length: u64,
 }
@@ -173,6 +183,8 @@ impl Capture {
                 pose: f.pose.to_vec(),
                 timestamp: f.timestamp,
                 has_confidence: f.confidence.is_some(),
+                color_width: f.color_width,
+                color_height: f.color_height,
                 offset: payload.len() as u64,
                 length: bytes.len() as u64,
             });
@@ -216,7 +228,13 @@ impl Capture {
                 .read_to_end(&mut raw)
                 .map_err(|e| e.to_string())?;
             let n = fm.width as usize * fm.height as usize;
-            let need = n * 2 + if fm.has_confidence { n } else { 0 } + n * 3;
+            let (cw, ch) = if fm.color_width == 0 {
+                (fm.width, fm.height)
+            } else {
+                (fm.color_width, fm.color_height)
+            };
+            let cn = cw as usize * ch as usize;
+            let need = n * 2 + if fm.has_confidence { n } else { 0 } + cn * 3;
             if raw.len() != need || fm.pose.len() != 16 {
                 return Err(format!("frame {i} is malformed"));
             }
@@ -241,6 +259,8 @@ impl Capture {
                 depth,
                 confidence,
                 rgb: raw[o..].to_vec(),
+                color_width: cw,
+                color_height: ch,
                 timestamp: fm.timestamp,
             });
         }

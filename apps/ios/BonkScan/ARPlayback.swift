@@ -14,7 +14,7 @@ final class ARPlayback {
     private var shapes: [ShapeKey?] = []
     private var colours: [ColourKey?] = []
     private var meshes: [ShapeKey: MeshResource] = [:]
-    private var materials: [ColourKey: SimpleMaterial] = [:]
+    private var materials: [ColourKey: PhysicallyBasedMaterial] = [:]
 
     private struct ShapeKey: Hashable {
         let kind: Int
@@ -84,11 +84,20 @@ final class ARPlayback {
         return mesh
     }
 
-    private func material(_ key: ColourKey) -> SimpleMaterial {
+    /// Physically based, so ARKit's environment probes (environmentTexturing = .automatic) light and
+    /// reflect the room on the bodies. Bright neutral greys are drawn as polished steel.
+    private func material(_ key: ColourKey) -> PhysicallyBasedMaterial {
         if let cached = materials[key] { return cached }
         let c = SIMD4<Float>(key.rgba) / 255
-        let colour = UIColor(red: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: CGFloat(c.w))
-        let material = SimpleMaterial(color: colour, roughness: 0.5, isMetallic: false)
+        let rgb = SIMD3(c.x, c.y, c.z)
+        let steel = rgb.min() > 0.6 && rgb.max() - rgb.min() < 0.08
+        var material = PhysicallyBasedMaterial()
+        material.baseColor = .init(tint: UIColor(red: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1))
+        material.roughness = .init(floatLiteral: steel ? 0.25 : 0.55)
+        material.metallic = .init(floatLiteral: steel ? 0.8 : 0)
+        if c.w < 0.999 {
+            material.blending = .transparent(opacity: .init(floatLiteral: c.w))
+        }
         materials[key] = material
         return material
     }

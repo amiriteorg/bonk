@@ -15,6 +15,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     var onClassify: ([ClassifyItem]) -> Void = { _ in }
     /// Flat instance array from `{type:"ar"}`, 16 floats per body.
     var onARInstances: ([Float]) -> Void = { _ in }
+    /// `{type:"coverage"}`: tile side (m), the raw tile array (7 numbers per tile) and the quality stats.
+    var onCoverage: (_ tile: Float, _ tiles: CoverageTiles?, _ stats: ScanQuality?) -> Void = { _, _, _ in }
 
     private let schemeHandler: BonkSchemeHandler
     private var lastURL: URL?
@@ -58,7 +60,16 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         call("labels(\(String(decoding: data, as: UTF8.self)))")
     }
 
+    /// "pip" while the web view is the small live-preview card, "full" when it fills the screen.
+    func setLayout(_ layout: String) { call("setLayout(\"\(layout)\")") }
+
     func arStart() { call("arStart()") }
+
+    /// Rover drive input from the AR joystick, both in -1...1 (forward = up, turn > 0 = right).
+    func arDrive(forward: Float, turn: Float) {
+        func clean(_ x: Float) -> Float { x.isFinite ? min(1, max(-1, x)) : 0 }
+        call("arDrive(\(clean(forward)), \(clean(turn)))")
+    }
     func arStop() { call("arStop()") }
 
     func arThrow(origin: SIMD3<Float>, direction: SIMD3<Float>) {
@@ -106,6 +117,12 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             // ~60 Hz, up to ~500 bodies x 16 numbers. NSNumber -> Float is the only conversion.
             guard let numbers = body["instances"] as? [NSNumber] else { return }
             onARInstances(numbers.map(\.floatValue))
+        case "coverage":
+            // ≤ 1 Hz, up to ~40k tiles x 7 numbers. The array is converted off the main thread.
+            let tile = (body["tile"] as? NSNumber)?.floatValue ?? 0.03
+            let tiles = (body["tiles"] as? NSArray).map(CoverageTiles.init)
+            let stats = (body["stats"] as? [String: Any]).map(ScanQuality.init)
+            onCoverage(tile, tiles, stats)
         default: break
         }
     }
@@ -117,6 +134,37 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         store.removeAll()
         onError("The playground crashed (likely out of memory) and was reloaded.")
         if let lastURL { webView.load(URLRequest(url: lastURL)) }
+    }
+}
+
+/// `stats` of a `{type:"coverage"}` message: how good the scan is so far.
+struct ScanQuality: Equatable, Sendable {
+    var surfels = 0
+    var areaM2 = 0.0
+    /// Share of the scanned surface at good quality, 0–100.
+    var goodPct = 0.0
+    /// Typical surface detail (sample spacing) in millimetres.
+    var detailMm = 0.0
+    var frames = 0
+    /// Overall scan quality, 0–1.
+    var quality = 0.0
+    /// What to do next, e.g. "Move closer for more detail".
+    var hint = ""
+
+    init() {}
+
+    init(_ d: [String: Any]) {
+        func num(_ key: String) -> Double {
+            guard let v = (d[key] as? NSNumber)?.doubleValue, v.isFinite else { return 0 }
+            return v
+        }
+        surfels = Int(num("surfels"))
+        areaM2 = num("areaM2")
+        goodPct = num("goodPct")
+        detailMm = num("detailMm")
+        frames = Int(num("frames"))
+        quality = min(1, max(0, num("quality")))
+        hint = (d["hint"] as? String) ?? ""
     }
 }
 

@@ -430,8 +430,24 @@ pub fn voxelize(splats: &SplatCloud, p: &VoxelizeParams) -> VoxelGrid {
             }
         }
     }
+    // Adaptive solidity: a voxel needs at least 20 % of the evidence of a
+    // typical surface voxel (75th percentile, capped at 1.5). Dense noisy
+    // scans otherwise grow a second layer from the tail of the depth noise;
+    // sparse or pristine data keeps the configured floor.
+    let mut seen: Vec<f32> = mass
+        .iter()
+        .copied()
+        .filter(|&m| m >= p.density_threshold)
+        .collect();
+    let threshold = if seen.is_empty() {
+        p.density_threshold
+    } else {
+        let k = seen.len() * 3 / 4;
+        let (_, p75, _) = seen.select_nth_unstable_by(k, f32::total_cmp);
+        p.density_threshold.max((0.2 * *p75).min(1.5))
+    };
     for (idx, &m) in mass.iter().enumerate() {
-        if m >= p.density_threshold {
+        if m >= threshold {
             grid.bits[idx / 64] |= 1 << (idx % 64);
         }
     }
@@ -491,25 +507,60 @@ fn vertical_phase(splats: &SplatCloud, keep: &[usize], vs: f32) -> f32 {
     // Splat footprints extend ±1.5σ along the normal (≈ 2 mm for scanned
     // surfaces) and import quantisation moves centres by ~0.2 mm, so keep the
     // boundary ≥ 4 mm above a surface or a floor can straddle it and double.
-    const JITTER: f32 = 0.004;
+    // Noisy scans (LiDAR) spread a flat surface over several mm: add 2.5×
+    // the measured vertical noise of horizontal surfaces.
     let heights = plane_coords(splats, keep, 1);
     if heights.is_empty() {
         return 0.0;
     }
-    (0..16)
-        .map(|k| k as f32 * vs / 16.0)
+    // A surface must clear the boundary above by 4 mm + 1.5σ and the one
+    // below by 2 mm + 1.5σ, or its noise spills into a second layer. Among
+    // phases that keep surfaces clear, prefer the lowest collision top.
+    let sigma = vertical_noise(&heights);
+    let (up, down) = (0.004 + 1.5 * sigma, 0.002 + 1.5 * sigma);
+    (0..32)
+        .map(|k| k as f32 * vs / 32.0)
         .map(|phase| {
             let err: f32 = heights
                 .iter()
                 .map(|&h| {
-                    let top = phase + ((h + JITTER - phase) / vs).ceil() * vs;
-                    top - h
+                    let above = phase + ((h - phase) / vs).ceil() * vs;
+                    let below = above - vs;
+                    let straddles = above - h < up || h - below < down;
+                    let top = if above - h < up { above + vs } else { above };
+                    (top - h) + if straddles { 2.0 * vs } else { 0.0 }
                 })
                 .sum();
             (phase, err)
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map_or(0.0, |(phase, _)| phase)
+}
+
+/// Robust spread (σ, metres) of horizontal-surface heights around their own
+/// surfaces: cluster sorted heights at 15 mm gaps, take each big cluster's
+/// deviations from its median, and return 1.4826 × the pooled MAD.
+fn vertical_noise(heights: &[f32]) -> f32 {
+    let mut h = heights.to_vec();
+    h.sort_by(f32::total_cmp);
+    let mut devs = Vec::new();
+    let mut start = 0;
+    for i in 1..=h.len() {
+        if i == h.len() || h[i] - h[i - 1] > 0.015 {
+            let c = &h[start..i];
+            if c.len() >= 50 {
+                let med = c[c.len() / 2];
+                devs.extend(c.iter().map(|x| (x - med).abs()));
+            }
+            start = i;
+        }
+    }
+    if devs.is_empty() {
+        return 0.0;
+    }
+    let k = devs.len() / 2;
+    let (_, mad, _) = devs.select_nth_unstable_by(k, f32::total_cmp);
+    1.4826 * *mad
 }
 
 /// PlayCanvas `splat-transform` `.voxel.json` metadata (the fields we use).

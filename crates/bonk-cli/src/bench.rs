@@ -253,7 +253,7 @@ pub fn run(which: Which) -> Result<(), String> {
 pub fn pipeline() -> Result<(), String> {
     let f = fixture::desk(fixture::DeskOptions::cluttered());
     let truth = Scene::from_source(f.splats_source, f.gravity).map_err(|e| e.to_string())?;
-    let cap = fixture::scan(&truth.splats, 48);
+    let cap = fixture::scan(&truth.splats, 48, 1.0);
     let t = Instant::now();
     let mut map = bonk_scene::fuse::SurfelMap::new(Default::default());
     for fr in &cap.frames {
