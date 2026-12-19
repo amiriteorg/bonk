@@ -135,6 +135,7 @@ impl Playground {
             for f in cap.frames.iter().skip(cap.settled_start()) {
                 map.integrate(f).map_err(err)?;
             }
+            map.flush();
             let scene = scene_from_scan(map.to_splats(), cap.gravity, 0.02)?;
             pg.views = cap
                 .frames
@@ -804,7 +805,9 @@ impl Scanner {
     }
 
     /// Turn the scan into a playable twin (gravity from the device IMU).
-    pub fn finish(&self, voxel_size: f32) -> Result<Playground, JsError> {
+    pub fn finish(&mut self, voxel_size: f32) -> Result<Playground, JsError> {
+        // The last few frames wait in the drift-alignment delay.
+        self.map.flush();
         let gravity = GravityFrame::new(
             [0.0, -1.0, 0.0],
             bonk_scene::GravitySource::Imu {

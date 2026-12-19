@@ -259,6 +259,7 @@ pub fn pipeline() -> Result<(), String> {
     for fr in &cap.frames {
         map.integrate(fr)?;
     }
+    map.flush();
     let fuse_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
     let splats = map.to_splats();

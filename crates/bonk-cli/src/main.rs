@@ -363,6 +363,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             for f in cap.frames.iter().skip(first) {
                 map.integrate(f)?;
             }
+            map.flush();
             let st = map.stats();
             let map_frames = st.frames.saturating_sub(st.held);
             eprintln!(

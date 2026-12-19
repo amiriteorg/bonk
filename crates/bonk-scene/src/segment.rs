@@ -601,6 +601,7 @@ mod tests {
         for fr in &cap.frames {
             map.integrate(fr).unwrap();
         }
+        map.flush();
         let mut s = Scene::from_source(map.to_splats(), cap.gravity).unwrap();
         s.bake_voxels(VoxelizeParams::default()).unwrap();
         s.segment_objects(&SegmentParams::default()).unwrap();

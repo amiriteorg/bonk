@@ -46,6 +46,7 @@ fn load_scene(name: &str, segment: bool) -> Result<Scene, String> {
             for fr in &cap.frames {
                 map.integrate(fr)?;
             }
+            map.flush();
             let mut s =
                 Scene::from_source(map.to_splats(), cap.gravity).map_err(|e| e.to_string())?;
             s.bake_voxels(VoxelizeParams::default())

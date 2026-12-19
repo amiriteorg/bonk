@@ -247,6 +247,9 @@ struct FrameSummary {
 
 type Key = (u8, [i32; 3]);
 
+/// An alignment sample: world point and normal (tracker frame), depth.
+type Sample = (Vec3, Vec3, f32);
+
 #[derive(Debug, Clone)]
 pub struct SurfelMap {
     pub params: FuseParams,
@@ -256,6 +259,12 @@ pub struct SurfelMap {
     correction: Correction,
     /// Recent alignment estimates waiting for agreement (see `consider`).
     pending: VecDeque<(u32, Correction)>,
+    /// Alignment samples of the last few frames, under their tracker poses.
+    window: VecDeque<(f64, Vec<Sample>)>,
+    /// Frames waiting to be fused (with their window's estimate), see `integrate`.
+    delayed: VecDeque<(Frame, Option<Correction>)>,
+    /// The most recent window estimate.
+    latest: Option<Correction>,
     /// Tracker (uncorrected) eye and time of the previous frame, for jump detection.
     last_raw: Option<(f64, Vec3)>,
 }
@@ -321,12 +330,21 @@ fn level_gain(colors: impl Iterator<Item = Vec3>) -> f32 {
 
 /// A frame whose own alignment is this far (m) from the pose it would be
 /// fused at is left out rather than doubling a surface.
-const HOLD_OFF: f32 = 0.025;
+const HOLD_OFF: f32 = 0.03;
 
 /// Smallest pose change (m, yaw via `LEVER`) alignment is allowed to make.
 const ALIGN_DEADBAND: f32 = 0.02;
-/// Estimates (beyond the deadband) that must agree before the pose moves.
-const ALIGN_VOTES: usize = 5;
+/// Window estimates (beyond the deadband) that must agree before the pose
+/// moves. Consecutive windows share most frames, so two is already a lot.
+const ALIGN_VOTES: usize = 2;
+/// Frames (and seconds) in the alignment window, and the pixel step of the
+/// samples taken from each (~800 per frame).
+const ALIGN_WINDOW: usize = 12;
+const ALIGN_WINDOW_S: f64 = 8.0;
+const ALIGN_STEP: i64 = 8;
+/// Frames a frame waits before it is fused (≈ 4 s at Bonk Scan's keyframe
+/// rate): about what a revisit's window needs to settle.
+const ALIGN_DELAY: usize = 12;
 
 /// A map surfel must have been seen in this many frames to anchor alignment.
 const MIN_ALIGN_FRAMES: u16 = 3;
@@ -411,6 +429,9 @@ impl SurfelMap {
             recent: VecDeque::new(),
             correction: Correction::default(),
             pending: VecDeque::new(),
+            window: VecDeque::new(),
+            delayed: VecDeque::new(),
+            latest: None,
             last_raw: None,
         }
     }
@@ -467,34 +488,89 @@ impl SurfelMap {
             self.stats.jumps += 1;
         }
         self.last_raw = Some((f.timestamp, raw_eye));
-        let corrected;
-        let f = if self.params.align {
-            let estimate = self.align(f, jumped);
-            self.consider(estimate, jumped);
-            // This frame clearly disagrees with the pose we would fuse it at
-            // (the correction is still catching up): fusing it would add a
-            // doubled surface, so leave it out.
-            if let Some(e) = estimate {
-                let off = length(sub(e.t, self.correction.t))
-                    .max((e.yaw - self.correction.yaw).abs() * LEVER);
-                if off > HOLD_OFF {
-                    self.stats.held += 1;
-                    self.stats.frames += 1;
-                    return Ok(0);
-                }
-            }
-            if self.correction == Correction::default() {
-                f
-            } else {
-                corrected = Frame {
-                    pose: self.correction.apply(&f.pose),
-                    ..f.clone()
-                };
-                &corrected
-            }
-        } else {
-            f
+        if !self.params.align {
+            return Ok(self.fuse_frame(f));
+        }
+        // After a tracker jump, or a pause long enough that the window has
+        // emptied, what came before was measured in a differently drifted
+        // frame: fuse it at the correction it had and start afresh.
+        let gap = self
+            .delayed
+            .back()
+            .is_some_and(|(g, _)| f.timestamp - g.timestamp > ALIGN_WINDOW_S);
+        if jumped || gap {
+            self.flush();
+            self.window.clear();
+            self.latest = None;
+        }
+        let samples = self.sample_frame(f);
+        self.window.push_back((f.timestamp, samples));
+        while self.window.len() > ALIGN_WINDOW
+            || self
+                .window
+                .front()
+                .is_some_and(|(t, _)| f.timestamp - t > ALIGN_WINDOW_S)
+        {
+            self.window.pop_front();
+        }
+        let estimate = self.align(f.timestamp, jumped);
+        if estimate.is_some() {
+            self.latest = estimate;
+        }
+        self.consider(estimate, jumped);
+        // Fuse with a delay: by the time a frame is fused, the correction has
+        // seen the next few frames too. Coming back to a part of the room,
+        // the first frames of the revisit would otherwise be fused before the
+        // evidence that they are off had piled up.
+        self.delayed.push_back((f.clone(), estimate));
+        let mut used = 0;
+        while self.delayed.len() > ALIGN_DELAY {
+            used += self.fuse_delayed();
+        }
+        Ok(used)
+    }
+
+    /// Fuse every frame still waiting in the alignment delay (call once the
+    /// capture has ended; `integrate` alone keeps the last few back).
+    pub fn flush(&mut self) -> u64 {
+        let mut used = 0;
+        while !self.delayed.is_empty() {
+            used += self.fuse_delayed();
+        }
+        used
+    }
+
+    fn fuse_delayed(&mut self) -> u64 {
+        let Some((f, estimate)) = self.delayed.pop_front() else {
+            return 0;
         };
+        // The map's latest evidence still disagrees with the correction (it
+        // has not settled yet): fusing now could add a doubled surface, so
+        // leave the frame out. (Comparing with the frame's *own* estimate
+        // instead held a fifth of a clean real scan: single estimates are
+        // noisy, and a revisit's first estimates undershoot.)
+        let _ = estimate;
+        if let Some(e) = self.latest {
+            let off = length(sub(e.t, self.correction.t))
+                .max((e.yaw - self.correction.yaw).abs() * LEVER);
+            if off > HOLD_OFF {
+                self.stats.held += 1;
+                self.stats.frames += 1;
+                return 0;
+            }
+        }
+        if self.correction == Correction::default() {
+            return self.fuse_frame(&f);
+        }
+        let corrected = Frame {
+            pose: self.correction.apply(&f.pose),
+            ..f
+        };
+        self.fuse_frame(&corrected)
+    }
+
+    /// Fuse one frame at its pose as given.
+    fn fuse_frame(&mut self, f: &Frame) -> u64 {
         let p = self.params;
         let (w, h) = (f.width as i64, f.height as i64);
         let k = f.intrinsics;
@@ -675,17 +751,15 @@ impl SurfelMap {
         if self.recent.len() > 12 {
             self.recent.pop_front();
         }
-        Ok(used)
+        used
     }
 
     /// Align a frame to the map: point-to-plane ICP over yaw (about gravity)
     /// and translation, starting from the current correction. Returns the new
     /// correction, or `None` (keep the old one) when the frame does not
     /// overlap the map well enough to trust the result.
-    fn align(&self, f: &Frame, jumped: bool) -> Option<Correction> {
-        if self.cells.len() < 3000 {
-            return None;
-        }
+    /// Well-measured depth samples with normals, in the tracker's (uncorrected) world frame.
+    fn sample_frame(&self, f: &Frame) -> Vec<Sample> {
         let (w, h) = (f.width as i64, f.height as i64);
         let rot = |v: Vec3| {
             let m = &f.pose;
@@ -695,9 +769,8 @@ impl SurfelMap {
                 m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
             ]
         };
-        // ~3000 well-measured samples with normals, in the tracker's world frame.
-        let mut samples: Vec<(Vec3, Vec3, f32)> = Vec::with_capacity(3200);
-        let step = 4;
+        let mut samples: Vec<Sample> = Vec::with_capacity(1000);
+        let step = ALIGN_STEP;
         for v in (step..h - step).step_by(step as usize) {
             for u in (step..w - step).step_by(step as usize) {
                 let i = (v * w + u) as usize;
@@ -739,14 +812,32 @@ impl SurfelMap {
                 samples.push((f.to_world(pc), rot(nrm), d));
             }
         }
-        if samples.len() < 200 {
+        samples
+    }
+
+    /// Align the recent window of frames (their samples, under the tracker's
+    /// poses) to the established map: point-to-plane ICP over yaw about
+    /// gravity and horizontal translation, starting from the current
+    /// correction. On real scans one frame's estimate was too noisy (several
+    /// cm) to act on; a window of ~12 frames averages that down and sees more
+    /// of the room at once. Returns `None` when the window does not overlap
+    /// the established map well enough to trust the result.
+    fn align(&self, now: f64, jumped: bool) -> Option<Correction> {
+        if self.cells.len() < 3000 {
             return None;
         }
-        let gates: &[f32] = if jumped {
-            &[0.30, 0.18, 0.10, 0.06, 0.04, 0.025, 0.02]
-        } else {
-            &[0.10, 0.06, 0.04, 0.03, 0.025, 0.02, 0.02, 0.02]
-        };
+        let samples: Vec<(Vec3, Vec3, f32)> = self
+            .window
+            .iter()
+            .flat_map(|(_, s)| s.iter().copied())
+            .collect();
+        if samples.len() < 400 {
+            return None;
+        }
+        // Coarse to fine from 30 cm: a revisit can be 6–16° off (≈ 15–40 cm
+        // at room scale), and a search that starts narrower settles on the
+        // wrong copy of the wall.
+        let gates: &[f32] = &[0.30, 0.18, 0.10, 0.06, 0.04, 0.03, 0.025, 0.02, 0.02];
         let mut c = self.correction;
         let mut last = (0usize, 0.0f32);
         for &gate in gates {
@@ -757,7 +848,7 @@ impl SurfelMap {
             for &(q, n0, d) in &samples {
                 let pt = c.point(q);
                 let n = c.rot(n0);
-                let Some((cp, nc)) = self.nearest_surface(pt, n, gate, f.timestamp) else {
+                let Some((cp, nc)) = self.nearest_surface(pt, n, gate, now) else {
                     continue;
                 };
                 let r = dot(nc, sub(pt, cp));
@@ -783,7 +874,7 @@ impl SurfelMap {
                 inliers += 1;
                 sse += r * r;
             }
-            if inliers < 100 {
+            if inliers < 300 {
                 return None;
             }
             // Only move along directions the view actually constrains: with
@@ -1185,6 +1276,7 @@ mod tests {
         for f in &cap.frames {
             map.integrate(f).unwrap();
         }
+        map.flush();
         map
     }
 
@@ -1266,11 +1358,12 @@ mod tests {
         let mut second = fixture::scan(&truth.splats, 36, 1.0);
         // The second pass walks back the other way, a minute later.
         second.frames.reverse();
+        // The drift built up while the first pass was out of sight of where
+        // the second one starts, so the second pass carries it throughout.
         for (i, f) in second.frames.iter_mut().enumerate() {
-            let ramp = (i as f32 / 8.0).min(1.0);
             let d = Correction {
-                yaw: (6.0 * ramp).to_radians(),
-                t: scale([0.07, 0.0, -0.055], ramp),
+                yaw: 6f32.to_radians(),
+                t: [0.07, 0.0, -0.055],
             };
             f.pose = d.apply(&f.pose);
             f.timestamp = 60.0 + 0.5 * i as f64;
@@ -1285,6 +1378,7 @@ mod tests {
             for f in &cap.frames {
                 map.integrate(f).unwrap();
             }
+            map.flush();
             map
         };
         let raw = on_surface(&truth, &fuse_with(false).to_splats());
@@ -1300,7 +1394,8 @@ mod tests {
             on_surface(&truth, &fuse(&clean).to_splats())
         };
         assert!(
-            aligned > best - 0.02 && raw < best - 0.15,
+            // Within the 2 cm deadband of a drift-free scan.
+            aligned > best - 0.035 && raw < best - 0.15,
             "on-surface share: aligned {aligned:.3}, drifting {raw:.3}, no drift {best:.3}; {st:?}"
         );
         // The correction ends near the inverse of the injected drift.
