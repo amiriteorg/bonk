@@ -447,6 +447,16 @@ pub fn segment_with(
         });
     }
 
+    // 5. Pieces of one thing come back together: candidates on the same
+    // support whose voxels touch merge, as long as the result still fits in
+    // `max_extent`. On real scans v15 returned 3.8 objects per thing found
+    // (a vacuum in up to 25), from stacks cut apart at heights and gaps.
+    let (mut objects, remap) = merge_touching(objects, vs, p.max_extent);
+    let object_of_comp: HashMap<usize, usize> = object_of_comp
+        .into_iter()
+        .map(|(c, o)| (c, remap[o]))
+        .collect();
+
     // Splats: those inside an object's voxels, plus those just above the
     // support surface in the plane layer under the object's columns.
     let mut columns: HashMap<(i32, i32), usize> = HashMap::new();
@@ -494,6 +504,83 @@ pub fn segment_with(
 }
 
 /// Splat lies flat (thin axis vertical).
+/// Merge objects on the same support whose voxels touch (26-neighbours),
+/// largest first, while the merged bounds stay within `max_extent`. Returns
+/// the merged objects and old index → new index.
+fn merge_touching(objects: Vec<Segment>, vs: f32, max_extent: f32) -> (Vec<Segment>, Vec<usize>) {
+    let n = objects.len();
+    let mut owner: HashMap<[i32; 3], usize> = HashMap::new();
+    for (i, o) in objects.iter().enumerate() {
+        for k in &o.voxels {
+            owner.insert(*k, i);
+        }
+    }
+    let span = |o: &Segment| {
+        let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+        for k in &o.voxels {
+            for a in 0..3 {
+                lo[a] = lo[a].min(k[a]);
+                hi[a] = hi[a].max(k[a]);
+            }
+        }
+        (lo, hi)
+    };
+    let mut boxes: Vec<([i32; 3], [i32; 3])> = objects.iter().map(span).collect();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    // Touching pairs, biggest objects first so small pieces join big bodies.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(objects[i].voxels.len()));
+    for &i in &order {
+        for k in &objects[i].voxels {
+            for d in N26 {
+                let Some(&j) = owner.get(&add(*k, d)) else {
+                    continue;
+                };
+                if j == i || objects[j].support != objects[i].support {
+                    continue;
+                }
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri == rj {
+                    continue;
+                }
+                let (a, b) = (boxes[ri], boxes[rj]);
+                let lo = [0, 1, 2].map(|q| a.0[q].min(b.0[q]));
+                let hi = [0, 1, 2].map(|q| a.1[q].max(b.1[q]));
+                if (0..3).all(|q| (hi[q] - lo[q] + 1) as f32 * vs <= max_extent) {
+                    parent[rj] = ri;
+                    boxes[ri] = (lo, hi);
+                }
+            }
+        }
+    }
+    let mut root_to_new: HashMap<usize, usize> = HashMap::new();
+    let mut merged: Vec<Segment> = Vec::new();
+    let mut remap = vec![0; n];
+    for (i, o) in objects.into_iter().enumerate() {
+        let r = find(&mut parent, i);
+        let idx = *root_to_new.entry(r).or_insert_with(|| {
+            merged.push(Segment {
+                voxels: Vec::new(),
+                splats: Vec::new(),
+                bounds: Aabb::EMPTY,
+                support: o.support,
+                guess: Guess::Object,
+            });
+            merged.len() - 1
+        });
+        merged[idx].voxels.extend(o.voxels);
+        remap[i] = idx;
+    }
+    (merged, remap)
+}
+
 /// Union planes into surfaces: within 8 cm in height, footprints touching.
 fn surfaces(planes: &[SupportPlane], plane_of: &HashMap<[i32; 3], usize>) -> Vec<usize> {
     let mut parent: Vec<usize> = (0..planes.len()).collect();
