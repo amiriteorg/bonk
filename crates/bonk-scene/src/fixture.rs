@@ -616,6 +616,17 @@ pub fn desk(opts: DeskOptions) -> DeskFixture {
             &|_, _, _| [0.12, 0.25, 0.18],
         );
         clutter_objects.push(measured(&g, start_10, 10, "backpack"));
+        let start_11 = g.cloud.len();
+        // A duffel bag pushed against a desk leg: on real scans things
+        // touching furniture joined it, and were lost with it.
+        g.boxy(
+            [0.665, 0.0, -0.62],
+            [0.90, 0.24, -0.40],
+            0.01,
+            true,
+            &|_, _, _| [0.15, 0.15, 0.32],
+        );
+        clutter_objects.push(measured(&g, start_11, 11, "duffel"));
     }
 
     let objects = vec![

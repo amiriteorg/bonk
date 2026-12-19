@@ -250,6 +250,7 @@ pub fn segment_with(
     let mut comp_of: HashMap<[i32; 3], usize> = HashMap::new();
     let mut comps: Vec<Vec<[i32; 3]>> = Vec::new();
     let mut keys: Vec<[i32; 3]> = occupied.iter().copied().filter(|k| free(k)).collect();
+    let _ = &mut comp_of;
     keys.sort_unstable();
     for seed in keys {
         if comp_of.contains_key(&seed) {
@@ -272,7 +273,44 @@ pub fn segment_with(
         comps.push(members);
     }
 
-    // 3. Keep components that rest on a plane and support nothing.
+    // 3. On real scans the room stays one component even without its walls
+    // (furniture, a sloped ceiling, cables tie it together: 121k–167k voxels,
+    // 3–4 m across) and every loose thing joined to it was lost with it. So a
+    // component too big to be an object, or one holding a plane up, is split
+    // into the short stacks standing on a plane (see `stacks`); each group of
+    // neighbouring stacks is a candidate of its own.
+    let mut candidates: Vec<Vec<[i32; 3]>> = Vec::new();
+    for members in &comps {
+        let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+        for k in members {
+            for a in 0..3 {
+                lo[a] = lo[a].min(k[a]);
+                hi[a] = hi[a].max(k[a]);
+            }
+        }
+        let extent = (0..3)
+            .map(|a| (hi[a] - lo[a] + 1) as f32 * vs)
+            .fold(0.0, f32::max);
+        let tall = (hi[1] - lo[1] + 1) as f32 * vs > 0.25;
+        let gap = if tall { (0.16 / vs).ceil() as i32 } else { 3 };
+        let holds_plane = members
+            .iter()
+            .any(|&k| (1..=gap).any(|dy| plane_of.contains_key(&add(k, [0, dy, 0]))));
+        if extent > p.max_extent || holds_plane {
+            candidates.extend(stacks(members, &plane_of, vs));
+        } else {
+            candidates.push(members.clone());
+        }
+    }
+    let mut comp_of: HashMap<[i32; 3], usize> = HashMap::new();
+    for (ci, members) in candidates.iter().enumerate() {
+        for k in members {
+            comp_of.insert(*k, ci);
+        }
+    }
+    let comps = candidates;
+
+    // 4. Keep candidates that rest on a plane and support nothing.
     let mut objects = Vec::new();
     let mut object_of_comp: HashMap<usize, usize> = HashMap::new();
     for (ci, members) in comps.iter().enumerate() {
@@ -392,6 +430,92 @@ pub fn segment_with(
 }
 
 /// Splat lies flat (thin axis vertical).
+/// A column's short stack: the plane it stands on, and its voxels.
+type Stack = (usize, Vec<[i32; 3]>);
+
+/// Split a component too big to be an object into the short stacks of it
+/// that stand on a support plane: per column, the run of voxels rising
+/// from the plane layer (gaps of one voxel bridged). A run that climbs
+/// into another plane (a desk leg, a bed's body) or above 1 m (a wall, a
+/// wardrobe) is furniture; one only a voxel high is floor noise or a cable.
+/// The rest, grouped with their 8-neighbour columns on the same plane, are
+/// candidates: a backpack, a duffel, a clothes pile, wherever they touch.
+fn stacks(
+    members: &[[i32; 3]],
+    plane_of: &HashMap<[i32; 3], usize>,
+    vs: f32,
+) -> Vec<Vec<[i32; 3]>> {
+    let mine: HashSet<[i32; 3]> = members.iter().copied().collect();
+    let mut cols: HashMap<(i32, i32), Vec<i32>> = HashMap::new();
+    for k in members {
+        cols.entry((k[0], k[2])).or_default().push(k[1]);
+    }
+    let tall = (1.0 / vs).ceil() as i32;
+    // (column) -> (plane, voxels of its short stack)
+    let mut runs: HashMap<(i32, i32), Stack> = HashMap::new();
+    for (&(x, z), ys) in &cols {
+        let mut ys = ys.clone();
+        ys.sort_unstable();
+        // The plane this column stands on: the nearest plane voxel at or
+        // just below the lowest member voxel.
+        let y0 = ys[0];
+        let Some((pid, base)) = (0..=2).find_map(|d| {
+            let k = [x, y0 - d, z];
+            plane_of.get(&k).map(|&pid| (pid, y0 - d))
+        }) else {
+            continue;
+        };
+        // Climb, bridging single-voxel gaps.
+        let mut top = y0;
+        let mut run = vec![[x, y0, z]];
+        let mut into_plane = false;
+        loop {
+            let next = (1..=2)
+                .map(|d| top + d)
+                .find(|y| mine.contains(&[x, *y, z]));
+            let Some(y) = next else {
+                into_plane = (1..=3).any(|d| plane_of.contains_key(&[x, top + d, z]));
+                break;
+            };
+            top = y;
+            run.push([x, y, z]);
+            if top - base > tall {
+                break;
+            }
+        }
+        if into_plane || top - base > tall || top - base < 2 {
+            continue;
+        }
+        runs.insert((x, z), (pid, run));
+    }
+    // Group neighbouring columns standing on the same plane.
+    let mut seen: HashSet<(i32, i32)> = HashSet::new();
+    let mut out = Vec::new();
+    let mut keys: Vec<(i32, i32)> = runs.keys().copied().collect();
+    keys.sort_unstable();
+    for seed in keys {
+        if !seen.insert(seed) {
+            continue;
+        }
+        let pid = runs[&seed].0;
+        let mut group = Vec::new();
+        let mut q = VecDeque::from([seed]);
+        while let Some((x, z)) = q.pop_front() {
+            group.extend(runs[&(x, z)].1.iter().copied());
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    let n = (x + dx, z + dz);
+                    if runs.get(&n).is_some_and(|r| r.0 == pid) && seen.insert(n) {
+                        q.push_back(n);
+                    }
+                }
+            }
+        }
+        out.push(group);
+    }
+    out
+}
+
 /// Voxels on big vertical surfaces: splats whose thin axis is horizontal,
 /// binned by facing (3°) and offset (3 cm); a plane counts when it covers
 /// ≥ 0.5 m² and spans ≥ 0.7 m of height (walls, wardrobe and door fronts —
@@ -716,18 +840,20 @@ mod tests {
         s.bake_voxels(VoxelizeParams::default()).unwrap();
         let grid = &s.voxels.as_ref().unwrap().grid;
         let seg = segment(&s.splats, grid, &SegmentParams::default());
-        let backpack = f.objects.iter().find(|o| o.label == "backpack").unwrap();
-        let hits = seg
-            .objects
-            .iter()
-            .filter(|g| iou(&g.bounds, &backpack.bounds) > 0.4)
-            .count();
-        assert_eq!(
-            hits,
-            1,
-            "backpack: {:?}",
-            seg.objects.iter().map(|o| o.bounds).collect::<Vec<_>>()
-        );
+        for label in ["backpack", "duffel"] {
+            let thing = f.objects.iter().find(|o| o.label == label).unwrap();
+            let hits = seg
+                .objects
+                .iter()
+                .filter(|g| iou(&g.bounds, &thing.bounds) > 0.4)
+                .count();
+            assert_eq!(
+                hits,
+                1,
+                "{label}: {:?}",
+                seg.objects.iter().map(|o| o.bounds).collect::<Vec<_>>()
+            );
+        }
         let lump = [-1.03, 0.48, 0.90];
         assert!(
             !seg.objects
