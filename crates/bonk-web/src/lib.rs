@@ -962,6 +962,27 @@ impl Sharpener {
         Ok(bonk_scene::capture::CaptureManifest::PREFIX + len)
     }
 
+    /// The surfel size a phone can afford for a capture of `frames` keyframes
+    /// (0 = too long to sharpen here). Measured with the streamed pass: a
+    /// 4.8-minute, 1,037-frame scan peaked at 933 MB of WebAssembly memory at
+    /// 6 mm and 678 MB at 8 mm; an 8-minute one needed 1.96 GB at 6 mm.
+    /// WebAssembly memory never shrinks, and the phone's web view also holds
+    /// the live twin and the GPU buffers.
+    pub fn cell_for(frames: usize) -> f32 {
+        match frames {
+            0..=500 => 0.006,
+            501..=1100 => 0.008,
+            _ => 0.0,
+        }
+    }
+
+    /// Keyframes in a capture, from its head.
+    pub fn frame_count(head: &[u8]) -> Result<usize, JsError> {
+        let (m, _) =
+            bonk_scene::capture::CaptureManifest::read(head).map_err(|e| JsError::new(&e))?;
+        Ok(m.frames.len())
+    }
+
     /// `head`: the capture's first `head_len` bytes. `cell`: final surfel
     /// size (0.006 = full detail). `piece_cell`: the coarser cell the
     /// alignment pieces are fused at, to save memory.

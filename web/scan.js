@@ -28,8 +28,9 @@ const CELL = 0.006;
  */
 const LIVE_CELL = 0.008;
 /**
- * After Finish, the phone rebuilds the twin from its raw capture at full
- * detail (CELL) with drift correction, streaming the file frame by frame.
+ * After Finish, the phone rebuilds the twin from its raw capture with drift
+ * correction, streaming the file frame by frame, at the finest cell it can
+ * afford for the scan's length (Sharpener.cell_for: 6 mm, 8 mm, or none).
  * The alignment pieces are fused at PIECE_CELL: they are only targets for
  * matching pieces to each other, and at full detail they alone would hold
  * hundreds of MB.
@@ -287,7 +288,14 @@ async function sharpen(ctx, name, live) {
         await new Promise((r) => setTimeout(r, 500));
       }
     }
-    sh = new Sharpener(await get(0, Sharpener.head_len(prefix)), CELL, PIECE_CELL);
+    const head = await get(0, Sharpener.head_len(prefix));
+    const frames = Sharpener.frame_count(head);
+    const cell = Sharpener.cell_for(frames);
+    if (!cell) {
+      post({ type: 'sharpen', state: 'skipped', message: `Long scan (${frames} frames): full detail is for the Mac (bonk fuse)` });
+      return;
+    }
+    sh = new Sharpener(head, cell, PIECE_CELL);
     try {
       localStorage.setItem(SHARPEN_MARK, name);
     } catch {
@@ -303,7 +311,7 @@ async function sharpen(ctx, name, live) {
       if (pct !== shown) {
         shown = pct;
         post({ type: 'sharpen', state: 'running', progress: sh.progress() });
-        ctx.hint(`Sharpening to full detail… <b>${pct}%</b> — play on meanwhile`);
+        ctx.hint(`Sharpening to ${cell * 1000} mm detail… <b>${pct}%</b> — play on meanwhile`);
       }
       // Leave the page room to draw: a short breather every ~50 ms of work.
       if (performance.now() - rest > 50) {
