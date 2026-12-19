@@ -58,6 +58,10 @@ pub struct SupportPlane {
     /// surfels carry the side they were seen from, and nothing rests on these.
     #[serde(default)]
     pub faces_down: bool,
+    /// A bed: big (≥ 1.5 m²) and 25–80 cm above the floor. Duvet folds on it
+    /// are part of it; only things with sides rest on it.
+    #[serde(default)]
+    pub soft: bool,
 }
 
 /// What the geometry suggests an object is. A real classifier or the user
@@ -209,6 +213,7 @@ pub fn segment_with(
                 height: grid.center_of([0, y, 0])[1] + 0.5 * vs,
                 area: region.len() as f32 * vs * vs,
                 faces_down: false,
+                soft: false,
             });
         }
     }
@@ -231,6 +236,18 @@ pub fn segment_with(
             pl.height = (*s / *n as f64) as f32;
             // Unsigned splats (trained 3DGS) average to ~0 and stay supports.
             pl.faces_down = *ny / (*n as f64) < -0.5;
+        }
+    }
+    // The floor: the biggest upward plane; a bed: a big one 25–80 cm above it.
+    let floor_h = planes
+        .iter()
+        .filter(|p| !p.faces_down)
+        .max_by(|a, b| a.area.total_cmp(&b.area))
+        .map(|p| p.height);
+    if let Some(fh) = floor_h {
+        for pl in &mut planes {
+            let above = pl.height - fh;
+            pl.soft = !pl.faces_down && pl.area >= 1.5 && (0.25..0.8).contains(&above);
         }
     }
 
@@ -373,6 +390,20 @@ pub fn segment_with(
         if planes[support].faces_down {
             continue;
         }
+        // A body that is both tall and broad is furniture (a nightstand, a
+        // chair's base), even when its top was not seen well enough to be a
+        // plane. A backpack or a speaker is either lower or narrower.
+        let footprint: HashSet<(i32, i32)> = members.iter().map(|k| (k[0], k[2])).collect();
+        let height = (hi[1] - lo[1] + 1) as f32 * vs;
+        if height > 0.45 && footprint.len() as f32 * vs * vs > 0.15 {
+            continue;
+        }
+        // A post: tall and slender (a desk or chair leg the scan saw only part
+        // of). A bottle or a lamp is under 5× as tall as it is wide.
+        let wide = ((hi[0] - lo[0]).max(hi[2] - lo[2]) + 1) as f32 * vs;
+        if height > 0.25 && height > 5.0 * wide {
+            continue;
+        }
         object_of_comp.insert(ci, objects.len());
         objects.push(Segment {
             voxels: members.clone(),
@@ -446,6 +477,44 @@ fn stacks(
     vs: f32,
 ) -> Vec<Vec<[i32; 3]>> {
     let mine: HashSet<[i32; 3]> = members.iter().copied().collect();
+    // Plane layers by column, to find the support under a column whose own
+    // floor was never seen (under a backpack, a clothes pile: on real scans
+    // only their rims were found, as 1–8 cm slices).
+    let mut plane_cols: HashMap<(i32, i32), Vec<(i32, usize)>> = HashMap::new();
+    for (k, &pid) in plane_of {
+        plane_cols
+            .entry((k[0], k[2]))
+            .or_default()
+            .push((k[1], pid));
+    }
+    let reach = (0.4 / vs).ceil() as i32;
+    let rise = (0.35 / vs).ceil() as i32;
+    let support_for = |x: i32, z: i32, y0: i32| -> Option<(usize, i32)> {
+        for r in 0..=reach {
+            let mut best: Option<(i32, usize)> = None;
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    if dx.abs() != r && dz.abs() != r {
+                        continue;
+                    }
+                    for &(layer, pid) in plane_cols.get(&(x + dx, z + dz)).into_iter().flatten() {
+                        if layer <= y0 && y0 - layer <= rise && best.is_none_or(|b| layer > b.0) {
+                            best = Some((layer, pid));
+                        }
+                    }
+                }
+            }
+            if let Some((layer, pid)) = best {
+                return Some((pid, layer));
+            }
+        }
+        None
+    };
+    // A plane up to 24 cm above a run means the run holds it up (a desk leg
+    // with a hole in it, or one stopping short of the top it carries).
+    let under_plane = |x: i32, z: i32, top: i32| {
+        (1..=(0.24 / vs).ceil() as i32).any(|d| plane_of.contains_key(&[x, top + d, z]))
+    };
     let mut cols: HashMap<(i32, i32), Vec<i32>> = HashMap::new();
     for k in members {
         cols.entry((k[0], k[2])).or_default().push(k[1]);
@@ -456,13 +525,10 @@ fn stacks(
     for (&(x, z), ys) in &cols {
         let mut ys = ys.clone();
         ys.sort_unstable();
-        // The plane this column stands on: the nearest plane voxel at or
-        // just below the lowest member voxel.
+        // The plane this column stands on: right under it, or the level of
+        // the nearest visible plane around it.
         let y0 = ys[0];
-        let Some((pid, base)) = (0..=2).find_map(|d| {
-            let k = [x, y0 - d, z];
-            plane_of.get(&k).map(|&pid| (pid, y0 - d))
-        }) else {
+        let Some((pid, base)) = support_for(x, z, y0) else {
             continue;
         };
         // Climb, bridging single-voxel gaps.
@@ -474,7 +540,7 @@ fn stacks(
                 .map(|d| top + d)
                 .find(|y| mine.contains(&[x, *y, z]));
             let Some(y) = next else {
-                into_plane = (1..=3).any(|d| plane_of.contains_key(&[x, top + d, z]));
+                into_plane = under_plane(x, z, top);
                 break;
             };
             top = y;
@@ -587,11 +653,16 @@ fn vertical_structure(splats: &SplatCloud, grid: &VoxelGrid) -> HashSet<[i32; 3]
 /// low, and its edges melt into the surface instead of standing up from it.
 /// A box, a backpack or a shoe has sides; a sock is too low to ask.
 fn soft_lump(o: &Segment, planes: &[SupportPlane], splats: &SplatCloud, vs: f32) -> bool {
+    // Only on a bed. On the floor this removed rigid flat things (a power
+    // strip, a speaker) and found few real lumps.
+    if !planes[o.support].soft {
+        return false;
+    }
     let size = o.bounds.size();
     let wide = size[0].max(size[2]);
     let base = planes[o.support].height;
     let peak = o.bounds.max[1] - base;
-    if !(0.03..0.3).contains(&peak) || wide < 0.2 {
+    if !(0.02..0.4).contains(&peak) || wide < 0.08 {
         return false;
     }
     let mut tops: HashMap<(i32, i32), f32> = HashMap::new();
@@ -610,11 +681,11 @@ fn soft_lump(o: &Segment, planes: &[SupportPlane], splats: &SplatCloud, vs: f32)
         })
         .map(|(_, &t)| t - base)
         .collect();
-    if edge.len() < 6 {
+    if edge.len() < 4 {
         return false;
     }
     edge.sort_by(f32::total_cmp);
-    edge[edge.len() / 2] < 0.3 * peak
+    edge[edge.len() / 2] < 0.5 * peak
 }
 
 /// A splat's thin axis (unit; its sign is the side it was seen from, for
@@ -854,7 +925,7 @@ mod tests {
                 seg.objects.iter().map(|o| o.bounds).collect::<Vec<_>>()
             );
         }
-        let lump = [-1.03, 0.48, 0.90];
+        let lump = [-0.83, 0.48, 1.30];
         assert!(
             !seg.objects
                 .iter()

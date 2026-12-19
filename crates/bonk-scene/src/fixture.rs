@@ -598,14 +598,14 @@ pub fn desk(opts: DeskOptions) -> DeskFixture {
         // A bed in the corner: its top is a support plane, like a desk.
         let linen = [0.86, 0.85, 0.82];
         g.boxy(
-            [-1.28, 0.0, 0.55],
-            [-0.78, 0.45, 1.25],
+            [-1.28, 0.0, 0.65],
+            [-0.38, 0.45, 2.55],
             0.012,
             true,
             &|_, _, _| linen,
         );
         // A duvet lump on it: part of the bed, not a thing to pick up.
-        g.bump([-1.03, 0.45, 0.90], 0.07, 0.08, 0.01, [0.80, 0.80, 0.84]);
+        g.bump([-0.83, 0.45, 1.30], 0.07, 0.08, 0.01, [0.80, 0.80, 0.84]);
         let start_10 = g.cloud.len();
         // A backpack leaning on the back wall, on the floor.
         g.boxy(
