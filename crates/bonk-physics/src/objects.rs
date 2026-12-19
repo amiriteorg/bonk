@@ -91,11 +91,19 @@ impl PhysicsScene {
     pub fn from_scene(scene: &Scene) -> Result<(PhysicsScene, ObjectReport), String> {
         let field = scene.voxels.as_ref().ok_or("scene has no voxel field")?;
         let mut statics = field.grid.clone();
-        // Only objects that own voxels can leave the static field cleanly.
+        let ids = match &scene.object_ids {
+            Some(ids) => ids.clone(),
+            None => vec![0; scene.splats.len()],
+        };
+        let mut has_splats = std::collections::HashSet::new();
+        has_splats.extend(ids.iter().copied());
+        // Only objects that own voxels can leave the static field cleanly,
+        // and only those with splats to show it (a look pruned to the
+        // measured geometry can leave a sliver with none).
         let candidates: Vec<&bonk_scene::object::SceneObject> = scene
             .objects
             .iter()
-            .filter(|o| o.movable && !o.voxels.is_empty())
+            .filter(|o| o.movable && !o.voxels.is_empty() && has_splats.contains(&o.id))
             .collect();
         for o in &candidates {
             for &k in &o.voxels {
@@ -140,10 +148,6 @@ impl PhysicsScene {
         let mut report = ObjectReport {
             held,
             ..Default::default()
-        };
-        let ids = match &scene.object_ids {
-            Some(ids) => ids.clone(),
-            None => vec![0; scene.splats.len()],
         };
         world.splat_bones = vec![0; scene.splats.len()];
         for o in candidates

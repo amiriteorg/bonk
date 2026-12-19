@@ -20,6 +20,10 @@ pub struct Thresholds {
     pub max_sigma: f32,
     pub min_coverage_strict: f32,
     pub min_coverage_near: f32,
+    /// The splats are a look laid over measured geometry (trained on photos):
+    /// they sit on its surfaces, a little off the voxel centres, so the
+    /// alignment search scores on lying within a voxel, not inside one.
+    pub overlay: bool,
 }
 
 impl Default for Thresholds {
@@ -29,6 +33,7 @@ impl Default for Thresholds {
             max_sigma: 0.05,
             min_coverage_strict: 0.80,
             min_coverage_near: 0.95,
+            overlay: false,
         }
     }
 }
@@ -79,13 +84,17 @@ pub fn check_geometry(splats: &SplatCloud, grid: &VoxelGrid, t: &Thresholds) -> 
         (strict as f32 / n, near as f32 / n)
     };
     let (cs, cn) = coverage([0.0; 3]);
+    // Splats voxelised into this field (or imported with it) should sit
+    // inside it; a look laid over measured geometry sits on its surfaces, a
+    // little off the voxel centres, and is judged on lying near them.
+    let score = |c: (f32, f32)| if t.overlay { c.1 } else { c.0 };
     let mut best = [0i32; 3];
     for axis in 0..3 {
-        let mut best_cov = cs;
+        let mut best_cov = score((cs, cn));
         for shift in (-SEARCH..=SEARCH).filter(|&s| s != 0) {
             let mut off = [0.0; 3];
             off[axis] = shift as f32 * grid.voxel_size;
-            let (c, _) = coverage(off);
+            let c = score(coverage(off));
             if c > best_cov + ALIGN_MARGIN {
                 best_cov = c;
                 best[axis] = shift;
@@ -136,6 +145,7 @@ pub fn check(scene: &Scene, t: &Thresholds) -> Result<Report, crate::SceneError>
         _ => {
             lenient = Thresholds {
                 min_coverage_strict: 0.0,
+                overlay: matches!(v.provenance, crate::VoxelProvenance::Scan { .. }),
                 ..*t
             };
             &lenient

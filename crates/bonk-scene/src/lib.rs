@@ -256,6 +256,26 @@ impl Scene {
             .voxels
             .as_ref()
             .ok_or_else(|| SceneError::Format("bake voxels before replacing the look".into()))?;
+        // First: does the look sit where the scan is? Judged before pruning,
+        // which would otherwise keep whatever happens to land on geometry (a
+        // floor shifted sideways is still on the floor). Floaters lower every
+        // shift's score alike, so they do not fool the search.
+        let fit = registration::check_geometry(
+            &splats,
+            &v.grid,
+            &registration::Thresholds {
+                min_coverage_strict: 0.0,
+                min_coverage_near: 0.0,
+                overlay: true,
+                ..Default::default()
+            },
+        );
+        if fit.best_offset_voxels != [0, 0, 0] {
+            return Err(SceneError::Registration(format!(
+                "the new look is offset from the scan by {:?} voxels: wrong frame or a different capture?",
+                fit.best_offset_voxels
+            )));
+        }
         let splats = splats.retain(|i| {
             v.grid.any_within(v.grid.key_of(splats.positions[i]), 1)
                 && splats.max_sigma(i) <= MAX_LOOK_SIGMA

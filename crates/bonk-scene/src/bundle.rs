@@ -292,13 +292,15 @@ mod tests {
     #[test]
     fn a_trained_look_loses_its_floaters_and_still_loads() {
         let mut s = desk();
-        // A "trained" look: the scan's splats nudged off their voxels by up
-        // to 1.5 cm (Gaussians sit on surfaces, not inside voxels), plus a
+        // A "trained" look: the scan's splats all 1.5 cm up off their voxels
+        // (Gaussians sit on the visible surface, not inside voxels; on a real
+        // scan that made the alignment search call it a 2 cm drift), plus a
         // tenth as many floaters out in the air.
         let mut look = s.splats.clone();
-        for (i, p) in look.positions.iter_mut().enumerate() {
-            p[1] += 0.015 * ((i % 3) as f32 - 1.0);
+        for p in &mut look.positions {
+            p[1] += 0.015;
         }
+        let mut drifted = s.clone();
         let n = look.len();
         let floaters = look.retain(|i| i % 10 == 0);
         let mut far = floaters.clone();
@@ -322,6 +324,13 @@ mod tests {
             back.voxels.unwrap().provenance,
             crate::VoxelProvenance::Scan { .. }
         ));
+        // A look that really is off (6 cm) is still refused.
+        let mut off = drifted.splats.clone();
+        for p in &mut off.positions {
+            p[0] += 0.06;
+        }
+        let e = drifted.replace_look(off, "off.ply").unwrap_err();
+        assert!(e.to_string().contains("offset"), "{e}");
     }
 
     #[test]
