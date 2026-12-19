@@ -110,6 +110,53 @@ impl PhysicsScene {
                 statics.set(k, false);
             }
         }
+        // Room voxels inside an object's hull are the object's: segmentation
+        // can leave part of a thing in the room (a real scan's kitchen roll
+        // kept 129 of its voxels static inside its own shape). Left there, the
+        // overlap pushed the body down through a table top 2–4 voxels thick.
+        let vs = field.grid.voxel_size;
+        let mut absorbed: HashMap<[i32; 3], usize> = HashMap::new();
+        let mut voxels_of: Vec<Vec<[i32; 3]>> = Vec::with_capacity(candidates.len());
+        for (i, o) in candidates.iter().enumerate() {
+            let mut all = o.voxels.clone();
+            let corners: Vec<Vector> =
+                o.voxels
+                    .iter()
+                    .flat_map(|&k| {
+                        let c = field.grid.center_of(k);
+                        (0..8).map(move |b| {
+                            v([0, 1, 2]
+                                .map(|j| c[j] + if (b >> j) & 1 == 0 { -0.5 } else { 0.5 } * vs))
+                        })
+                    })
+                    .collect();
+            if let Some(hull) = SharedShape::convex_hull(&corners) {
+                let lo = o
+                    .voxels
+                    .iter()
+                    .fold([i32::MAX; 3], |a, k| [0, 1, 2].map(|j| a[j].min(k[j])));
+                let hi = o
+                    .voxels
+                    .iter()
+                    .fold([i32::MIN; 3], |a, k| [0, 1, 2].map(|j| a[j].max(k[j])));
+                for x in lo[0]..=hi[0] {
+                    for y in lo[1]..=hi[1] {
+                        for z in lo[2]..=hi[2] {
+                            let k = [x, y, z];
+                            if statics.get(k)
+                                && !absorbed.contains_key(&k)
+                                && hull.contains_local_point(v(field.grid.center_of(k)))
+                            {
+                                statics.set(k, false);
+                                absorbed.insert(k, i);
+                                all.push(k);
+                            }
+                        }
+                    }
+                }
+            }
+            voxels_of.push(all);
+        }
         // A loose thing rests on something: the room, or another loose thing
         // that does (a book on a book on the desk). On the real scans, pieces
         // of floor taken for objects left a hole the size of themselves and
@@ -119,11 +166,11 @@ impl PhysicsScene {
         let mut solid = statics.clone();
         loop {
             let mut changed = false;
-            for (i, o) in candidates.iter().enumerate() {
-                if !free[i] && supported(&o.voxels, &solid) {
+            for (i, _) in candidates.iter().enumerate() {
+                if !free[i] && supported(&voxels_of[i], &solid) {
                     free[i] = true;
                     changed = true;
-                    for &k in &o.voxels {
+                    for &k in &voxels_of[i] {
                         solid.set(k, true);
                     }
                 }
@@ -133,8 +180,8 @@ impl PhysicsScene {
             }
         }
         let mut held = Vec::new();
-        for (o, _) in candidates.iter().zip(&free).filter(|(_, f)| !**f) {
-            for &k in &o.voxels {
+        for (i, o) in candidates.iter().enumerate().filter(|(i, _)| !free[*i]) {
+            for &k in &voxels_of[i] {
                 statics.set(k, true);
             }
             held.push(o.id);
@@ -150,13 +197,20 @@ impl PhysicsScene {
             ..Default::default()
         };
         world.splat_bones = vec![0; scene.splats.len()];
-        for o in candidates
-            .iter()
-            .zip(&free)
-            .filter(|(_, f)| **f)
-            .map(|(o, _)| *o)
-        {
-            let members: Vec<usize> = (0..ids.len()).filter(|&i| ids[i] == o.id).collect();
+        // Room splats in absorbed voxels go with their object.
+        let mut extra: Vec<Vec<usize>> = vec![Vec::new(); candidates.len()];
+        if !absorbed.is_empty() {
+            for (s, &id) in ids.iter().enumerate() {
+                if id == 0
+                    && let Some(&i) = absorbed.get(&field.grid.key_of(scene.splats.positions[s]))
+                {
+                    extra[i].push(s);
+                }
+            }
+        }
+        for (i, o) in candidates.iter().enumerate().filter(|(i, _)| free[*i]) {
+            let mut members: Vec<usize> = (0..ids.len()).filter(|&s| ids[s] == o.id).collect();
+            members.extend_from_slice(&extra[i]);
             if members.is_empty() {
                 continue;
             }
@@ -165,8 +219,10 @@ impl PhysicsScene {
             // not by its splats: a look trained on photos, or filled in from
             // the scan, has other splats, and must not change how things fall
             // (on a real scan one fill setting tipped a thing off the table).
-            let vs = field.grid.voxel_size;
-            let centres: Vec<Vec3> = o.voxels.iter().map(|&k| field.grid.center_of(k)).collect();
+            let centres: Vec<Vec3> = voxels_of[i]
+                .iter()
+                .map(|&k| field.grid.center_of(k))
+                .collect();
             let material = o
                 .material
                 .and_then(|m| scene.materials.get(m))

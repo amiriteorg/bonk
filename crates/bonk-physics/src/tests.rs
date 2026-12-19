@@ -300,6 +300,34 @@ mod scanned_objects {
     }
 
     #[test]
+    fn room_voxels_inside_an_object_go_with_it() {
+        // A real scan's kitchen roll left part of itself in the static room,
+        // inside its own shape; the overlap pushed it down through the table.
+        let (mut s, _, _) = messy_room();
+        let id = object_at(&s, [0.79, 0.05, 0.09]);
+        let o = s.objects.iter_mut().find(|o| o.id == id).unwrap();
+        let ys: Vec<i32> = o.voxels.iter().map(|k| k[1]).collect();
+        let (lo, hi) = (*ys.iter().min().unwrap(), *ys.iter().max().unwrap());
+        assert!(hi - lo >= 2, "box only {} voxels tall", hi - lo + 1);
+        let mid = (lo + hi) / 2;
+        let left: Vec<[i32; 3]> = o.voxels.iter().copied().filter(|k| k[1] == mid).collect();
+        o.voxels.retain(|k| k[1] != mid);
+        assert!(!left.is_empty());
+        let (mut w, r) = PhysicsScene::from_scene(&s).unwrap();
+        assert!(!r.held.contains(&id));
+        for k in &left {
+            assert!(
+                !w.grid().get(*k),
+                "voxel {k:?} of the box is still part of the room"
+            );
+        }
+        w.wake_objects();
+        run(&mut w, 2.0);
+        let moved = bones_moved(&w, id);
+        assert!(moved < 0.02, "the box moved {moved} m on its own");
+    }
+
+    #[test]
     fn kicked_ball_rolls_away_and_floor_remains() {
         let (s, mut w, _) = messy_room();
         let ball = object_at(&s, [-0.2, 0.08, 0.78]);
