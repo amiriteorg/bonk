@@ -71,6 +71,11 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
     // Only touched on `queue`.
     private var lastPose: simd_float4x4?
     private var lastTime: TimeInterval = -.infinity
+    /// Raw capture of the scan (Documents/Captures/*.bonkcap), keyframed on its own so frames
+    /// the fusion had no room for are still kept.
+    private let recorder = CaptureRecorder()
+    private var recLastPose: simd_float4x4?
+    private var recLastTime: TimeInterval = -.infinity
 
     init(store: FrameStore,
          images: KeyframeImages,
@@ -88,16 +93,58 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
         queue.async { self.lastPose = nil; self.lastTime = -.infinity }
     }
 
+    /// Starts (or restarts) recording the raw capture.
+    func startRecording() {
+        queue.async {
+            self.recorder.start()
+            self.recLastPose = nil
+            self.recLastTime = -.infinity
+        }
+    }
+
+    /// Stops recording and writes the `.bonkcap`; `done` gets (file, frames, bytes) on the main actor.
+    func finishRecording(device: String, name: String, done: @escaping @MainActor (URL?, Int, UInt64) -> Void) {
+        queue.async {
+            let frames = self.recorder.frameCount, bytes = self.recorder.bytes
+            let url = self.recorder.finish(device: device, name: name)
+            CaptureRecorder.prune()
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(url, frames, bytes) } }
+        }
+    }
+
+    func cancelRecording() {
+        queue.async { self.recorder.cancel() }
+    }
+
     // MARK: ARSessionDelegate (called on `queue`)
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let camera = frame.camera
-        guard case .normal = camera.trackingState,
-              frame.timestamp - lastTime >= Self.minInterval,
-              lastPose.map({ Self.moved(from: $0, to: camera.transform) }) ?? true,
-              store.hasRoom,
-              let depth = frame.smoothedSceneDepth ?? frame.sceneDepth,
-              let packed = Self.pack(frame, depth: depth),
+        guard case .normal = camera.trackingState else { return }
+        func due(_ last: simd_float4x4?, _ t: TimeInterval) -> Bool {
+            frame.timestamp - t >= Self.minInterval
+                && (last.map { Self.moved(from: $0, to: camera.transform) } ?? true)
+        }
+        let fuse = due(lastPose, lastTime) && store.hasRoom
+        let record = recorder.isRecording && due(recLastPose, recLastTime)
+        guard fuse || record else { return }
+        let smoothed = frame.smoothedSceneDepth
+        guard let depth = smoothed ?? frame.sceneDepth,
+              let packed = Self.pack(frame, depth: depth) else { return }
+        if record {
+            recLastPose = camera.transform
+            recLastTime = frame.timestamp
+            let light = frame.lightEstimate
+            recorder.append(packed: packed.bytes, meta: packed.meta, extra: .init(
+                tracking: "normal",
+                depth_kind: smoothed != nil ? "smoothed" : "raw",
+                ambient_lux: light.map { Float($0.ambientIntensity) },
+                color_temperature_k: light.map { Float($0.ambientColorTemperature) },
+                exposure_s: camera.exposureDuration,
+                exposure_offset: camera.exposureOffset,
+                fused: fuse))
+        }
+        guard fuse,
               let json = try? String(decoding: JSONEncoder().encode(packed.meta), as: UTF8.self),
               let id = store.insert(packed.bytes)
         else { return }

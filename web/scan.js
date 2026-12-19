@@ -25,6 +25,8 @@ function scanSession(ctx, device) {
   const scanner = new Scanner(device, CELL, false);
   let frames = 0;
   let lastPreview = 0;
+  /** Preview cost grows with the map; keep it under ~15% of the main thread. */
+  let previewGap = 400;
   let pose = null;
   let quality = null;
   return {
@@ -42,14 +44,23 @@ function scanSession(ctx, device) {
     /** Show the growing surfel cloud (throttled), coloured or by quality. */
     preview(force = false) {
       const now = performance.now();
-      if (!force && now - lastPreview < 400) return false;
-      lastPreview = now;
-      ctx.renderer.setSplats(this.showQuality ? scanner.preview_quality_buffer() : scanner.preview_buffer());
-      const positions = scanner.preview_positions();
-      ctx.sorter.postMessage({ positions, bones: null });
+      if (!force && now - lastPreview < previewGap) return false;
+      const words = this.showQuality ? scanner.preview_quality_buffer() : scanner.preview_buffer();
+      ctx.renderer.setSplats(words);
+      // Positions are the first three words of each 12-word splat: no second pass in WASM.
+      const f = new Float32Array(words.buffer, words.byteOffset, words.length);
+      const positions = new Float32Array((words.length / 12) * 3);
+      for (let i = 0, j = 0; i < f.length; i += 12, j += 3) {
+        positions[j] = f[i];
+        positions[j + 1] = f[i + 1];
+        positions[j + 2] = f[i + 2];
+      }
+      ctx.sorter.postMessage({ positions, bones: null }, [positions.buffer]);
       ctx.state.sortedVersion = -1;
       ctx.state.hasBones = false;
-      follow(ctx, positions, pose);
+      follow(ctx, f, pose, 12);
+      lastPreview = performance.now();
+      previewGap = Math.max(400, 7 * (lastPreview - now));
       return true;
     },
     quality() {
@@ -69,18 +80,25 @@ function scanSession(ctx, device) {
   };
 }
 
+/** Write bytes into the app's Documents (bonk://app/__save); `share` opens the share sheet. */
+export async function saveNative(bytes, name, { dir = '', share = true } = {}) {
+  const q = new URLSearchParams({ name, share: share ? '1' : '0', ...(dir ? { dir } : {}) });
+  const res = await fetch(`bonk://app/__save?${q}`, { method: 'POST', body: bytes });
+  if (!res.ok) throw new Error(`save failed: HTTP ${res.status}`);
+}
+
 // ---------------------------------------------------------------- follow cam
 
 /**
  * Keep the growing scan in view, seen from behind the phone so left is left.
  * Hands off for a few seconds whenever you touch the view yourself.
  */
-function follow(ctx, positions, pose) {
+function follow(ctx, positions, pose, stride0 = 3) {
   const { camera, state } = ctx;
   if (!positions.length) return;
   const min = [Infinity, Infinity, Infinity];
   const max = [-Infinity, -Infinity, -Infinity];
-  const stride = Math.max(1, Math.floor(positions.length / 3 / 20000)) * 3;
+  const stride = Math.max(1, Math.floor(positions.length / stride0 / 20000)) * stride0;
   for (let i = 0; i < positions.length; i += stride)
     for (let k = 0; k < 3; k++) {
       const v = positions[i + k];
@@ -196,14 +214,27 @@ export function startNative(ctx) {
   $('stats').textContent = 'scanning…';
   let session = scanSession(ctx, 'Bonk Scan (ARKit LiDAR)');
   let lastCoverage = 0;
+  let coverageGap = 1000;
+  let refreshTimer = 0;
   ctx.state.scanning = true;
-  /** ≤ 1 Hz: quality stats + coverage tiles for the phone's HUD and AR overlay. */
+  /** Quality stats + coverage tiles for the phone's HUD and AR overlay (≤ 1 Hz, slower as the map grows). */
   const sendCoverage = (force = false) => {
     const now = performance.now();
-    if (!force && now - lastCoverage < 1000) return;
-    lastCoverage = now;
+    if (!force && now - lastCoverage < coverageGap) return;
     const cov = session.coverage();
     post({ type: 'coverage', tile: cov[0], tiles: Array.from(cov.subarray(1)), stats: session.quality() });
+    lastCoverage = performance.now();
+    coverageGap = Math.max(1000, 10 * (lastCoverage - now));
+  };
+  /** Preview + stats, coalesced: fusing the next frame always wins over redrawing. */
+  const scheduleRefresh = () => {
+    if (refreshTimer) return;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = 0;
+      session.preview();
+      post({ type: 'stats', surfels: session.surfels(), frames: session.frames });
+      sendCoverage();
+    }, 30);
   };
   window.bonkNative = {
     async frame(id, meta) {
@@ -218,22 +249,31 @@ export function startNative(ctx) {
         if (meta.hasConfidence) o += n;
         const rgb = new Uint8Array(buf, o, cn * 3);
         session.add(id, meta, depth, confidence, rgb);
-        session.preview();
-        post({ type: 'stats', surfels: session.surfels(), frames: session.frames });
-        sendCoverage();
+        // Free the phone's slot before any drawing, so it can send the next keyframe.
+        post({ type: 'frameDone', id });
+        id = -1;
+        scheduleRefresh();
       } catch (e) {
         post({ type: 'error', message: String(e.message ?? e) });
       } finally {
-        post({ type: 'frameDone', id });
+        if (id >= 0) post({ type: 'frameDone', id });
       }
     },
-    finish() {
+    /** `name`: file stem shared with the phone's raw capture (Captures/<name>.bonkcap). */
+    finish(name) {
       try {
+        clearTimeout(refreshTimer);
+        refreshTimer = 0;
         sendCoverage(true);
         ctx.state.scanning = false;
         const pg = session.finish();
         ctx.adopt(pg, 'my room', true);
         ctx.hint(describe(pg));
+        // Keep the twin next to its raw capture, so every scan can be inspected and re-fused later.
+        if (name) {
+          saveNative(pg.export_bundle(), `${name}.bonk`, { dir: 'captures', share: false })
+            .catch((e) => post({ type: 'error', message: String(e.message ?? e) }));
+        }
         // Ask the phone to identify each object from its best keyframe.
         post({ type: 'classify', items: JSON.parse(pg.classification_requests()) });
         post({ type: 'finished' });

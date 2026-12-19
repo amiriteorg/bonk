@@ -53,7 +53,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                                    completionHandler: nil)
     }
 
-    func finish() { call("finish()") }
+    /// `name`: the scan's file stem; the page saves the finished twin as `Captures/<name>.bonk`.
+    func finish(name: String) { call("finish(\"\(name)\")") }
 
     func sendLabels(_ labels: [ObjectLabel]) {
         guard let data = try? JSONEncoder().encode(labels) else { return }
@@ -209,16 +210,19 @@ final class BonkSchemeHandler: NSObject, WKURLSchemeHandler {
             guard task.request.httpMethod == "POST", let body = Self.body(of: task.request) else {
                 return respond(task, status: 400)
             }
-            let requested = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "name" })?.value
-            let name = Self.safeFileName(requested)
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            func param(_ key: String) -> String? { query.first(where: { $0.name == key })?.value }
+            let name = Self.safeFileName(param("name"))
             do {
-                let docs = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
-                                                       appropriateFor: nil, create: true)
-                let file = docs.appendingPathComponent(name)
+                // dir=captures: next to the raw .bonkcap of the same scan (Documents/Captures).
+                var dir = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                                      appropriateFor: nil, create: true)
+                if param("dir") == "captures" { dir = CaptureRecorder.capturesDirectory }
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let file = dir.appendingPathComponent(name)
                 try body.write(to: file, options: .atomic)
                 respond(task, data: Data(#"{"ok":true}"#.utf8), mime: "application/json")
-                Self.share(file)
+                if param("share") != "0" { Self.share(file) }
             } catch {
                 respond(task, status: 500)
             }

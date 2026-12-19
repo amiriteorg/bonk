@@ -608,9 +608,15 @@ $('file').onchange = async () => {
   const f = $('file').files[0];
   if (f) await loadBytes(new Uint8Array(await f.arrayBuffer()), f.name);
 };
-$('save').onclick = () => {
+$('save').onclick = async () => {
   try {
     const bytes = state.pg.export_bundle();
+    const name = state.name.replace(/\.(spz|ply|bonk|bonkcap)$/i, '').replace(/\s+/g, '-') + '.bonk';
+    if (window.webkit?.messageHandlers?.bonk) {
+      // Inside Bonk Scan a download link does nothing: hand the bytes to the app (Files + share sheet).
+      await (await import('./scan.js')).saveNative(bytes, name);
+      return;
+    }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
     a.download = state.name.replace(/\.(spz|ply|bonk)$/i, '') + '.bonk';

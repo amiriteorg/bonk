@@ -22,6 +22,10 @@ final class ScanModel {
     /// nil = not run yet; otherwise the number of objects Vision labelled.
     var identified: Int?
     var identifying = false
+    /// The raw capture written on Finish (Documents/Captures, visible in the Files app).
+    var savedCapture: String?
+    /// File stem of the current scan's .bonkcap and .bonk.
+    @ObservationIgnored private var scanName = CaptureRecorder.newScanName()
     /// Latest `stats` of a `{type:"coverage"}` message; nil until the web side sends one.
     var quality: ScanQuality?
     /// The coverage overlay in the camera view (scanning only).
@@ -98,6 +102,18 @@ final class ScanModel {
         started = true
         bridge.load(nativeScan: true)
         runSession(reset: true)
+        scanName = CaptureRecorder.newScanName()
+        capture.startRecording()
+    }
+
+    /// "iPhone19,7 LiDAR (Bonk Scan)": the hardware model, for comparing captures across devices.
+    private static var deviceName: String {
+        var info = utsname()
+        uname(&info)
+        let model = withUnsafeBytes(of: &info.machine) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return "\(model) LiDAR (Bonk Scan)"
     }
 
     /// Stops taking keyframes and hands the scan to the web side. The AR session keeps
@@ -110,8 +126,13 @@ final class ScanModel {
         pipExpanded = false
         updateCoverageVisibility()
         bridge.setLayout("full")
-        bridge.finish()
+        bridge.finish(name: scanName)
         runSession(reset: false)
+        capture.finishRecording(device: Self.deviceName, name: scanName) { [weak self] url, frames, bytes in
+            guard let self, let url else { return }
+            let mb = Double(bytes) / 1_048_576
+            self.savedCapture = "Raw scan saved: \(frames) frames, \(String(format: "%.0f", mb)) MB — Files › Bonk Scan › Captures › \(url.lastPathComponent)"
+        }
     }
 
     /// Discards everything (pending frames, images, web state, tracking) and scans again.
@@ -128,6 +149,7 @@ final class ScanModel {
         keyframes = 0; fusedFrames = 0; surfels = 0
         webReady = false; error = nil
         identified = nil; identifying = false
+        savedCapture = nil
         quality = nil
         pipExpanded = false
         phase = .scanning
@@ -135,6 +157,8 @@ final class ScanModel {
         updateCoverageVisibility()
         bridge.load(nativeScan: true)
         runSession(reset: true)
+        scanName = CaptureRecorder.newScanName()
+        capture.startRecording()
     }
 
     func setViewMode(_ mode: ViewMode) {
@@ -496,6 +520,7 @@ struct ScanScreen: View {
         } else if let n = model.identified {
             lines.append("Identified \(n) object\(n == 1 ? "" : "s")")
         }
+        if let saved = model.savedCapture { lines.append(saved) }
         if model.viewMode == .ar { lines.append("Tap to throw a ball") }
         if let error = model.error { lines.append(error) }
         return lines

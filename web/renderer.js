@@ -561,15 +561,24 @@ export class Renderer {
   /** words: Uint32Array, 12 words per splat (see bonk-web). */
   setSplats(words) {
     this.splatCount = words.length / 12;
-    this.splatBuf.destroy();
-    this.splatBuf = this.#storage(words.byteLength);
-    this.device.queue.writeBuffer(this.splatBuf, 0, words);
-    this.orderBuf.destroy();
-    this.orderBuf = this.#storage(this.splatCount * 4);
+    // A live scan re-uploads a growing cloud every fraction of a second: grow the GPU
+    // buffers geometrically and reuse them, instead of reallocating each time.
+    let rebind = false;
+    if (words.byteLength > this.splatBuf.size) {
+      this.splatBuf.destroy();
+      this.splatBuf = this.#storage(Math.ceil(words.byteLength * 1.5 / 48) * 48);
+      rebind = true;
+    }
+    if (this.splatCount * 4 > this.orderBuf.size) {
+      this.orderBuf.destroy();
+      this.orderBuf = this.#storage(Math.ceil(this.splatCount * 1.5) * 4);
+      rebind = true;
+    }
+    if (words.byteLength) this.device.queue.writeBuffer(this.splatBuf, 0, words);
     const identity = new Uint32Array(this.splatCount);
     for (let i = 0; i < identity.length; i++) identity[i] = i;
-    this.device.queue.writeBuffer(this.orderBuf, 0, identity);
-    this.#rebindAll();
+    if (identity.length) this.device.queue.writeBuffer(this.orderBuf, 0, identity);
+    if (rebind) this.#rebindAll();
   }
 
   /** bones: Float32Array, 12 floats each ([rest xyz 0, pos xyz 0, q xyzw]). */
