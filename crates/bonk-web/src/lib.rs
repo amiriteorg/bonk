@@ -673,6 +673,9 @@ impl Scanner {
     pub fn new(device: &str, cell: f32, record: bool) -> Scanner {
         let params = FuseParams {
             cell: cell.clamp(0.003, 0.05),
+            // Live on a phone: drift estimates every 4th frame keep fusion
+            // up with the camera (a 5-minute scan fell 37 % behind at 2).
+            align_every: 4,
             ..Default::default()
         };
         Scanner {

@@ -10,6 +10,8 @@ for --png top-down views). Nothing leaves the machine.
 What the numbers mean:
   levels          share of surfels at each fused size (6 / 12 / 24 mm cells)
   floor.thickness robust sd of floor-surfel heights (want < 4 mm)
+  floor.layered_cells_pct  10 cm floor cells holding two layers > 2.5 cm
+                  apart (tracker height drift); want ~0
   floor.coverage  share of the floor's footprint (5 cm grid, inside the
                   scan's floor outline) with surfels — holes are the rest
   thickness_mm    median surface thickness over all 3 cm voxels with ≥ 8
@@ -125,8 +127,22 @@ def analyze(path, png_dir=None):
     for cx, cz in floor_cells:
         rows_x[cz].append(cx)
     outline = sum(max(v) - min(v) + 1 for v in rows_x.values())
+    # Doubled floor: 10 cm cells whose floor surfels split into layers more
+    # than 3 cm apart (tracker height drift between passes).
+    band = defaultdict(list)
+    for p in P:
+        if abs(p[1] - med) < 0.08:
+            band[(int(math.floor(p[0] / 0.1)), int(math.floor(p[2] / 0.1)))].append(p[1])
+    cells = [sorted(v) for v in band.values() if len(v) >= 20]
+    def two_layers(v):
+        # A gap of > 2.5 cm with at least a quarter of the points on each side
+        # (a sock on the floor is a few points above, not a second layer).
+        n = len(v)
+        return any(v[i + 1] - v[i] > 0.025 for i in range(n // 4, n - n // 4 - 1))
+    layered = sum(1 for v in cells if two_layers(v))
     floor = {
         "height_m": round(med, 4),
+        "layered_cells_pct": round(100 * layered / max(1, len(cells)), 1),
         "thickness_mm": round(1.4826 * mad * 1000, 2),
         "surfels": len(near),
         "area_m2": round(len(floor_cells) * 0.0025, 2),

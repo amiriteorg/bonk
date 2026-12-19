@@ -90,6 +90,14 @@ pub struct FuseParams {
     /// Align each frame to the map before fusing it (drift correction).
     #[serde(default = "yes")]
     pub align: bool,
+    /// Estimate the drift every n-th frame (≥ 1). The phone, fusing live in
+    /// WebAssembly, uses a larger step than an offline re-fuse.
+    #[serde(default = "two")]
+    pub align_every: u32,
+}
+
+fn two() -> u32 {
+    2
 }
 
 fn yes() -> bool {
@@ -109,6 +117,7 @@ impl Default for FuseParams {
             stride: 1,
             color_sharpness: 2.0,
             align: true,
+            align_every: 2,
         }
     }
 }
@@ -351,8 +360,6 @@ const ALIGN_STEP: i64 = 8;
 /// Frames a frame waits before it is fused (≈ 4 s at Bonk Scan's keyframe
 /// rate): about what a revisit's window needs to settle.
 const ALIGN_DELAY: usize = 12;
-/// Estimate on every n-th frame.
-const ALIGN_EVERY: u32 = 2;
 
 /// A map surfel must have been seen in this many frames to anchor alignment.
 const MIN_ALIGN_FRAMES: u16 = 3;
@@ -542,7 +549,7 @@ impl SurfelMap {
         // Consecutive windows share 11 of 12 frames: estimating every other
         // frame loses little and halves the cost.
         self.since_align += 1;
-        let estimate = if jumped || self.since_align >= ALIGN_EVERY {
+        let estimate = if jumped || self.since_align >= self.params.align_every.max(1) {
             self.since_align = 0;
             self.align(f.timestamp, jumped)
         } else {
@@ -895,10 +902,11 @@ impl SurfelMap {
                 };
                 let dq = [-s * q[0] + co * q[2], 0.0, -co * q[0] - s * q[2]];
                 // Yaw is scaled by a lever arm so the unknowns are all in metres.
-                // Height is not solved for: the tracker's vertical is held by
-                // gravity and the floor, the real scans' doubling was all yaw and
-                // horizontal slide, and a free height let noise lift the floor.
-                let j = [dot(nc, dq) / LEVER, nc[0], 0.0, nc[2]].map(|v| v as f64);
+                // Height is solved too: the fourth real scan's tracker sank
+                // 6 cm between passes and doubled the floor. (With single-frame
+                // estimates a free height let noise lift a synthetic floor;
+                // the 12-frame window and votes now average that away.)
+                let j = [dot(nc, dq) / LEVER, nc[0], nc[1], nc[2]].map(|v| v as f64);
                 for a in 0..4 {
                     for b in 0..4 {
                         hm[a][b] += (wgt as f64) * j[a] * j[b];
@@ -1388,8 +1396,9 @@ mod tests {
     #[test]
     fn alignment_undoes_tracker_drift() {
         // What the real scans showed: a second pass over the same room comes
-        // back rotated 6° and shifted 9 cm (tracker drift or relocalisation),
-        // which doubles every wall unless the second pass is aligned to the first.
+        // back rotated 6°, shifted 9 cm and 6 cm lower (tracker drift or
+        // relocalisation), which doubles every wall and the floor unless the
+        // second pass is aligned to the first.
         let truth = truth();
         let first = fixture::scan(&truth.splats, 36, 1.0);
         let mut second = fixture::scan(&truth.splats, 36, 1.0);
@@ -1398,9 +1407,10 @@ mod tests {
         // The drift built up while the first pass was out of sight of where
         // the second one starts, so the second pass carries it throughout.
         for (i, f) in second.frames.iter_mut().enumerate() {
+            // …and sank 6 cm, as the fourth real scan did.
             let d = Correction {
                 yaw: 6f32.to_radians(),
-                t: [0.07, 0.0, -0.055],
+                t: [0.07, -0.06, -0.055],
             };
             f.pose = d.apply(&f.pose);
             f.timestamp = 60.0 + 0.5 * i as f64;
