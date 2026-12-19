@@ -290,6 +290,24 @@ mod tests {
     }
 
     #[test]
+    fn where_a_trained_look_is_thin_the_scan_fills_in() {
+        let mut s = desk();
+        let scan = s.splats.clone();
+        // A look that only covers the left half of the room.
+        let look = scan.retain(|i| scan.positions[i][0] < 0.0);
+        let left = look.len();
+        let (kept, _) = s.replace_look(look, "half.ply").unwrap();
+        let right = s.splats.positions.iter().filter(|p| p[0] > 0.1).count();
+        let scan_right = scan.positions.iter().filter(|p| p[0] > 0.1).count();
+        assert!(kept == left, "kept {kept} of {left}");
+        assert!(
+            right * 10 >= scan_right * 9,
+            "right half: {right} splats, the scan has {scan_right}"
+        );
+        read(&write(&s).unwrap()).expect("the player loads it");
+    }
+
+    #[test]
     fn a_trained_look_loses_its_floaters_and_still_loads() {
         let mut s = desk();
         // A "trained" look: the scan's splats all 1.5 cm up off their voxels
@@ -313,7 +331,7 @@ mod tests {
         look.opacities.extend(far.opacities);
         look.sh_dc.extend(far.sh_dc);
         look.sh_rest.extend(far.sh_rest);
-        let kept = s.replace_look(look, "test.ply").unwrap();
+        let (kept, _) = s.replace_look(look, "test.ply").unwrap();
         assert!(
             kept >= n * 95 / 100 && kept <= n,
             "kept {kept} of {n} (+{} floaters)",

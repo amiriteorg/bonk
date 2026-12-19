@@ -119,6 +119,8 @@ pub struct PhysicsScene {
     /// Per-splat bone index + 1 (0 = static scene).
     splat_bones: Vec<u32>,
     robots: Vec<robot::Robot>,
+    /// Below this height a scanned object is lost (see `rescue_fallen`).
+    void_y: f32,
 }
 
 fn v(a: Vec3) -> Vector {
@@ -157,7 +159,14 @@ impl PhysicsScene {
                 .build();
             world.insert_collider(collider, None);
         }
+        // 30 cm under the lowest solid voxel: nothing scanned belongs there.
+        let void_y = grid
+            .occupied_key_bounds()
+            .map_or(f32::NEG_INFINITY, |(lo, _)| {
+                grid.origin[1] + lo[1] as f32 * grid.voxel_size - 0.3
+            });
         Self {
+            void_y,
             world,
             grid: grid.clone(),
             bodies: Vec::new(),
@@ -239,11 +248,12 @@ impl PhysicsScene {
         self.rescue_fallen();
     }
 
-    /// A scanned object that has fallen a metre below the room (through a
-    /// gap in the scan) goes back where it was scanned and sleeps, instead of
-    /// falling forever.
+    /// A scanned object that has fallen 30 cm below the room's lowest solid
+    /// voxel (through a gap in the scan) goes back where it was scanned and
+    /// sleeps, instead of falling forever. (Measured from the grid's box, a
+    /// metre down, two thin floor pieces on a real scan sank 1.4 m unseen.)
     fn rescue_fallen(&mut self) {
-        let void = self.grid.bounds().min[1] - 1.0;
+        let void = self.void_y;
         for b in &self.bones {
             if let Some(rb) = self.world.bodies.get_mut(b.handle)
                 && rb.translation().y < void

@@ -188,6 +188,25 @@ impl SplatCloud {
     }
 
     /// Largest standard deviation of splat `i`, in metres.
+    /// Add `other`'s splats; their higher SH bands (if `other` has fewer
+    /// than `self`) are zero, i.e. the same colour from every side.
+    pub fn append_lower_degree(&mut self, other: &SplatCloud) {
+        let mine = self.sh_rest_per_splat();
+        let theirs = other.sh_rest_per_splat();
+        for i in 0..other.len() {
+            self.positions.push(other.positions[i]);
+            self.log_scales.push(other.log_scales[i]);
+            self.rotations.push(other.rotations[i]);
+            self.opacities.push(other.opacities[i]);
+            self.sh_dc.push(other.sh_dc[i]);
+            let start = self.sh_rest.len();
+            self.sh_rest.resize(start + mine, 0.0);
+            let n = mine.min(theirs);
+            self.sh_rest[start..start + n]
+                .copy_from_slice(&other.sh_rest[i * theirs..i * theirs + n]);
+        }
+    }
+
     /// The splats whose index passes `keep`, in order.
     pub fn retain(&self, keep: impl Fn(usize) -> bool) -> SplatCloud {
         let rest = self.sh_rest_per_splat();

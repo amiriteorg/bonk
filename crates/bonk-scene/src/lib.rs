@@ -101,6 +101,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Summed opacity around a measured voxel below which a replaced look counts
+/// as thin there, and the scan's own splats fill in.
+const MIN_LOOK_COVER: f32 = 1.0;
+
 /// Largest splat (σ, metres) a replaced look keeps: bigger ones are fog.
 const MAX_LOOK_SIGMA: f32 = 0.25;
 
@@ -249,8 +253,12 @@ impl Scene {
     /// Splats farther than a voxel from the measured geometry are dropped:
     /// a look trained on photos grows floaters and fog (on a real scan, 23 %
     /// of the trained splats lay over 5 cm off any measured surface, some
-    /// 11 m out). Returns how many were kept.
-    pub fn replace_look(&mut self, splats: SplatCloud, name: &str) -> Result<usize, SceneError> {
+    /// 11 m out). Returns (splats of the look kept, scan splats filled in).
+    pub fn replace_look(
+        &mut self,
+        splats: SplatCloud,
+        name: &str,
+    ) -> Result<(usize, usize), SceneError> {
         splats.validate().map_err(SceneError::Format)?;
         let v = self
             .voxels
@@ -285,6 +293,36 @@ impl Scene {
                 "no splat of the new look lies on the measured geometry: wrong frame?".into(),
             ));
         }
+        // Where the new look is thin on a measured surface (photos dark,
+        // blurred or few there: on a real scan the floor showed the grid
+        // through it), the measured splats stay and fill in.
+        let mut cover: std::collections::HashMap<[i32; 3], f32> = std::collections::HashMap::new();
+        for i in 0..splats.len() {
+            *cover.entry(v.grid.key_of(splats.positions[i])).or_default() += splats.opacities[i];
+        }
+        let thin = |k: [i32; 3]| {
+            let mut sum = cover.get(&k).copied().unwrap_or(0.0);
+            for d in [
+                [1, 0, 0],
+                [-1, 0, 0],
+                [0, 1, 0],
+                [0, -1, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+            ] {
+                sum += cover
+                    .get(&[k[0] + d[0], k[1] + d[1], k[2] + d[2]])
+                    .copied()
+                    .unwrap_or(0.0);
+            }
+            sum < MIN_LOOK_COVER
+        };
+        let fill = self
+            .splats
+            .retain(|i| thin(v.grid.key_of(self.splats.positions[i])));
+        let (kept, filled) = (splats.len(), fill.len());
+        let mut splats = splats;
+        splats.append_lower_degree(&fill);
         let splats = spz::quantize(&splats, BUNDLE_SPZ)?;
         let mut owner = std::collections::HashMap::new();
         for o in &self.objects {
@@ -319,7 +357,6 @@ impl Scene {
         self.splats = splats;
         self.object_ids = Some(ids);
         let digest = self.splat_digest()?;
-        let kept = self.splats.len();
         if let Some(v) = &mut self.voxels {
             v.derived_from = digest;
             let params = match &v.provenance {
@@ -334,7 +371,7 @@ impl Scene {
                 look: name.into(),
             };
         }
-        Ok(kept)
+        Ok((kept, filled))
     }
 
     pub fn stats(&self) -> SceneStats {

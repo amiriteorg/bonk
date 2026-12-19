@@ -479,7 +479,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let name = path
                     .file_name()
                     .map_or(String::new(), |f| f.to_string_lossy().into_owned());
-                let kept = scene
+                let (kept, filled) = scene
                     .replace_look(splats, &name)
                     .map_err(|e| e.to_string())?;
                 let owned = scene
@@ -487,7 +487,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     .as_ref()
                     .map_or(0, |ids| ids.iter().filter(|&&i| i != 0).count());
                 eprintln!(
-                    "look: {kept} of {n} splats from {} lie on the measured geometry ({owned} on objects)",
+                    "look: {kept} of {n} splats from {} lie on the measured geometry, {filled} scan splats fill where it is thin ({owned} on objects)",
                     path.display()
                 );
                 // Never write a twin the player would refuse.
