@@ -53,8 +53,20 @@ final class CaptureRecorder {
 
     var isRecording: Bool { payload != nil }
 
+    /// Full-resolution photos of the scan, for training its look (see `PhotoRecorder`).
+    private let photos = PhotoRecorder()
+    /// Photos kept so far.
+    var photoCount: Int { photos.count }
+
+    /// Keep `jpeg` as the full-resolution photo of the keyframe appended last.
+    func appendPhoto(_ jpeg: Data, width: Int, height: Int) {
+        guard isRecording, frameCount > 0 else { return }
+        photos.append(jpeg, frame: frameCount - 1, width: width, height: height)
+    }
+
     func start() {
         cancel()
+        photos.start()
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("capture-\(UUID().uuidString).payload")
         guard FileManager.default.createFile(atPath: url.path, contents: nil),
@@ -117,6 +129,7 @@ final class CaptureRecorder {
     /// Writes `Documents/Captures/<name>.bonkcap` and returns its URL (nil if nothing was recorded).
     func finish(device: String, name: String) -> URL? {
         defer { cancel() }
+        photos.finish(to: Self.capturesDirectory.appendingPathComponent("\(name).photos"))
         guard let payload, let payloadURL, !metas.isEmpty else { return nil }
         try? payload.close()
         self.payload = nil
@@ -176,15 +189,107 @@ final class CaptureRecorder {
             let b = (try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
             return a > b
         }
-        for old in caps.dropFirst(keep) { try? fm.removeItem(at: old) }
+        for old in caps.dropFirst(keep) {
+            try? fm.removeItem(at: old)
+            try? fm.removeItem(at: old.deletingPathExtension().appendingPathExtension("photos"))
+        }
     }
 
     /// Drops the recording in progress.
     func cancel() {
+        photos.cancel()
         try? payload?.close()
         payload = nil
         if let payloadURL { try? FileManager.default.removeItem(at: payloadURL) }
         payloadURL = nil
         metas = []
+    }
+}
+
+/// Full-resolution photos taken at some of a scan's keyframes, for training the
+/// twin's look on them (Gaussian splats; the `.bonkcap` keeps colour at only
+/// 512×384). Written as `<name>.photos` next to the capture, laid out like it:
+/// `"BONKPHO1"`, u32 manifest length, JSON manifest
+/// `{format, photos: [{frame, width, height, offset, length}]}`, then the JPEGs.
+/// `frame` indexes the capture's frames (same pose, same field of view).
+/// Not thread-safe: only touched on the capture queue.
+final class PhotoRecorder {
+    private struct Entry: Encodable {
+        let frame: Int
+        let width: Int
+        let height: Int
+        let offset: UInt64
+        let length: UInt64
+    }
+
+    private var payload: FileHandle?
+    private var payloadURL: URL?
+    private var entries: [Entry] = []
+    private var offset: UInt64 = 0
+    var count: Int { entries.count }
+
+    func start() {
+        cancel()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photos-\(UUID().uuidString).payload")
+        guard FileManager.default.createFile(atPath: url.path, contents: nil),
+              let handle = try? FileHandle(forWritingTo: url) else { return }
+        payload = handle
+        payloadURL = url
+    }
+
+    func append(_ jpeg: Data, frame: Int, width: Int, height: Int) {
+        guard let payload else { return }
+        do { try payload.write(contentsOf: jpeg) } catch { cancel(); return }
+        entries.append(Entry(frame: frame, width: width, height: height,
+                             offset: offset, length: UInt64(jpeg.count)))
+        offset += UInt64(jpeg.count)
+    }
+
+    /// Writes the photos file (moved into place when complete); nothing if there are none.
+    func finish(to url: URL) {
+        defer { cancel() }
+        guard let payload, let payloadURL, !entries.isEmpty else { return }
+        try? payload.close()
+        self.payload = nil
+        struct Manifest: Encodable {
+            let format = "bonk-photos/1"
+            let photos: [Entry]
+        }
+        guard let json = try? JSONEncoder().encode(Manifest(photos: entries)) else { return }
+        let part = url.appendingPathExtension("part")
+        guard FileManager.default.createFile(atPath: part.path, contents: nil),
+              let out = try? FileHandle(forWritingTo: part) else { return }
+        guard let input = try? FileHandle(forReadingFrom: payloadURL) else {
+            try? out.close()
+            try? FileManager.default.removeItem(at: part)
+            return
+        }
+        defer { try? input.close() }
+        var header = Data("BONKPHO1".utf8)
+        var len = UInt32(json.count).littleEndian
+        header.append(Data(bytes: &len, count: 4))
+        header.append(json)
+        do {
+            try out.write(contentsOf: header)
+            while let block = try input.read(upToCount: 4 << 20), !block.isEmpty {
+                try out.write(contentsOf: block)
+            }
+            try out.close()
+            try? FileManager.default.removeItem(at: url)
+            try FileManager.default.moveItem(at: part, to: url)
+        } catch {
+            try? out.close()
+            try? FileManager.default.removeItem(at: part)
+        }
+    }
+
+    func cancel() {
+        try? payload?.close()
+        payload = nil
+        if let payloadURL { try? FileManager.default.removeItem(at: payloadURL) }
+        payloadURL = nil
+        entries = []
+        offset = 0
     }
 }

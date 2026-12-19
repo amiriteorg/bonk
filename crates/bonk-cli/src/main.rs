@@ -540,11 +540,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
             max_points,
         } => {
             let cap = bonk_scene::capture::Capture::read(&read(&capture)?)?;
-            let r = dataset::export(&cap, &out, cell, max_images, max_points)?;
+            // Bonk Scan keeps full-resolution photos next to the capture.
+            let photo_bytes = std::fs::read(capture.with_extension("photos")).ok();
+            let photos = photo_bytes
+                .as_deref()
+                .map(dataset::read_photos)
+                .transpose()?;
+            let r = dataset::export(&cap, photos.as_deref(), &out, cell, max_images, max_points)?;
             eprintln!(
-                "wrote {}: {} images (of {} usable frames), {} starting points",
+                "wrote {}: {} {} images (of {} usable frames), {} starting points",
                 out.display(),
                 r.images,
+                if r.full_res {
+                    "full-resolution"
+                } else {
+                    "capture-resolution"
+                },
                 r.candidates,
                 r.points
             );

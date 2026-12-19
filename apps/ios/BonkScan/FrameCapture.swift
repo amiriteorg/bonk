@@ -1,5 +1,6 @@
 import Accelerate
 import ARKit
+import CoreImage
 import Synchronization
 
 /// Keyframes packed for the web side but not yet acknowledged with `frameDone`.
@@ -93,6 +94,11 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
     private let recorder = CaptureRecorder()
     private var recLastPose: simd_float4x4?
     private var recLastTime: TimeInterval = -.infinity
+    /// Full-resolution photos for training the twin's look: at most one per
+    /// `photoInterval`, at a recorded keyframe, and none while the phone is hot.
+    static let photoInterval: TimeInterval = 1.0
+    private var photoLastTime: TimeInterval = -.infinity
+    private let photoContext = CIContext(options: [.cacheIntermediates: false])
 
     init(store: FrameStore,
          images: KeyframeImages,
@@ -146,16 +152,18 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
             self.recorder.start()
             self.recLastPose = nil
             self.recLastTime = -.infinity
+            self.photoLastTime = -.infinity
         }
     }
 
     /// Stops recording and writes the `.bonkcap`; `done` gets (file, frames, bytes) on the main actor.
-    func finishRecording(device: String, name: String, done: @escaping @MainActor (URL?, Int, UInt64) -> Void) {
+    func finishRecording(device: String, name: String, done: @escaping @MainActor (URL?, Int, UInt64, Int) -> Void) {
         queue.async {
             let frames = self.recorder.frameCount, bytes = self.recorder.bytes
+            let photos = self.recorder.photoCount
             let url = self.recorder.finish(device: device, name: name)
             CaptureRecorder.prune()
-            DispatchQueue.main.async { MainActor.assumeIsolated { done(url, frames, bytes) } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(url, frames, bytes, photos) } }
         }
     }
 
@@ -211,6 +219,7 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
                 exposure_s: camera.exposureDuration,
                 exposure_offset: camera.exposureOffset,
                 fused: fuse))
+            recordPhoto(frame)
         }
         guard fuse,
               let json = try? String(decoding: JSONEncoder().encode(packed.meta), as: UTF8.self),
@@ -222,6 +231,22 @@ final class FrameCapture: NSObject, ARSessionDelegate, @unchecked Sendable {
         DispatchQueue.main.async { MainActor.assumeIsolated { onFrame(id, json) } }
         // Colour copy for object identification after Finish (see Classifier.swift).
         if let jpeg = KeyframeImages.jpeg(from: frame.capturedImage) { images.insert(jpeg, for: id) }
+    }
+
+    /// The keyframe just recorded, as a full-resolution JPEG (GPU-encoded).
+    private func recordPhoto(_ frame: ARFrame) {
+        let thermal = ProcessInfo.processInfo.thermalState
+        guard frame.timestamp - photoLastTime >= Self.photoInterval,
+              thermal != .serious, thermal != .critical else { return }
+        let image = frame.capturedImage
+        let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image)
+        guard let jpeg = photoContext.jpegRepresentation(
+            of: CIImage(cvPixelBuffer: image),
+            colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+            options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.85]
+        ) else { return }
+        photoLastTime = frame.timestamp
+        recorder.appendPhoto(jpeg, width: w, height: h)
     }
 
     func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {

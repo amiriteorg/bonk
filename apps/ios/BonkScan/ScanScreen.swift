@@ -164,10 +164,10 @@ final class ScanModel {
         }
         bridge.finish(name: scanName)
         runSession(reset: false)
-        capture.finishRecording(device: Self.deviceName, name: scanName) { [weak self] url, frames, bytes in
+        capture.finishRecording(device: Self.deviceName, name: scanName) { [weak self] url, frames, bytes, photos in
             guard let self, let url else { return }
             let mb = Double(bytes) / 1_048_576
-            self.savedCapture = "Raw scan saved: \(frames) frames, \(String(format: "%.0f", mb)) MB — Files › Bonk Scan › Captures › \(url.lastPathComponent)"
+            self.savedCapture = "Raw scan saved: \(frames) frames, \(String(format: "%.0f", mb)) MB, \(photos) photos — Files › Bonk Scan › Captures › \(url.lastPathComponent)"
         }
     }
 
