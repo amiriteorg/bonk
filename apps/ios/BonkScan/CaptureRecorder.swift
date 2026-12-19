@@ -138,10 +138,13 @@ final class CaptureRecorder {
         let dir = Self.capturesDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("\(name).bonkcap")
-        guard FileManager.default.createFile(atPath: url.path, contents: nil),
-              let out = try? FileHandle(forWritingTo: url),
+        // Written under a temporary name and moved into place when complete, so
+        // the page's full-detail pass never reads a half-written capture.
+        let part = dir.appendingPathComponent("\(name).bonkcap.part")
+        guard FileManager.default.createFile(atPath: part.path, contents: nil),
+              let out = try? FileHandle(forWritingTo: part),
               let input = try? FileHandle(forReadingFrom: payloadURL) else { return nil }
-        defer { try? out.close(); try? input.close() }
+        defer { try? input.close() }
         var header = Data("BONKCAP1".utf8)
         var len = UInt32(json.count).littleEndian
         header.append(Data(bytes: &len, count: 4))
@@ -151,8 +154,12 @@ final class CaptureRecorder {
             while let block = try input.read(upToCount: 4 << 20), !block.isEmpty {
                 try out.write(contentsOf: block)
             }
-        } catch {
+            try out.close()
             try? FileManager.default.removeItem(at: url)
+            try FileManager.default.moveItem(at: part, to: url)
+        } catch {
+            try? out.close()
+            try? FileManager.default.removeItem(at: part)
             return nil
         }
         return url

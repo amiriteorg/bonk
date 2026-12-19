@@ -932,6 +932,172 @@ impl Scanner {
     }
 }
 
+/// Rebuilds a finished scan at full detail, with drift correction, from its
+/// raw capture streamed one frame at a time: a phone's capture (~300 MB for
+/// five minutes) never has to fit in memory. Feed `next_range`'s bytes of the
+/// `.bonkcap` file to `push` until it is empty, then `finish`.
+#[wasm_bindgen]
+pub struct Sharpener {
+    metas: Vec<bonk_scene::capture::FrameMeta>,
+    base: usize,
+    gravity: GravityFrame,
+    plan: bonk_scene::refine::Plan,
+    /// (piece, capture frame) in feeding order; fed twice.
+    order: Vec<(usize, usize)>,
+    pass: usize,
+    pos: usize,
+    builder: Option<bonk_scene::refine::PieceBuilder>,
+    pieces: Vec<bonk_scene::refine::Piece>,
+    solution: Option<bonk_scene::refine::Solution>,
+    map: Option<SurfelMap>,
+}
+
+#[wasm_bindgen]
+impl Sharpener {
+    /// Bytes of the capture's head to fetch: its first 12 bytes say how long
+    /// the manifest is.
+    pub fn head_len(prefix: &[u8]) -> Result<usize, JsError> {
+        let len = bonk_scene::capture::CaptureManifest::len_from_prefix(prefix)
+            .map_err(|e| JsError::new(&e))?;
+        Ok(bonk_scene::capture::CaptureManifest::PREFIX + len)
+    }
+
+    /// `head`: the capture's first `head_len` bytes. `cell`: final surfel
+    /// size (0.006 = full detail). `piece_cell`: the coarser cell the
+    /// alignment pieces are fused at, to save memory.
+    #[wasm_bindgen(constructor)]
+    pub fn new(head: &[u8], cell: f32, piece_cell: f32) -> Result<Sharpener, JsError> {
+        let (m, base) =
+            bonk_scene::capture::CaptureManifest::read(head).map_err(|e| JsError::new(&e))?;
+        let infos: Vec<_> = m.frames.iter().map(|f| f.info()).collect();
+        let skip = bonk_scene::refine::settled_start(&infos);
+        let params = FuseParams {
+            cell: cell.clamp(0.003, 0.05),
+            ..FuseParams::default()
+        };
+        let plan = bonk_scene::refine::Plan::new(&infos, params, skip).with_piece_cell(piece_cell);
+        let order = (0..plan.pieces())
+            .flat_map(|p| plan.piece_frames(p).iter().map(move |&i| (p, i)))
+            .collect();
+        Ok(Sharpener {
+            metas: m.frames,
+            base,
+            gravity: m.gravity,
+            plan,
+            order,
+            pass: 0,
+            pos: 0,
+            builder: None,
+            pieces: Vec::new(),
+            solution: None,
+            map: None,
+        })
+    }
+
+    /// The next frame's `[offset, length]` in the capture file, or empty when
+    /// every frame has been fed twice.
+    pub fn next_range(&self) -> Vec<f64> {
+        if self.pass >= 2 {
+            return Vec::new();
+        }
+        let m = &self.metas[self.order[self.pos].1];
+        vec![(self.base as u64 + m.offset) as f64, m.length as f64]
+    }
+
+    /// Share done, 0…1 (aligning is the first half, fusing the second).
+    pub fn progress(&self) -> f32 {
+        if self.order.is_empty() || self.pass >= 2 {
+            return 1.0;
+        }
+        (self.pass as f32 + self.pos as f32 / self.order.len() as f32) / 2.0
+    }
+
+    /// Feed the bytes `next_range` asked for.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<(), JsError> {
+        if self.pass >= 2 {
+            return Ok(());
+        }
+        let (p, i) = self.order[self.pos];
+        let frame = self.metas[i]
+            .decode(chunk)
+            .map_err(|e| JsError::new(&format!("frame {i}: {e}")))?;
+        if self.pass == 0 {
+            let b = self.builder.get_or_insert_with(|| self.plan.piece(p));
+            b.add(&frame);
+            let last = self.order.get(self.pos + 1).is_none_or(|n| n.0 != p);
+            if last && let Some(b) = self.builder.take() {
+                self.pieces.push(b.finish());
+            }
+        } else if let (Some(sol), Some(map)) = (&self.solution, &mut self.map) {
+            let mut frame = frame;
+            if let Some(pose) = sol.pose(p, &frame) {
+                frame.pose = pose;
+            }
+            let _ = map.integrate(&frame);
+        }
+        self.pos += 1;
+        if self.pos == self.order.len() {
+            self.pos = 0;
+            self.pass += 1;
+            if self.pass == 1 {
+                // Aligned: solve (this frees the pieces), then fuse again.
+                let sol = self.plan.solve(std::mem::take(&mut self.pieces));
+                self.map = Some(sol.new_map());
+                self.solution = Some(sol);
+            }
+        }
+        Ok(())
+    }
+
+    /// What drift correction did: `{pieces, pairs_kept, corrections…}`.
+    pub fn report_json(&self) -> String {
+        self.solution
+            .as_ref()
+            .and_then(|s| serde_json::to_string(&s.report).ok())
+            .unwrap_or_default()
+    }
+
+    /// The full-detail twin. `semantics`: the phone's scene labels (or empty).
+    /// `views_from`: the live twin, whose keyframe views it keeps (for the
+    /// phone's object identification).
+    pub fn finish(
+        &mut self,
+        voxel_size: f32,
+        semantics: &[u8],
+        views_from: &Playground,
+    ) -> Result<Playground, JsError> {
+        if self.pass < 2 {
+            return Err(JsError::new("the capture is not fully fed yet"));
+        }
+        let map = self
+            .map
+            .take()
+            .ok_or_else(|| JsError::new("already finished"))?;
+        let splats = map.to_splats();
+        drop(map);
+        let labels = if semantics.is_empty() {
+            None
+        } else {
+            Some(
+                bonk_scene::semantic::SemanticPoints::read(semantics)
+                    .map_err(|e| JsError::new(&e))?,
+            )
+        };
+        let scene = scene_from_scan(
+            splats,
+            self.gravity,
+            voxel_size.clamp(0.01, 0.1),
+            labels.as_ref(),
+        )?;
+        let mut pg = Playground::empty();
+        pg.voxel_size = voxel_size;
+        pg.scene = Some(scene);
+        pg.views = views_from.views.clone();
+        pg.rebuild_physics();
+        Ok(pg)
+    }
+}
+
 /// Read frames out of a `.bonkcap` so the browser can replay a recorded scan
 /// through exactly the same `Scanner::add_frame` path the phone uses.
 #[wasm_bindgen]

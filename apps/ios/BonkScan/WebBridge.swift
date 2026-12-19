@@ -12,6 +12,8 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     var onStats: (_ surfels: Int, _ frames: Int) -> Void = { _, _ in }
     var onError: (String) -> Void = { _ in }
     var onFinished: () -> Void = {}
+    /// Full-detail pass after Finish: a status line for the HUD (nil = nothing to show).
+    var onSharpen: (String?) -> Void = { _ in }
     var onClassify: ([ClassifyItem]) -> Void = { _ in }
     /// Flat instance array from `{type:"ar"}`, 16 floats per body.
     var onARInstances: ([Float]) -> Void = { _ in }
@@ -112,6 +114,17 @@ final class WebBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         case "frameDone": if let id = int("id") { store.remove(id) }
         case "error": onError(body["message"] as? String ?? "Unknown error")
         case "finished": onFinished()
+        case "sharpen":
+            switch body["state"] as? String {
+            case "running":
+                let p = (body["progress"] as? NSNumber)?.doubleValue ?? 0
+                onSharpen("Sharpening to full detail… \(Int(p * 100))%")
+            case "done":
+                let s = (body["seconds"] as? NSNumber)?.intValue ?? 0
+                onSharpen("Full detail ready (\(s) s)")
+            default:
+                onSharpen(body["message"] as? String)
+            }
         case "classify":
             let items = (body["items"] as? [[String: Any]] ?? []).compactMap(ClassifyItem.init)
             onClassify(items)
@@ -182,7 +195,8 @@ private final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
 /// Serves `bonk://app/...`:
 /// - static files from the bundled `web/` folder,
 /// - `__frame/<id>`: packed keyframe bytes,
-/// - `__save?name=<file>` (POST): writes the body to Documents and opens a share sheet.
+/// - `__save?name=<file>` (POST): writes the body to Documents and opens a share sheet,
+/// - `__capture?name=<stem>&o=<offset>&n=<bytes>`: a byte range of a saved raw capture.
 @MainActor
 final class BonkSchemeHandler: NSObject, WKURLSchemeHandler {
     private let store: FrameStore
@@ -217,6 +231,27 @@ final class BonkSchemeHandler: NSObject, WKURLSchemeHandler {
             respond(task, data: Data(), mime: "text/plain")
             onCoverage(tile, CoverageTiles(bytes: body))
             return
+        }
+
+        // A byte range of a saved raw capture, for the full-detail pass: the
+        // page streams a scan frame by frame instead of holding ~300 MB.
+        // 404 until the recorder has finished writing it.
+        if path == "/__capture" {
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            func param(_ key: String) -> String? { query.first(where: { $0.name == key })?.value }
+            guard let offset = param("o").flatMap(UInt64.init), let count = param("n").flatMap(Int.init),
+                  count > 0, count <= 64 << 20 else { return respond(task, status: 400) }
+            let file = CaptureRecorder.capturesDirectory
+                .appendingPathComponent(Self.safeFileName(param("name")) + ".bonkcap")
+            guard let handle = try? FileHandle(forReadingFrom: file) else { return respond(task, status: 404) }
+            defer { try? handle.close() }
+            do {
+                try handle.seek(toOffset: offset)
+                let data = try handle.read(upToCount: count) ?? Data()
+                return respond(task, data: data, mime: "application/octet-stream", status: data.count == count ? 200 : 416)
+            } catch {
+                return respond(task, status: 416)
+            }
         }
 
         if path == "/__semantic" {

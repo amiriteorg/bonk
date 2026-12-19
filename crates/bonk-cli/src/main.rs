@@ -108,6 +108,10 @@ enum Cmd {
         /// Write the drift-correction details (pieces, pairs) as JSON here.
         #[arg(long)]
         refine_log: Option<PathBuf>,
+        /// Fuse the drift-correction pieces at this cell (m) instead of
+        /// `--cell` (the phone uses 0.012 to save memory).
+        #[arg(long)]
+        piece_cell: Option<f32>,
     },
     /// Record a synthetic LiDAR scan of the desk fixture as a .bonkcap (for demos and tests).
     ScanFixture {
@@ -350,6 +354,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             skip_frames,
             no_align,
             refine_log,
+            piece_cell,
         } => {
             let cap = bonk_scene::capture::Capture::read(&read(&capture)?)?;
             let params = bonk_scene::fuse::FuseParams {
@@ -370,7 +375,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
                 map
             } else {
-                let (map, r) = bonk_scene::refine::fuse_capture(&cap, params, first);
+                let (map, r) = bonk_scene::refine::fuse_capture_with(
+                    &cap,
+                    params,
+                    first,
+                    piece_cell.unwrap_or(cell),
+                );
                 if let Some(path) = &refine_log {
                     write(
                         path,

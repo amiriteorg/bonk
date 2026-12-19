@@ -25,6 +25,7 @@ final class ScanModel {
     var identifying = false
     /// The raw capture written on Finish (Documents/Captures, visible in the Files app).
     var savedCapture: String?
+    var sharpenStatus: String?
     /// File stem of the current scan's .bonkcap and .bonk.
     @ObservationIgnored private var scanName = CaptureRecorder.newScanName()
     /// The phone's temperature, when it matters ("Phone is warm — …").
@@ -86,6 +87,7 @@ final class ScanModel {
         }
         bridge.onStats = { [weak self] surfels, frames in self?.surfels = surfels; self?.fusedFrames = frames }
         bridge.onError = { [weak self] message in self?.error = message }
+        bridge.onSharpen = { [weak self] status in self?.sharpenStatus = status }
         bridge.onClassify = { [weak self] items in self?.classify(items) }
         bridge.onARInstances = { [weak self] instances in self?.applyAR(instances) }
         bridge.onCoverage = { [weak self] tile, tiles, stats in
@@ -184,6 +186,7 @@ final class ScanModel {
         webReady = false; error = nil
         identified = nil; identifying = false
         savedCapture = nil
+        sharpenStatus = nil
         quality = nil
         pipExpanded = false
         phase = .scanning
@@ -586,6 +589,7 @@ struct ScanScreen: View {
             lines.append("Identified \(n) object\(n == 1 ? "" : "s")")
         }
         if let saved = model.savedCapture { lines.append(saved) }
+        if let sharpen = model.sharpenStatus { lines.append(sharpen) }
         if model.viewMode == .ar { lines.append("Tap to throw a ball") }
         if let error = model.error { lines.append(error) }
         return lines

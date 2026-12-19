@@ -9,7 +9,7 @@
 // view follows the phone, and quality (how close, how often, how square-on each
 // patch was seen) is a number, a ring, a hint and — on demand — a colour.
 
-import { Scanner, CaptureReader } from './pkg/bonk_web.js';
+import { Scanner, CaptureReader, Sharpener } from './pkg/bonk_web.js';
 
 const native = () => window.webkit?.messageHandlers?.bonk;
 const post = (msg) => native()?.postMessage(msg);
@@ -27,6 +27,16 @@ const CELL = 0.006;
  * correction.
  */
 const LIVE_CELL = 0.008;
+/**
+ * After Finish, the phone rebuilds the twin from its raw capture at full
+ * detail (CELL) with drift correction, streaming the file frame by frame.
+ * The alignment pieces are fused at PIECE_CELL: they are only targets for
+ * matching pieces to each other, and at full detail they alone would hold
+ * hundreds of MB.
+ */
+const PIECE_CELL = 0.012;
+/** Set while a full-detail pass runs: still set on load = it crashed the page. */
+const SHARPEN_MARK = 'bonk.sharpen.running';
 /** Splats drawn in the live preview at most (sparser, larger beyond that). */
 const PREVIEW_MAX = 250_000;
 /** Coverage tiles for the phone's AR overlay. */
@@ -237,6 +247,104 @@ export async function replay(url, ctx) {
   setTimeout(() => showHud(null), 5000);
 }
 
+/**
+ * Full detail: rebuild the finished twin from the phone's raw capture
+ * (Captures/<name>.bonkcap) at CELL with drift correction, one frame at a
+ * time, then swap it in. Runs while you play; the live twin stays until then.
+ */
+async function sharpen(ctx, name, live) {
+  let crashed = null;
+  try {
+    crashed = localStorage.getItem(SHARPEN_MARK);
+  } catch {
+    // No storage: no crash guard.
+  }
+  if (crashed) {
+    // The last attempt took the page down (out of memory): don't loop.
+    post({ type: 'sharpen', state: 'skipped', message: 'Full detail ran out of memory last time; the raw scan is kept' });
+    try {
+      localStorage.removeItem(SHARPEN_MARK);
+    } catch {
+      // Ignore.
+    }
+    return;
+  }
+  const get = async (o, n) => {
+    const res = await fetch(`bonk://app/__capture?name=${encodeURIComponent(name)}&o=${o}&n=${n}`);
+    if (!res.ok) throw new Error(`capture: HTTP ${res.status}`);
+    return new Uint8Array(await res.arrayBuffer());
+  };
+  const still = () => ctx.state.pg === live;
+  let sh = null;
+  try {
+    // The recorder writes the capture after Finish; wait for it (≤ 2 min).
+    let prefix = null;
+    for (let t = 0; !prefix; t++) {
+      try {
+        prefix = await get(0, 12);
+      } catch (e) {
+        if (t >= 240 || !still()) throw e;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+    sh = new Sharpener(await get(0, Sharpener.head_len(prefix)), CELL, PIECE_CELL);
+    try {
+      localStorage.setItem(SHARPEN_MARK, name);
+    } catch {
+      // Ignore.
+    }
+    const t0 = performance.now();
+    let shown = -1;
+    let rest = performance.now();
+    for (let r = sh.next_range(); r.length; r = sh.next_range()) {
+      if (!still()) return;
+      sh.push(await get(r[0], r[1]));
+      const pct = Math.floor(sh.progress() * 100);
+      if (pct !== shown) {
+        shown = pct;
+        post({ type: 'sharpen', state: 'running', progress: sh.progress() });
+        ctx.hint(`Sharpening to full detail… <b>${pct}%</b> — play on meanwhile`);
+      }
+      // Leave the page room to draw: a short breather every ~50 ms of work.
+      if (performance.now() - rest > 50) {
+        await new Promise((res) => setTimeout(res, 16));
+        rest = performance.now();
+      }
+    }
+    if (!still()) return;
+    let semantic = new Uint8Array(0);
+    try {
+      const res = await fetch('bonk://app/__semantic');
+      if (res.ok) semantic = new Uint8Array(await res.arrayBuffer());
+    } catch {
+      // Geometry alone.
+    }
+    const pg = sh.finish(0.02, semantic, live);
+    const report = JSON.parse(sh.report_json() || '{}');
+    console.info('sharpen', { seconds: (performance.now() - t0) / 1000, pieces: report.pieces, kept: report.pairs_kept });
+    if (!still()) {
+      pg.free();
+      return;
+    }
+    ctx.adopt(pg, 'my room', false);
+    ctx.hint(`Full detail · ${describe(pg)}`);
+    saveNative(pg.export_bundle(), `${name}.bonk`, { dir: 'captures', share: false })
+      .catch((e) => post({ type: 'error', message: String(e.message ?? e) }));
+    post({ type: 'classify', items: JSON.parse(pg.classification_requests()) });
+    post({ type: 'sharpen', state: 'done', seconds: (performance.now() - t0) / 1000 });
+  } catch (e) {
+    post({ type: 'sharpen', state: 'failed', message: String(e.message ?? e) });
+    if (still()) ctx.hint(`Full detail failed (${e.message ?? e}); the live twin stays`);
+  } finally {
+    sh?.free();
+    try {
+      localStorage.removeItem(SHARPEN_MARK);
+    } catch {
+      // Ignore.
+    }
+  }
+}
+
 /** Bonk Scan (iOS) drives this page: frames in, a playable twin out. */
 export function startNative(ctx) {
   document.body.classList.add('native');
@@ -315,13 +423,15 @@ export function startNative(ctx) {
         ctx.adopt(pg, 'my room', true);
         ctx.hint(describe(pg));
         // Keep the twin next to its raw capture, so every scan can be inspected and re-fused later.
-        if (name) {
-          saveNative(pg.export_bundle(), `${name}.bonk`, { dir: 'captures', share: false })
-            .catch((e) => post({ type: 'error', message: String(e.message ?? e) }));
-        }
+        const saved = name
+          ? saveNative(pg.export_bundle(), `${name}.bonk`, { dir: 'captures', share: false })
+              .catch((e) => post({ type: 'error', message: String(e.message ?? e) }))
+          : Promise.resolve();
         // Ask the phone to identify each object from its best keyframe.
         post({ type: 'classify', items: JSON.parse(pg.classification_requests()) });
         post({ type: 'finished' });
+        // Then sharpen it: the live twin is coarse (8 mm) to keep the phone cool.
+        if (name) saved.then(() => sharpen(ctx, name, pg));
       } catch (e) {
         post({ type: 'error', message: String(e.message ?? e) });
       }

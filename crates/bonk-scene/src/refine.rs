@@ -16,9 +16,9 @@
 //!    rejecting measurements that do not fit.
 //! 5. Frames are fused once, with the correction interpolated in time.
 
-use crate::capture::Capture;
+use crate::capture::{Capture, Frame};
 use crate::fuse::{Correction, FuseParams, Info, LEVER, Sample, SurfelMap, eig4};
-use crate::math::{length, sub};
+use crate::math::{Vec3, length, sub};
 use crate::splat::Aabb;
 
 /// Seconds per piece.
@@ -54,7 +54,7 @@ pub type PairReport = (usize, usize, [f32; 4], usize, f32, f32, bool);
 /// A pairwise measurement: piece j sits `c` off piece i, pinned as `info` says.
 type Edge = (usize, usize, Correction, Info);
 
-struct Piece {
+pub struct Piece {
     t0: f64,
     t1: f64,
     map: SurfelMap,
@@ -62,252 +62,403 @@ struct Piece {
     bounds: Aabb,
 }
 
+/// What planning needs of a frame: no pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameInfo {
+    pub timestamp: f64,
+    pub eye: Vec3,
+    pub tracking_ok: bool,
+}
+
+impl From<&Frame> for FrameInfo {
+    fn from(f: &Frame) -> Self {
+        Self {
+            timestamp: f.timestamp,
+            eye: f.eye(),
+            tracking_ok: f.tracking_ok,
+        }
+    }
+}
+
+/// See `Capture::settled_start`: the first frame after the tracker's
+/// start-up jumps (a jump of over 0.5 m in the first fifth of the scan).
+pub fn settled_start(infos: &[FrameInfo]) -> usize {
+    let limit = infos.len() / 5;
+    let mut start = 0;
+    for i in 1..=limit.min(infos.len().saturating_sub(1)) {
+        let (a, b) = (&infos[i - 1], &infos[i]);
+        let dt = (b.timestamp - a.timestamp).max(1e-3) as f32;
+        let d = length(sub(b.eye, a.eye));
+        if d > 0.5 && d / dt > 2.5 {
+            start = i;
+        }
+    }
+    start
+}
+
 /// Fuse a whole capture with global drift correction. `params.align` is
 /// ignored (the pieces and the final pass fuse at the poses given).
 pub fn fuse_capture(cap: &Capture, params: FuseParams, skip: usize) -> (SurfelMap, RefineReport) {
-    let plain = FuseParams {
-        align: false,
-        ..params
-    };
-    let frames: Vec<usize> = (skip..cap.frames.len())
-        .filter(|&i| cap.frames[i].tracking_ok)
-        .collect();
-    // Tracker snaps: a step far beyond how this person moves (the real
-    // scans: a 15 cm snap among ~2 cm steps, a 1.66 m snap back).
-    let steps: Vec<f32> = (1..frames.len())
-        .map(|k| {
-            length(sub(
-                cap.frames[frames[k]].eye(),
-                cap.frames[frames[k - 1]].eye(),
-            ))
-        })
-        .collect();
-    let is_snap = |k: usize| -> bool {
-        // Step from frames[k-1] to frames[k].
-        let d = steps[k - 1];
-        let dt = (cap.frames[frames[k]].timestamp - cap.frames[frames[k - 1]].timestamp).max(1e-3);
-        let lo = k.saturating_sub(16);
-        let mut recent: Vec<f32> = steps[lo..k - 1].to_vec();
-        recent.sort_by(f32::total_cmp);
-        let typical = recent.get(recent.len() / 2).copied().unwrap_or(f32::MAX);
-        (d > 0.25 && d as f64 / dt > 2.5) || (recent.len() >= 5 && d > 0.10 && d > 5.0 * typical)
-    };
-    // 1. Pieces: by time, and cut at tracker snaps.
-    let mut cuts: Vec<(usize, usize)> = Vec::new();
-    let mut start = 0;
-    for k in 1..=frames.len() {
-        let end_piece = k == frames.len() || {
-            is_snap(k)
-                || cap.frames[frames[k]].timestamp - cap.frames[frames[start]].timestamp > PIECE_S
-        };
-        if end_piece {
-            cuts.push((start, k - 1));
-            start = k;
+    fuse_capture_with(cap, params, skip, params.cell)
+}
+
+/// `fuse_capture`, with the alignment pieces fused at `piece_cell`.
+pub fn fuse_capture_with(
+    cap: &Capture,
+    params: FuseParams,
+    skip: usize,
+    piece_cell: f32,
+) -> (SurfelMap, RefineReport) {
+    let infos: Vec<FrameInfo> = cap.frames.iter().map(FrameInfo::from).collect();
+    let plan = Plan::new(&infos, params, skip).with_piece_cell(piece_cell);
+    let ids: Vec<usize> = (0..plan.pieces()).collect();
+    let pieces = par_map(&ids, |&p| {
+        let mut b = plan.piece(p);
+        for &i in plan.piece_frames(p) {
+            b.add(&cap.frames[i]);
         }
-    }
-    // A short tail piece (< 5 s) joins the one before it when they follow on.
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (a, b) in cuts {
-        let span = cap.frames[frames[b]].timestamp - cap.frames[frames[a]].timestamp;
-        if let Some(prev) = merged.last_mut() {
-            let gap = cap.frames[frames[a]].timestamp - cap.frames[frames[prev.1]].timestamp;
-            let snap = is_snap(a);
-            if span < 5.0 && gap < 2.0 && !snap {
-                prev.1 = b;
-                continue;
+        b.finish()
+    });
+    let solution = plan.solve(pieces);
+    let mut map = solution.new_map();
+    for p in 0..plan.pieces() {
+        for &i in plan.piece_frames(p) {
+            let f = &cap.frames[i];
+            match solution.pose(p, f) {
+                None => {
+                    let _ = map.integrate(f);
+                }
+                Some(pose) => {
+                    let _ = map.integrate(&Frame { pose, ..f.clone() });
+                }
             }
         }
-        merged.push((a, b));
     }
-    // A piece of one or two frames between tracker snaps is not worth a
-    // correction of its own: those frames are left out.
-    let cuts: Vec<(usize, usize)> = merged.into_iter().filter(|&(a, b)| b >= a + 2).collect();
-    // 2. Fuse each piece on its own (in parallel: they are independent).
-    let build = |&(a, b): &(usize, usize)| -> Piece {
-        let mut map = SurfelMap::new(plain);
-        let mut samples = Vec::new();
-        for &i in &frames[a..=b] {
-            let f = &cap.frames[i];
-            let _ = map.integrate(f);
-            samples.extend(map.sample_frame(f));
+    (map, solution.report)
+}
+
+/// How a capture is cut into pieces. Frames can be fed one at a time, so a
+/// capture too big to hold in memory (a phone's) streams through: every
+/// piece's frames in order, `solve`, then every piece's frames again through
+/// the `Solution`.
+pub struct Plan {
+    plain: FuseParams,
+    piece_params: FuseParams,
+    /// Capture frame indices that are fused (tracking ok, after `skip`).
+    frames: Vec<usize>,
+    /// Pieces, as inclusive ranges of `frames`.
+    cuts: Vec<(usize, usize)>,
+    times: Vec<f64>,
+}
+
+impl Plan {
+    pub fn new(infos: &[FrameInfo], params: FuseParams, skip: usize) -> Plan {
+        let plain = FuseParams {
+            align: false,
+            ..params
+        };
+        let frames: Vec<usize> = (skip..infos.len())
+            .filter(|&i| infos[i].tracking_ok)
+            .collect();
+        // Tracker snaps: a step far beyond how this person moves (the real
+        // scans: a 15 cm snap among ~2 cm steps, a 1.66 m snap back).
+        let steps: Vec<f32> = (1..frames.len())
+            .map(|k| length(sub(infos[frames[k]].eye, infos[frames[k - 1]].eye)))
+            .collect();
+        let is_snap = |k: usize| -> bool {
+            // Step from frames[k-1] to frames[k].
+            let d = steps[k - 1];
+            let dt = (infos[frames[k]].timestamp - infos[frames[k - 1]].timestamp).max(1e-3);
+            let lo = k.saturating_sub(16);
+            let mut recent: Vec<f32> = steps[lo..k - 1].to_vec();
+            recent.sort_by(f32::total_cmp);
+            let typical = recent.get(recent.len() / 2).copied().unwrap_or(f32::MAX);
+            (d > 0.25 && d as f64 / dt > 2.5)
+                || (recent.len() >= 5 && d > 0.10 && d > 5.0 * typical)
+        };
+        // Pieces: by time, and cut at tracker snaps.
+        let mut cuts: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0;
+        for k in 1..=frames.len() {
+            let end_piece = k == frames.len() || {
+                is_snap(k) || infos[frames[k]].timestamp - infos[frames[start]].timestamp > PIECE_S
+            };
+            if end_piece {
+                cuts.push((start, k - 1));
+                start = k;
+            }
         }
-        if samples.len() > MAX_SAMPLES {
-            let step = samples.len().div_ceil(MAX_SAMPLES);
-            samples = samples.into_iter().step_by(step).collect();
+        // A short tail piece (< 5 s) joins the one before it when they follow on.
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (a, b) in cuts {
+            let span = infos[frames[b]].timestamp - infos[frames[a]].timestamp;
+            if let Some(prev) = merged.last_mut() {
+                let gap = infos[frames[a]].timestamp - infos[frames[prev.1]].timestamp;
+                let snap = is_snap(a);
+                if span < 5.0 && gap < 2.0 && !snap {
+                    prev.1 = b;
+                    continue;
+                }
+            }
+            merged.push((a, b));
+        }
+        // A piece of one or two frames between tracker snaps is not worth a
+        // correction of its own: those frames are left out.
+        let cuts: Vec<(usize, usize)> = merged.into_iter().filter(|&(a, b)| b >= a + 2).collect();
+        Plan {
+            plain,
+            piece_params: plain,
+            frames,
+            cuts,
+            times: infos.iter().map(|f| f.timestamp).collect(),
+        }
+    }
+
+    /// Fuse the pieces (alignment targets only) at a coarser `cell`: less
+    /// memory where the whole scan must fit (a phone), the final pass keeps
+    /// the plan's own cell.
+    pub fn with_piece_cell(mut self, cell: f32) -> Plan {
+        self.piece_params.cell = cell.max(self.plain.cell);
+        self
+    }
+
+    pub fn pieces(&self) -> usize {
+        self.cuts.len()
+    }
+
+    /// Capture frame indices of piece `p`, in order.
+    pub fn piece_frames(&self, p: usize) -> &[usize] {
+        let (a, b) = self.cuts[p];
+        &self.frames[a..=b]
+    }
+
+    /// Frames fed per pass (each pass feeds every piece's frames).
+    pub fn frame_count(&self) -> usize {
+        self.cuts.iter().map(|&(a, b)| b + 1 - a).sum()
+    }
+
+    pub fn piece(&self, p: usize) -> PieceBuilder {
+        let (a, b) = self.cuts[p];
+        PieceBuilder {
+            map: SurfelMap::new(self.piece_params),
+            samples: Vec::new(),
+            t0: self.times[self.frames[a]],
+            t1: self.times[self.frames[b]],
+        }
+    }
+
+    /// Measure every overlapping pair of pieces and solve for one correction
+    /// per piece. The pieces' maps are dropped here.
+    pub fn solve(&self, pieces: Vec<Piece>) -> Solution {
+        assert_eq!(
+            pieces.len(),
+            self.pieces(),
+            "one built piece per planned piece"
+        );
+        let n = pieces.len();
+        // 3. Pairwise measurements: piece j's samples against piece i's map.
+        let pairs: Vec<(usize, usize)> = (0..n)
+            .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
+            .filter(|&(i, j)| {
+                overlaps(&pieces[i].bounds, &pieces[j].bounds) && pieces[j].samples.len() >= 500
+            })
+            .collect();
+        let tried = pairs.len();
+        // Every tried pair, with its ICP numbers; `ok` = good enough to use.
+        let measure = |&(i, j): &(usize, usize)| -> Option<(Edge, (usize, f32, f32), bool)> {
+            let (c, inliers, rms, info) =
+                pieces[i]
+                    .map
+                    .icp(&pieces[j].samples, Correction::default(), f64::INFINITY)?;
+            // A partial overlap is still a measurement: on the real scans the
+            // pairs that saw 5–7° of drift overlapped only 7–27 % but fitted to
+            // ≤ 1.1 cm with 1,300–2,700 points.
+            let share = inliers as f32 / pieces[j].samples.len() as f32;
+            // A small overlap with a very tight fit still ties a piece in (a real
+            // scan's first piece matched its neighbour with 555 points at < 1 cm).
+            let enough = inliers >= 800 || (inliers >= 400 && rms <= 0.010);
+            let ok = share >= 0.05 && rms <= 0.012 && enough;
+            Some(((i, j, c, scale_info(info, rms)), (inliers, rms, share), ok))
+        };
+        let all: Vec<_> = par_map(&pairs, measure).into_iter().flatten().collect();
+        let rejected: Vec<PairReport> = all
+            .iter()
+            .filter(|a| !a.2)
+            .map(|(e, st, _)| {
+                let c = [e.2.yaw.to_degrees(), e.2.t[0], e.2.t[1], e.2.t[2]];
+                (e.0, e.1, c, st.0, st.1, st.2, false)
+            })
+            .collect();
+        let (edges, stats): (Vec<Edge>, Vec<(usize, f32, f32)>) = all
+            .into_iter()
+            .filter(|a| a.2)
+            .map(|(e, st, _)| (e, st))
+            .unzip();
+        // A piece tied in only by slivers (< 12 % overlap) stays where the
+        // tracker put it: on a real scan one 8 % pair turned a whole piece 6° and
+        // blurred the wall it saw best.
+        let strong = |k: usize| -> bool {
+            edges
+                .iter()
+                .zip(&stats)
+                .any(|(e, st)| (e.0 == k || e.1 == k) && st.2 >= SLIVER)
+        };
+        let lonely: Vec<bool> = (0..n).map(|k| !strong(k)).collect();
+        let (edges_kept, stats_kept): (Vec<Edge>, Vec<(usize, f32, f32)>) = edges
+            .iter()
+            .copied()
+            .zip(stats.iter().copied())
+            .filter(|(e, st)| st.2 >= SLIVER || !(lonely[e.0] || lonely[e.1]))
+            .unzip();
+        let (mut edges, stats) = (edges_kept, stats_kept);
+        let measured = edges.len();
+        let gaps: Vec<f64> = pieces
+            .windows(2)
+            .map(|w| (w[1].t0 - w[0].t1).max(0.0))
+            .collect();
+        // 4. Solve per piece (piece 0 fixed), dropping measurements that don't fit;
+        // then measure each kept pair again starting from the solution (ICP from
+        // zero can stop short of a large offset) and solve once more.
+        let (x0, keep0) = robust_solve(n, &edges, &gaps);
+        for (k, e) in edges.iter_mut().enumerate() {
+            if !keep0[k] {
+                continue;
+            }
+            let init = Correction {
+                yaw: x0[e.1].yaw - x0[e.0].yaw,
+                t: sub(x0[e.1].t, x0[e.0].t),
+            };
+            if let Some((c, inliers, rms, info)) =
+                pieces[e.0]
+                    .map
+                    .icp(&pieces[e.1].samples, init, f64::INFINITY)
+                && rms < 0.015
+                && inliers >= 800
+            {
+                e.2 = c;
+                e.3 = scale_info(info, rms);
+            }
+        }
+        let (mut x, keep) = robust_solve(n, &edges, &gaps);
+        // Height gauge: only relative corrections are measured. The solve holds
+        // one piece fixed; if that piece barely saw the floor, its height decided
+        // the floor's (a clean real scan's floor came out 4 cm high). Then the
+        // heights are re-levelled to keep the floor, on average over the pieces
+        // that see it, where the tracker put it.
+        let floor_w: Vec<f64> = pieces
+            .iter()
+            .map(|p| p.samples.iter().filter(|s| s.1[1] > 0.9).count() as f64)
+            .collect();
+        let fw: f64 = floor_w.iter().sum();
+        let fixed = reference(n, &edges, &keep);
+        let best_floor = floor_w.iter().copied().fold(0.0f64, f64::max);
+        if fw > 0.0 && floor_w[fixed] < 0.3 * best_floor {
+            let dy = (x
+                .iter()
+                .zip(&floor_w)
+                .map(|(c, w)| c.t[1] as f64 * w)
+                .sum::<f64>()
+                / fw) as f32;
+            for c in &mut x {
+                c.t[1] -= dy;
+            }
+        }
+        let report = RefineReport {
+            pieces: n,
+            pairs_tried: tried,
+            pairs_measured: measured,
+            pairs_kept: keep.iter().filter(|&&k| k).count(),
+            corrections: pieces
+                .iter()
+                .zip(&x)
+                .map(|(p, c)| (p.t0, p.t1, c.yaw.to_degrees(), length(c.t)))
+                .collect(),
+            piece_corrections: x
+                .iter()
+                .map(|c| [c.yaw.to_degrees(), c.t[0], c.t[1], c.t[2]])
+                .collect(),
+            rejected_pairs: rejected,
+            pairs: edges
+                .iter()
+                .zip(&stats)
+                .zip(&keep)
+                .map(|((e, st), k)| {
+                    (
+                        e.0,
+                        e.1,
+                        [e.2.yaw.to_degrees(), e.2.t[0], e.2.t[1], e.2.t[2]],
+                        st.0,
+                        st.1,
+                        st.2,
+                        *k,
+                    )
+                })
+                .collect(),
+        };
+        Solution {
+            plain: self.plain,
+            spans: pieces.iter().map(|p| (p.t0, p.t1)).collect(),
+            x,
+            report,
+        }
+    }
+}
+
+/// One piece being fused, frame by frame.
+pub struct PieceBuilder {
+    map: SurfelMap,
+    samples: Vec<Sample>,
+    t0: f64,
+    t1: f64,
+}
+
+impl PieceBuilder {
+    pub fn add(&mut self, f: &Frame) {
+        let _ = self.map.integrate(f);
+        self.samples.extend(self.map.sample_frame(f));
+    }
+
+    pub fn finish(mut self) -> Piece {
+        if self.samples.len() > MAX_SAMPLES {
+            let step = self.samples.len().div_ceil(MAX_SAMPLES);
+            self.samples = self.samples.into_iter().step_by(step).collect();
         }
         let mut bounds = Aabb::EMPTY;
-        for s in &samples {
+        for s in &self.samples {
             bounds.grow(s.0);
         }
         Piece {
-            t0: cap.frames[frames[a]].timestamp,
-            t1: cap.frames[frames[b]].timestamp,
-            map,
-            samples,
+            t0: self.t0,
+            t1: self.t1,
+            map: self.map,
+            samples: self.samples,
             bounds,
         }
-    };
-    let pieces: Vec<Piece> = par_map(&cuts, build);
-    let n = pieces.len();
-    // 3. Pairwise measurements: piece j's samples against piece i's map.
-    let pairs: Vec<(usize, usize)> = (0..n)
-        .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
-        .filter(|&(i, j)| {
-            overlaps(&pieces[i].bounds, &pieces[j].bounds) && pieces[j].samples.len() >= 500
-        })
-        .collect();
-    let tried = pairs.len();
-    // Every tried pair, with its ICP numbers; `ok` = good enough to use.
-    let measure = |&(i, j): &(usize, usize)| -> Option<(Edge, (usize, f32, f32), bool)> {
-        let (c, inliers, rms, info) =
-            pieces[i]
-                .map
-                .icp(&pieces[j].samples, Correction::default(), f64::INFINITY)?;
-        // A partial overlap is still a measurement: on the real scans the
-        // pairs that saw 5–7° of drift overlapped only 7–27 % but fitted to
-        // ≤ 1.1 cm with 1,300–2,700 points.
-        let share = inliers as f32 / pieces[j].samples.len() as f32;
-        // A small overlap with a very tight fit still ties a piece in (a real
-        // scan's first piece matched its neighbour with 555 points at < 1 cm).
-        let enough = inliers >= 800 || (inliers >= 400 && rms <= 0.010);
-        let ok = share >= 0.05 && rms <= 0.012 && enough;
-        Some(((i, j, c, scale_info(info, rms)), (inliers, rms, share), ok))
-    };
-    let all: Vec<_> = par_map(&pairs, measure).into_iter().flatten().collect();
-    let rejected: Vec<PairReport> = all
-        .iter()
-        .filter(|a| !a.2)
-        .map(|(e, st, _)| {
-            let c = [e.2.yaw.to_degrees(), e.2.t[0], e.2.t[1], e.2.t[2]];
-            (e.0, e.1, c, st.0, st.1, st.2, false)
-        })
-        .collect();
-    let (edges, stats): (Vec<Edge>, Vec<(usize, f32, f32)>) = all
-        .into_iter()
-        .filter(|a| a.2)
-        .map(|(e, st, _)| (e, st))
-        .unzip();
-    // A piece tied in only by slivers (< 12 % overlap) stays where the
-    // tracker put it: on a real scan one 8 % pair turned a whole piece 6° and
-    // blurred the wall it saw best.
-    let strong = |k: usize| -> bool {
-        edges
-            .iter()
-            .zip(&stats)
-            .any(|(e, st)| (e.0 == k || e.1 == k) && st.2 >= SLIVER)
-    };
-    let lonely: Vec<bool> = (0..n).map(|k| !strong(k)).collect();
-    let (edges_kept, stats_kept): (Vec<Edge>, Vec<(usize, f32, f32)>) = edges
-        .iter()
-        .copied()
-        .zip(stats.iter().copied())
-        .filter(|(e, st)| st.2 >= SLIVER || !(lonely[e.0] || lonely[e.1]))
-        .unzip();
-    let (mut edges, stats) = (edges_kept, stats_kept);
-    let measured = edges.len();
-    let gaps: Vec<f64> = pieces
-        .windows(2)
-        .map(|w| (w[1].t0 - w[0].t1).max(0.0))
-        .collect();
-    // 4. Solve per piece (piece 0 fixed), dropping measurements that don't fit;
-    // then measure each kept pair again starting from the solution (ICP from
-    // zero can stop short of a large offset) and solve once more.
-    let (x0, keep0) = robust_solve(n, &edges, &gaps);
-    for (k, e) in edges.iter_mut().enumerate() {
-        if !keep0[k] {
-            continue;
-        }
-        let init = Correction {
-            yaw: x0[e.1].yaw - x0[e.0].yaw,
-            t: sub(x0[e.1].t, x0[e.0].t),
-        };
-        if let Some((c, inliers, rms, info)) =
-            pieces[e.0]
-                .map
-                .icp(&pieces[e.1].samples, init, f64::INFINITY)
-            && rms < 0.015
-            && inliers >= 800
-        {
-            e.2 = c;
-            e.3 = scale_info(info, rms);
-        }
     }
-    let (mut x, keep) = robust_solve(n, &edges, &gaps);
-    // Height gauge: only relative corrections are measured. The solve holds
-    // one piece fixed; if that piece barely saw the floor, its height decided
-    // the floor's (a clean real scan's floor came out 4 cm high). Then the
-    // heights are re-levelled to keep the floor, on average over the pieces
-    // that see it, where the tracker put it.
-    let floor_w: Vec<f64> = pieces
-        .iter()
-        .map(|p| p.samples.iter().filter(|s| s.1[1] > 0.9).count() as f64)
-        .collect();
-    let fw: f64 = floor_w.iter().sum();
-    let fixed = reference(n, &edges, &keep);
-    let best_floor = floor_w.iter().copied().fold(0.0f64, f64::max);
-    if fw > 0.0 && floor_w[fixed] < 0.3 * best_floor {
-        let dy = (x
-            .iter()
-            .zip(&floor_w)
-            .map(|(c, w)| c.t[1] as f64 * w)
-            .sum::<f64>()
-            / fw) as f32;
-        for c in &mut x {
-            c.t[1] -= dy;
-        }
+}
+
+/// The solved corrections: fuse every frame once more through `pose`.
+pub struct Solution {
+    plain: FuseParams,
+    /// Each piece's (start, end) time.
+    spans: Vec<(f64, f64)>,
+    x: Vec<Correction>,
+    pub report: RefineReport,
+}
+
+impl Solution {
+    pub fn new_map(&self) -> SurfelMap {
+        SurfelMap::new(self.plain)
     }
-    // 5. Fuse once. Each frame takes its piece's correction, blended towards
-    // a neighbouring piece's only when the two are contiguous in time (no
-    // blending across a pause: the second pass a minute later is its own).
-    let mut map = SurfelMap::new(plain);
-    for (p, &(a, b)) in cuts.iter().enumerate() {
-        for &i in &frames[a..=b] {
-            let f = &cap.frames[i];
-            let c = blend(&pieces, &x, p, f.timestamp);
-            if c == Correction::default() {
-                let _ = map.integrate(f);
-            } else {
-                let g = crate::capture::Frame {
-                    pose: c.apply(&f.pose),
-                    ..f.clone()
-                };
-                let _ = map.integrate(&g);
-            }
-        }
+
+    /// Frame `f` of piece `p`: its corrected pose, or `None` if it stays as
+    /// tracked. Each frame takes its piece's correction, blended towards a
+    /// neighbouring piece's only when the two are contiguous in time (no
+    /// blending across a pause: the second pass a minute later is its own).
+    pub fn pose(&self, p: usize, f: &Frame) -> Option<[f32; 16]> {
+        let c = blend(&self.spans, &self.x, p, f.timestamp);
+        (c != Correction::default()).then(|| c.apply(&f.pose))
     }
-    let report = RefineReport {
-        pieces: n,
-        pairs_tried: tried,
-        pairs_measured: measured,
-        pairs_kept: keep.iter().filter(|&&k| k).count(),
-        corrections: pieces
-            .iter()
-            .zip(&x)
-            .map(|(p, c)| (p.t0, p.t1, c.yaw.to_degrees(), length(c.t)))
-            .collect(),
-        piece_corrections: x
-            .iter()
-            .map(|c| [c.yaw.to_degrees(), c.t[0], c.t[1], c.t[2]])
-            .collect(),
-        rejected_pairs: rejected,
-        pairs: edges
-            .iter()
-            .zip(&stats)
-            .zip(&keep)
-            .map(|((e, st), k)| {
-                (
-                    e.0,
-                    e.1,
-                    [e.2.yaw.to_degrees(), e.2.t[0], e.2.t[1], e.2.t[2]],
-                    st.0,
-                    st.1,
-                    st.2,
-                    *k,
-                )
-            })
-            .collect(),
-    };
-    (map, report)
 }
 
 /// Solve, then drop the worst measurement that doesn't fit the solution and
@@ -534,18 +685,18 @@ fn gauss(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
 
 /// Piece `p`'s correction at time `t`, linearly blended with the previous
 /// or next piece's between their mid-times when they follow on directly.
-fn blend(pieces: &[Piece], x: &[Correction], p: usize, t: f64) -> Correction {
-    let mid = |k: usize| 0.5 * (pieces[k].t0 + pieces[k].t1);
+fn blend(spans: &[(f64, f64)], x: &[Correction], p: usize, t: f64) -> Correction {
+    let mid = |k: usize| 0.5 * (spans[k].0 + spans[k].1);
     let lerp = |a: &Correction, b: &Correction, u: f32| Correction {
         yaw: a.yaw + u * (b.yaw - a.yaw),
         t: [0, 1, 2].map(|i| a.t[i] + u * (b.t[i] - a.t[i])),
     };
-    let contiguous = |a: usize, b: usize| pieces[b].t0 - pieces[a].t1 < 2.0;
+    let contiguous = |a: usize, b: usize| spans[b].0 - spans[a].1 < 2.0;
     if t < mid(p) && p > 0 && contiguous(p - 1, p) {
         let u = ((t - mid(p - 1)) / (mid(p) - mid(p - 1)).max(1e-9)) as f32;
         return lerp(&x[p - 1], &x[p], u.clamp(0.0, 1.0));
     }
-    if t > mid(p) && p + 1 < pieces.len() && contiguous(p, p + 1) {
+    if t > mid(p) && p + 1 < spans.len() && contiguous(p, p + 1) {
         let u = ((t - mid(p)) / (mid(p + 1) - mid(p)).max(1e-9)) as f32;
         return lerp(&x[p], &x[p + 1], u.clamp(0.0, 1.0));
     }
@@ -636,6 +787,54 @@ mod tests {
         assert!(
             fixed > clean - 0.02 && raw < clean - 0.15,
             "refined {fixed:.3}, raw {raw:.3}, no drift {clean:.3}; {report:?}"
+        );
+    }
+
+    #[test]
+    fn streamed_with_coarse_pieces_still_puts_drift_back() {
+        // The phone's path: frames fed one at a time from the file, through
+        // pieces fused at 12 mm (less memory), the final pass at 6 mm.
+        let truth = truth();
+        let drift = Correction {
+            yaw: 6f32.to_radians(),
+            t: [0.07, -0.06, -0.055],
+        };
+        let cap = two_passes(&truth, drift);
+        let bytes = cap.write().unwrap();
+        let (m, base) = crate::capture::CaptureManifest::read(&bytes).unwrap();
+        let frame = |i: usize| {
+            let fm = &m.frames[i];
+            let at = base + fm.offset as usize;
+            fm.decode(&bytes[at..at + fm.length as usize]).unwrap()
+        };
+        let infos: Vec<FrameInfo> = m.frames.iter().map(|f| f.info()).collect();
+        let plan =
+            Plan::new(&infos, FuseParams::default(), settled_start(&infos)).with_piece_cell(0.012);
+        let mut pieces = Vec::new();
+        for p in 0..plan.pieces() {
+            let mut b = plan.piece(p);
+            for &i in plan.piece_frames(p) {
+                b.add(&frame(i));
+            }
+            pieces.push(b.finish());
+        }
+        let sol = plan.solve(pieces);
+        let mut map = sol.new_map();
+        for p in 0..plan.pieces() {
+            for &i in plan.piece_frames(p) {
+                let mut f = frame(i);
+                if let Some(pose) = sol.pose(p, &f) {
+                    f.pose = pose;
+                }
+                map.integrate(&f).unwrap();
+            }
+        }
+        let clean = on_surface(&truth, &plain(&two_passes(&truth, Correction::default())));
+        let fixed = on_surface(&truth, &map);
+        assert!(
+            fixed > clean - 0.02,
+            "streamed {fixed:.3}, no drift {clean:.3}; {:?}",
+            sol.report
         );
     }
 

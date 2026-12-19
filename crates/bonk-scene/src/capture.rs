@@ -130,6 +130,80 @@ pub struct FrameMeta {
     pub extra: Option<FrameExtra>,
 }
 
+impl FrameMeta {
+    fn tracking_ok(&self) -> bool {
+        self.extra
+            .as_ref()
+            .and_then(|e| e.tracking.as_deref())
+            .is_none_or(|t| t == "normal")
+    }
+
+    /// Planning facts, without decoding the frame.
+    pub fn info(&self) -> crate::refine::FrameInfo {
+        crate::refine::FrameInfo {
+            timestamp: self.timestamp,
+            eye: [
+                self.pose.get(12).copied().unwrap_or(0.0),
+                self.pose.get(13).copied().unwrap_or(0.0),
+                self.pose.get(14).copied().unwrap_or(0.0),
+            ],
+            tracking_ok: self.tracking_ok(),
+        }
+    }
+
+    /// Decode this frame from its compressed chunk (`length` bytes at `offset`).
+    pub fn decode(&self, data: &[u8]) -> Result<Frame, String> {
+        let mut raw = Vec::new();
+        flate2::read::DeflateDecoder::new(data)
+            .read_to_end(&mut raw)
+            .map_err(|e| e.to_string())?;
+        let n = self.width as usize * self.height as usize;
+        let (cw, ch) = if self.color_width == 0 {
+            (self.width, self.height)
+        } else {
+            (self.color_width, self.color_height)
+        };
+        let cn = cw as usize * ch as usize;
+        let need = n * 2 + if self.has_confidence { n } else { 0 } + cn * 3;
+        if raw.len() != need || self.pose.len() != 16 {
+            return Err("malformed".into());
+        }
+        let depth = raw[..n * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c) as f32 / 1000.0)
+            .collect();
+        let mut o = n * 2;
+        let confidence = self.has_confidence.then(|| {
+            o += n;
+            raw[o - n..o].to_vec()
+        });
+        let mut pose = [0.0; 16];
+        pose.copy_from_slice(&self.pose);
+        raw.drain(..o);
+        Ok(Frame {
+            width: self.width,
+            height: self.height,
+            intrinsics: self.intrinsics,
+            pose,
+            depth,
+            confidence,
+            rgb: raw,
+            color_width: cw,
+            color_height: ch,
+            timestamp: self.timestamp,
+            exposure_offset: self
+                .extra
+                .as_ref()
+                .and_then(|e| e.exposure_offset)
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0),
+            tracking_ok: self.tracking_ok(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FrameExtra {
     /// "normal", or why tracking was limited ("limited:excessiveMotion", …).
@@ -147,6 +221,35 @@ pub struct CaptureManifest {
     /// Gravity in the capture's world frame (normally straight down −Y).
     pub gravity: GravityFrame,
     pub frames: Vec<FrameMeta>,
+}
+
+impl CaptureManifest {
+    /// Bytes before the manifest: magic + its length.
+    pub const PREFIX: usize = 12;
+
+    /// Manifest length from a capture's first `PREFIX` bytes.
+    pub fn len_from_prefix(prefix: &[u8]) -> Result<usize, String> {
+        if prefix.len() < Self::PREFIX || &prefix[..8] != MAGIC {
+            return Err("not a .bonkcap capture".into());
+        }
+        Ok(u32::from_le_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]) as usize)
+    }
+
+    /// The manifest, from a capture's head (at least the prefix and the
+    /// manifest), and where the frame payload starts: frame offsets count
+    /// from there.
+    pub fn read(head: &[u8]) -> Result<(Self, usize), String> {
+        let len = Self::len_from_prefix(head)?;
+        let json = head
+            .get(Self::PREFIX..Self::PREFIX + len)
+            .ok_or("manifest truncated")?;
+        let m: CaptureManifest =
+            serde_json::from_slice(json).map_err(|e| format!("capture manifest: {e}"))?;
+        if m.format != "bonk-capture/1" {
+            return Err(format!("unknown capture format {:?}", m.format));
+        }
+        Ok((m, Self::PREFIX + len))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -179,17 +282,12 @@ impl Capture {
     /// tracking said "normal", then snapped back, smearing a fan of streaks
     /// across the room. Everything before such a snap is dropped.
     pub fn settled_start(&self) -> usize {
-        let limit = self.frames.len() / 5;
-        let mut start = 0;
-        for i in 1..=limit.min(self.frames.len().saturating_sub(1)) {
-            let (a, b) = (&self.frames[i - 1], &self.frames[i]);
-            let dt = (b.timestamp - a.timestamp).max(1e-3) as f32;
-            let d = crate::math::length(crate::math::sub(b.eye(), a.eye()));
-            if d > 0.5 && d / dt > 2.5 {
-                start = i;
-            }
-        }
-        start
+        let infos: Vec<_> = self
+            .frames
+            .iter()
+            .map(crate::refine::FrameInfo::from)
+            .collect();
+        crate::refine::settled_start(&infos)
     }
 
     pub fn write(&self) -> Result<Vec<u8>, String> {
@@ -247,75 +345,19 @@ impl Capture {
     }
 
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < 12 || &bytes[..8] != MAGIC {
-            return Err("not a .bonkcap capture".into());
-        }
-        let len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        let json = bytes.get(12..12 + len).ok_or("manifest truncated")?;
-        let m: CaptureManifest =
-            serde_json::from_slice(json).map_err(|e| format!("capture manifest: {e}"))?;
-        if m.format != "bonk-capture/1" {
-            return Err(format!("unknown capture format {:?}", m.format));
-        }
-        let base = 12 + len;
-        let mut frames = Vec::with_capacity(m.frames.len());
-        for (i, fm) in m.frames.iter().enumerate() {
-            let start = base + fm.offset as usize;
-            let data = bytes
-                .get(start..start + fm.length as usize)
-                .ok_or(format!("frame {i} out of range"))?;
-            let mut raw = Vec::new();
-            flate2::read::DeflateDecoder::new(data)
-                .read_to_end(&mut raw)
-                .map_err(|e| e.to_string())?;
-            let n = fm.width as usize * fm.height as usize;
-            let (cw, ch) = if fm.color_width == 0 {
-                (fm.width, fm.height)
-            } else {
-                (fm.color_width, fm.color_height)
-            };
-            let cn = cw as usize * ch as usize;
-            let need = n * 2 + if fm.has_confidence { n } else { 0 } + cn * 3;
-            if raw.len() != need || fm.pose.len() != 16 {
-                return Err(format!("frame {i} is malformed"));
-            }
-            let depth = raw[..n * 2]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c) as f32 / 1000.0)
-                .collect();
-            let mut o = n * 2;
-            let confidence = fm.has_confidence.then(|| {
-                o += n;
-                raw[o - n..o].to_vec()
-            });
-            let mut pose = [0.0; 16];
-            pose.copy_from_slice(&fm.pose);
-            frames.push(Frame {
-                width: fm.width,
-                height: fm.height,
-                intrinsics: fm.intrinsics,
-                pose,
-                depth,
-                confidence,
-                rgb: raw[o..].to_vec(),
-                color_width: cw,
-                color_height: ch,
-                timestamp: fm.timestamp,
-                exposure_offset: fm
-                    .extra
-                    .as_ref()
-                    .and_then(|e| e.exposure_offset)
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0),
-                tracking_ok: fm
-                    .extra
-                    .as_ref()
-                    .and_then(|e| e.tracking.as_deref())
-                    .is_none_or(|t| t == "normal"),
-            });
-        }
+        let (m, base) = CaptureManifest::read(bytes)?;
+        let frames = m
+            .frames
+            .iter()
+            .enumerate()
+            .map(|(i, fm)| {
+                let start = base + fm.offset as usize;
+                let data = bytes
+                    .get(start..start + fm.length as usize)
+                    .ok_or(format!("frame {i} out of range"))?;
+                fm.decode(data).map_err(|e| format!("frame {i}: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Capture {
             device: m.device,
             gravity: m.gravity,
