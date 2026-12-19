@@ -12,3 +12,12 @@
   Cache-Control: public, max-age=300, must-revalidate
 /scenes/*
   Cache-Control: public, max-age=300, must-revalidate
+
+/install/manifest.plist
+  Content-Type: application/xml
+  Cache-Control: no-store
+/install/build.json
+  Cache-Control: no-store
+/install/BonkScan.ipa
+  Content-Type: application/octet-stream
+  Cache-Control: no-store

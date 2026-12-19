@@ -278,3 +278,28 @@ Check these first on an iPhone Pro:
 - colours are not swapped or tinted;
 - the twin's gravity points down;
 - in AR, a dropped ball rests on the real desk, not above or inside it.
+
+## Install over the air (Wi-Fi, no cable)
+
+```sh
+./scripts/ota.sh          # archive → ad-hoc IPA → https://bonk.science/install
+```
+
+Then open **https://bonk.science/install** in Safari on the iPhone and tap
+**Install**.
+
+- **What it is:** an ad-hoc build. It installs only on devices registered to
+  team XKA8CGC2AB; every team development profile currently lists 3.
+- **Hosting:** the IPA and the `manifest.plist` (with the `itms-services`
+  link) go to `web/install/`, which is gitignored. A post-build step keeps
+  them out of the app bundle itself.
+- **Versioning:** the build number is the git commit count, so each run
+  installs as an update.
+- **First run on a new Mac:** `codesign` needs keychain access to the
+  Apple Development and Apple Distribution keys. Click **Always Allow** in
+  the macOS dialogs, or authorize once:
+  `security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k <login password> ~/Library/Keychains/login.keychain-db`.
+  Without that, the archive waits on the dialog indefinitely.
+- **New device:** register its UDID in the developer account
+  (Certificates, IDs & Profiles → Devices), then re-run `ota.sh`; automatic
+  signing regenerates the ad-hoc profile.

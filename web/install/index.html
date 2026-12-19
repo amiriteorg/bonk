@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Install Bonk Scan</title>
+<link rel="icon" href="../icon.svg">
+<style>
+  :root { --bg: #0e0f13; --text: #e8e9ee; --dim: #9a9eab; --accent: #ffbd2e; --line: rgba(255,255,255,0.1); color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font: 16px/1.5 ui-sans-serif, system-ui, -apple-system, sans-serif; display: grid; place-items: center;
+    padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); }
+  main { width: min(440px, 100%); text-align: center; }
+  img.icon { width: 112px; height: 112px; border-radius: 25px; box-shadow: 0 8px 30px rgba(0,0,0,0.5); }
+  h1 { font-size: 26px; margin: 18px 0 4px; }
+  .sub { color: var(--dim); margin: 0 0 22px; }
+  a.install { display: block; background: var(--accent); color: #1b1300; font-weight: 700; font-size: 18px;
+    padding: 15px; border-radius: 14px; text-decoration: none; }
+  a.install[aria-disabled="true"] { opacity: 0.4; pointer-events: none; }
+  .meta { margin-top: 14px; color: var(--dim); font-size: 13px; }
+  ol { text-align: left; color: var(--dim); font-size: 14px; padding-left: 20px; margin-top: 26px; border-top: 1px solid var(--line); padding-top: 18px; }
+  ol b { color: var(--text); }
+  code { font: 12px ui-monospace, Menlo, monospace; word-break: break-all; }
+  .warn { color: #ff7a59; font-size: 14px; margin-top: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <img class="icon" src="icon-512.png" alt="">
+  <h1>Bonk Scan</h1>
+  <p class="sub">Scan your room with LiDAR, then play and run robots in it — on this phone, nothing uploaded.</p>
+  <a class="install" id="install" href="itms-services://?action=download-manifest&amp;url=https://bonk.science/install/manifest.plist">Install over Wi-Fi</a>
+  <div class="meta" id="meta">loading build info…</div>
+  <div class="warn" id="warn" hidden></div>
+  <ol>
+    <li>Open this page in <b>Safari</b> on your iPhone or iPad Pro (LiDAR models) and tap <b>Install</b>, then <b>Install</b> again in the dialog.</li>
+    <li>The icon appears on your home screen while it downloads.</li>
+    <li>This is an ad-hoc build: it installs only on devices registered to the developer team. If it says “unable to install”, the device isn't registered yet.</li>
+    <li>First launch: allow camera access, walk slowly around the room, tap <b>Finish</b>, then <b>AR</b>.</li>
+  </ol>
+</main>
+<script type="module">
+  const meta = document.getElementById('meta');
+  try {
+    const b = await (await fetch('build.json', { cache: 'no-store' })).json();
+    const mb = (b.bytes / 1048576).toFixed(1);
+    meta.innerHTML = `Version ${b.version} (build ${b.build}) · ${mb} MB · ${b.built}<br><code>sha256 ${b.sha256}</code>`;
+  } catch {
+    meta.textContent = 'No build published yet.';
+    document.getElementById('install').setAttribute('aria-disabled', 'true');
+  }
+  const iOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (!iOS) {
+    const w = document.getElementById('warn');
+    w.hidden = false;
+    w.textContent = 'Open this page on your iPhone — over-the-air installs only work in Safari on iOS.';
+  }
+</script>
+</body>
+</html>

@@ -7,3 +7,9 @@
 node_modules
 /apps/ios/BonkScan.xcodeproj
 /apps/ios/build
+
+# Over-the-air build artifacts (scripts/ota.sh)
+/web/install/*.ipa
+/web/install/manifest.plist
+/web/install/build.json
+/web/install/icon-*.png
