@@ -50,6 +50,17 @@ pub struct ObjectReport {
     pub held: Vec<u16>,
 }
 
+/// An object's material: its own, else its label's prior.
+fn material_of(scene: &Scene, o: &bonk_scene::object::SceneObject) -> bonk_scene::PhysicalMaterial {
+    o.material
+        .and_then(|m| scene.materials.get(m))
+        .cloned()
+        .or_else(|| {
+            bonk_material::priors::material(bonk_material::priors::category(&o.label).material)
+        })
+        .unwrap_or_else(bonk_material::priors::unknown)
+}
+
 const NEIGHBOURS_26: [[i32; 3]; 26] = {
     let mut out = [[0; 3]; 26];
     let mut n = 0;
@@ -115,10 +126,20 @@ impl PhysicsScene {
         // Only objects that own voxels can leave the static field cleanly,
         // and only those with splats to show it (a look pruned to the
         // measured geometry can leave a sliver with none).
+        // A rigid thing one voxel thick is not a stable body on a voxel floor
+        // (a real scan's 1.5 cm floor sheet kept sinking into the floor and
+        // popping back): it stays part of the room. Cloth is fine thin.
+        let flat = |o: &bonk_scene::object::SceneObject| {
+            let (a, b) = o
+                .voxels
+                .iter()
+                .fold((i32::MAX, i32::MIN), |(a, b), k| (a.min(k[1]), b.max(k[1])));
+            b == a && !bonk_material::priors::is_soft(&material_of(scene, o).name)
+        };
         let candidates: Vec<&bonk_scene::object::SceneObject> = scene
             .objects
             .iter()
-            .filter(|o| o.movable && !o.voxels.is_empty() && has_splats.contains(&o.id))
+            .filter(|o| o.movable && !o.voxels.is_empty() && has_splats.contains(&o.id) && !flat(o))
             .collect();
         for o in &candidates {
             for &k in &o.voxels {
@@ -199,7 +220,12 @@ impl PhysicsScene {
                 break;
             }
         }
-        let mut held = Vec::new();
+        let mut held: Vec<u16> = scene
+            .objects
+            .iter()
+            .filter(|o| o.movable && !o.voxels.is_empty() && flat(o))
+            .map(|o| o.id)
+            .collect();
         for (i, o) in candidates.iter().enumerate().filter(|(i, _)| !free[*i]) {
             for &k in &voxels_of[i] {
                 statics.set(k, true);
@@ -217,15 +243,31 @@ impl PhysicsScene {
             ..Default::default()
         };
         world.splat_bones = vec![0; scene.splats.len()];
-        for (i, o) in candidates.iter().enumerate().filter(|(i, _)| free[*i]) {
-            let mut members: Vec<usize> = (0..ids.len()).filter(|&s| ids[s] == o.id).collect();
-            // Room splats in the voxels it grew into go with it.
-            if !claimed.is_empty() {
-                members.extend((0..ids.len()).filter(|&s| {
-                    ids[s] == 0
-                        && claimed.get(&field.grid.key_of(scene.splats.positions[s])) == Some(&i)
-                }));
+        // Each object's splats, in one pass over the splats: its own, and the
+        // room's in the voxels it grew into. (Walking all splats once per
+        // object took a real scan's load from 2 s to 6.7 s.)
+        let index: HashMap<u16, usize> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (o.id, i))
+            .collect();
+        let mut members_of: Vec<Vec<usize>> = vec![Vec::new(); candidates.len()];
+        for (s, &id) in ids.iter().enumerate() {
+            let owner = if id != 0 {
+                index.get(&id).copied()
+            } else if claimed.is_empty() {
+                None
+            } else {
+                claimed
+                    .get(&field.grid.key_of(scene.splats.positions[s]))
+                    .copied()
+            };
+            if let Some(i) = owner {
+                members_of[i].push(s);
             }
+        }
+        for (i, o) in candidates.iter().enumerate().filter(|(i, _)| free[*i]) {
+            let members = std::mem::take(&mut members_of[i]);
             if members.is_empty() {
                 continue;
             }
@@ -238,16 +280,7 @@ impl PhysicsScene {
                 .iter()
                 .map(|&k| field.grid.center_of(k))
                 .collect();
-            let material = o
-                .material
-                .and_then(|m| scene.materials.get(m))
-                .cloned()
-                .or_else(|| {
-                    bonk_material::priors::material(
-                        bonk_material::priors::category(&o.label).material,
-                    )
-                })
-                .unwrap_or_else(bonk_material::priors::unknown);
+            let material = material_of(scene, o);
             let sim = SimMaterial::from_material(&material);
             let mass = o
                 .effective_mass()
@@ -260,7 +293,7 @@ impl PhysicsScene {
             } else {
                 // A ball's voxels make a lumpy shape that will not roll. Only
                 // a roundish one, though: a real scan's 10×7×8 cm "ball" (a
-                // shape guess) rolled off the table as a sphere.
+                // shape guess, 5×4×4 voxels) rolled off the table as a sphere.
                 let ext = |j: usize| {
                     let (a, b) = voxels_of[i]
                         .iter()
@@ -268,7 +301,7 @@ impl PhysicsScene {
                     (b - a + 1) as f32
                 };
                 let (ex, ey, ez) = (ext(0), ext(1), ext(2));
-                let round = o.label == "ball" && ex.max(ey).max(ez) <= 1.25 * ex.min(ey).min(ez);
+                let round = o.label == "ball" && ex.max(ey).max(ez) <= 1.15 * ex.min(ey).min(ez);
                 world.add_rigid(o.id, &voxels_of[i], round, &members, mass, sim)?;
                 report.rigid.push((o.id, o.label.clone(), mass));
             }
