@@ -304,8 +304,9 @@ mod scanned_objects {
         // A real scan's kitchen roll on its stand: segmentation left the
         // stand and part of the roll in the static room, inside the roll's
         // convex hull, and the overlap pushed the roll down through the
-        // table. Here the middle layer of a stack of books on the desk, and
-        // then a column through it, stay in the room.
+        // table. Here half the middle layer of a stack of books on the desk, and
+        // then a column through it, stay in the room: the books must stay
+        // put, take those voxels with them, and still be knocked away.
         for inner_column in [false, true] {
             let (mut s, _, _) = messy_room();
             // The books on the desk: a thin desk top under them, as under the roll.
@@ -328,12 +329,17 @@ mod scanned_objects {
                 if inner_column {
                     (k[0] - mid[0]).abs() <= 1 && (k[2] - mid[2]).abs() <= 1
                 } else {
-                    k[1] == mid[1]
+                    k[1] == mid[1] && k[0] < mid[0]
                 }
             };
-            let n = o.voxels.len();
+            let left: Vec<[i32; 3]> = o
+                .voxels
+                .iter()
+                .copied()
+                .filter(|k| left_in_room(k))
+                .collect();
             o.voxels.retain(|k| !left_in_room(k));
-            assert!(o.voxels.len() < n);
+            assert!(!left.is_empty());
             let (mut w, r) = PhysicsScene::from_scene(&s).unwrap();
             assert!(!r.held.contains(&id));
             w.wake_objects();
@@ -342,6 +348,21 @@ mod scanned_objects {
             assert!(
                 moved < 0.02,
                 "inner column {inner_column}: the books moved {moved} m on their own"
+            );
+            // What was left behind goes with them (on the real scan a thrown
+            // ball hit the roll's static stand and the roll would not move).
+            for k in &left {
+                assert!(
+                    !w.grid().get(*k),
+                    "inner column {inner_column}: {k:?} stayed in the room"
+                );
+            }
+            w.kick_object(id, [1.0, 0.0, 0.0]);
+            run(&mut w, 1.0);
+            let moved = bones_moved(&w, id);
+            assert!(
+                moved > 0.1,
+                "inner column {inner_column}: knocked, the books moved only {moved} m"
             );
         }
     }

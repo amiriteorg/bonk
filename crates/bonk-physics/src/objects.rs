@@ -50,6 +50,21 @@ pub struct ObjectReport {
     pub held: Vec<u16>,
 }
 
+const NEIGHBOURS_26: [[i32; 3]; 26] = {
+    let mut out = [[0; 3]; 26];
+    let mut n = 0;
+    let mut i = 0;
+    while i < 27 {
+        let d = [i / 9 - 1, (i / 3) % 3 - 1, i % 3 - 1];
+        if !(d[0] == 0 && d[1] == 0 && d[2] == 0) {
+            out[n] = d;
+            n += 1;
+        }
+        i += 1;
+    }
+    out
+};
+
 /// Share of an object's footprint that must rest on something (the room or
 /// another free object) for it to be a loose thing.
 const MIN_SUPPORT: f32 = 0.2;
@@ -110,7 +125,58 @@ impl PhysicsScene {
                 statics.set(k, false);
             }
         }
-        let voxels_of: Vec<&[[i32; 3]]> = candidates.iter().map(|o| &o.voxels[..]).collect();
+        // Parts of a thing segmentation left in the room (a real scan's
+        // kitchen roll kept its stand and top static: the roll stood, but a
+        // thrown ball hit the stand and the roll could not be knocked over).
+        // Grow each object through the room voxels it touches, within its own
+        // footprint and never below its lowest layer (so not into what it
+        // stands on); if that would take more than half its own size, it is
+        // reaching into a wall or a table, and takes nothing.
+        let mut claimed: HashMap<[i32; 3], usize> = HashMap::new();
+        let mut voxels_of: Vec<Vec<[i32; 3]>> = Vec::with_capacity(candidates.len());
+        for (i, o) in candidates.iter().enumerate() {
+            let mut all = o.voxels.clone();
+            let lo = o
+                .voxels
+                .iter()
+                .fold([i32::MAX; 3], |a, k| [0, 1, 2].map(|j| a[j].min(k[j])));
+            let hi = o
+                .voxels
+                .iter()
+                .fold([i32::MIN; 3], |a, k| [0, 1, 2].map(|j| a[j].max(k[j])));
+            let inside = |k: [i32; 3]| {
+                k[0] >= lo[0] - 1
+                    && k[0] <= hi[0] + 1
+                    && k[2] >= lo[2] - 1
+                    && k[2] <= hi[2] + 1
+                    && k[1] >= lo[1]
+                    && k[1] <= hi[1] + 2
+            };
+            let mut seen: std::collections::HashSet<[i32; 3]> = o.voxels.iter().copied().collect();
+            let mut queue: Vec<[i32; 3]> = o.voxels.clone();
+            let mut grown = Vec::new();
+            let cap = o.voxels.len() / 2;
+            while let Some(k) = queue.pop() {
+                for d in NEIGHBOURS_26 {
+                    let n = [k[0] + d[0], k[1] + d[1], k[2] + d[2]];
+                    if inside(n) && statics.get(n) && !claimed.contains_key(&n) && seen.insert(n) {
+                        grown.push(n);
+                        queue.push(n);
+                    }
+                }
+                if grown.len() > cap {
+                    break;
+                }
+            }
+            if grown.len() <= cap {
+                for &k in &grown {
+                    statics.set(k, false);
+                    claimed.insert(k, i);
+                }
+                all.extend(grown);
+            }
+            voxels_of.push(all);
+        }
         // A loose thing rests on something: the room, or another loose thing
         // that does (a book on a book on the desk). On the real scans, pieces
         // of floor taken for objects left a hole the size of themselves and
@@ -121,10 +187,10 @@ impl PhysicsScene {
         loop {
             let mut changed = false;
             for (i, _) in candidates.iter().enumerate() {
-                if !free[i] && supported(voxels_of[i], &solid) {
+                if !free[i] && supported(&voxels_of[i], &solid) {
                     free[i] = true;
                     changed = true;
-                    for &k in voxels_of[i] {
+                    for &k in &voxels_of[i] {
                         solid.set(k, true);
                     }
                 }
@@ -135,7 +201,7 @@ impl PhysicsScene {
         }
         let mut held = Vec::new();
         for (i, o) in candidates.iter().enumerate().filter(|(i, _)| !free[*i]) {
-            for &k in voxels_of[i] {
+            for &k in &voxels_of[i] {
                 statics.set(k, true);
             }
             held.push(o.id);
@@ -152,7 +218,14 @@ impl PhysicsScene {
         };
         world.splat_bones = vec![0; scene.splats.len()];
         for (i, o) in candidates.iter().enumerate().filter(|(i, _)| free[*i]) {
-            let members: Vec<usize> = (0..ids.len()).filter(|&s| ids[s] == o.id).collect();
+            let mut members: Vec<usize> = (0..ids.len()).filter(|&s| ids[s] == o.id).collect();
+            // Room splats in the voxels it grew into go with it.
+            if !claimed.is_empty() {
+                members.extend((0..ids.len()).filter(|&s| {
+                    ids[s] == 0
+                        && claimed.get(&field.grid.key_of(scene.splats.positions[s])) == Some(&i)
+                }));
+            }
             if members.is_empty() {
                 continue;
             }
@@ -185,9 +258,18 @@ impl PhysicsScene {
                 let n = world.add_cloth(o.id, &centres, &pts, &members, mass, sim)?;
                 report.cloth.push((o.id, o.label.clone(), n, mass));
             } else {
-                // A ball's voxels make a lumpy shape that will not roll.
-                let round = o.label == "ball";
-                world.add_rigid(o.id, voxels_of[i], round, &members, mass, sim)?;
+                // A ball's voxels make a lumpy shape that will not roll. Only
+                // a roundish one, though: a real scan's 10×7×8 cm "ball" (a
+                // shape guess) rolled off the table as a sphere.
+                let ext = |j: usize| {
+                    let (a, b) = voxels_of[i]
+                        .iter()
+                        .fold((i32::MAX, i32::MIN), |(a, b), k| (a.min(k[j]), b.max(k[j])));
+                    (b - a + 1) as f32
+                };
+                let (ex, ey, ez) = (ext(0), ext(1), ext(2));
+                let round = o.label == "ball" && ex.max(ey).max(ez) <= 1.25 * ex.min(ey).min(ez);
+                world.add_rigid(o.id, &voxels_of[i], round, &members, mass, sim)?;
                 report.rigid.push((o.id, o.label.clone(), mass));
             }
         }
