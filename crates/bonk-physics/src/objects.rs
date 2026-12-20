@@ -110,10 +110,13 @@ impl PhysicsScene {
                 statics.set(k, false);
             }
         }
-        // Room voxels inside an object's hull are the object's: segmentation
-        // can leave part of a thing in the room (a real scan's kitchen roll
-        // kept 129 of its voxels static inside its own shape). Left there, the
-        // overlap pushed the body down through a table top 2–4 voxels thick.
+        // Room voxels inside an object are the object's: segmentation can
+        // leave part of a thing in the room (a real scan's kitchen roll kept
+        // part of itself static inside its own shape; the overlap pushed the
+        // body down through a table top 2–4 voxels thick). Inside = in the
+        // hull of its voxels *and* between its own lowest and highest voxel in
+        // that column: with the hull alone, objects reached across gaps into
+        // table, wall and floor (one took 2,403 voxels, owning 1,189).
         let vs = field.grid.voxel_size;
         let mut absorbed: HashMap<[i32; 3], usize> = HashMap::new();
         let mut voxels_of: Vec<Vec<[i32; 3]>> = Vec::with_capacity(candidates.len());
@@ -130,6 +133,16 @@ impl PhysicsScene {
                         })
                     })
                     .collect();
+            let mut span: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
+            for k in &o.voxels {
+                let e = span.entry((k[0], k[2])).or_insert((k[1], k[1]));
+                e.0 = e.0.min(k[1]);
+                e.1 = e.1.max(k[1]);
+            }
+            let enclosed = |k: [i32; 3]| {
+                span.get(&(k[0], k[2]))
+                    .is_some_and(|&(lo, hi)| lo < k[1] && k[1] < hi)
+            };
             if let Some(hull) = SharedShape::convex_hull(&corners) {
                 let lo = o
                     .voxels
@@ -144,6 +157,7 @@ impl PhysicsScene {
                         for z in lo[2]..=hi[2] {
                             let k = [x, y, z];
                             if statics.get(k)
+                                && enclosed(k)
                                 && !absorbed.contains_key(&k)
                                 && hull.contains_local_point(v(field.grid.center_of(k)))
                             {
