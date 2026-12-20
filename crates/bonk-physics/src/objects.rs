@@ -110,67 +110,7 @@ impl PhysicsScene {
                 statics.set(k, false);
             }
         }
-        // Room voxels inside an object are the object's: segmentation can
-        // leave part of a thing in the room (a real scan's kitchen roll kept
-        // part of itself static inside its own shape; the overlap pushed the
-        // body down through a table top 2–4 voxels thick). Inside = in the
-        // hull of its voxels *and* between its own lowest and highest voxel in
-        // that column: with the hull alone, objects reached across gaps into
-        // table, wall and floor (one took 2,403 voxels, owning 1,189).
-        let vs = field.grid.voxel_size;
-        let mut absorbed: HashMap<[i32; 3], usize> = HashMap::new();
-        let mut voxels_of: Vec<Vec<[i32; 3]>> = Vec::with_capacity(candidates.len());
-        for (i, o) in candidates.iter().enumerate() {
-            let mut all = o.voxels.clone();
-            let corners: Vec<Vector> =
-                o.voxels
-                    .iter()
-                    .flat_map(|&k| {
-                        let c = field.grid.center_of(k);
-                        (0..8).map(move |b| {
-                            v([0, 1, 2]
-                                .map(|j| c[j] + if (b >> j) & 1 == 0 { -0.5 } else { 0.5 } * vs))
-                        })
-                    })
-                    .collect();
-            let mut span: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
-            for k in &o.voxels {
-                let e = span.entry((k[0], k[2])).or_insert((k[1], k[1]));
-                e.0 = e.0.min(k[1]);
-                e.1 = e.1.max(k[1]);
-            }
-            let enclosed = |k: [i32; 3]| {
-                span.get(&(k[0], k[2]))
-                    .is_some_and(|&(lo, hi)| lo < k[1] && k[1] < hi)
-            };
-            if let Some(hull) = SharedShape::convex_hull(&corners) {
-                let lo = o
-                    .voxels
-                    .iter()
-                    .fold([i32::MAX; 3], |a, k| [0, 1, 2].map(|j| a[j].min(k[j])));
-                let hi = o
-                    .voxels
-                    .iter()
-                    .fold([i32::MIN; 3], |a, k| [0, 1, 2].map(|j| a[j].max(k[j])));
-                for x in lo[0]..=hi[0] {
-                    for y in lo[1]..=hi[1] {
-                        for z in lo[2]..=hi[2] {
-                            let k = [x, y, z];
-                            if statics.get(k)
-                                && enclosed(k)
-                                && !absorbed.contains_key(&k)
-                                && hull.contains_local_point(v(field.grid.center_of(k)))
-                            {
-                                statics.set(k, false);
-                                absorbed.insert(k, i);
-                                all.push(k);
-                            }
-                        }
-                    }
-                }
-            }
-            voxels_of.push(all);
-        }
+        let voxels_of: Vec<&[[i32; 3]]> = candidates.iter().map(|o| &o.voxels[..]).collect();
         // A loose thing rests on something: the room, or another loose thing
         // that does (a book on a book on the desk). On the real scans, pieces
         // of floor taken for objects left a hole the size of themselves and
@@ -181,10 +121,10 @@ impl PhysicsScene {
         loop {
             let mut changed = false;
             for (i, _) in candidates.iter().enumerate() {
-                if !free[i] && supported(&voxels_of[i], &solid) {
+                if !free[i] && supported(voxels_of[i], &solid) {
                     free[i] = true;
                     changed = true;
-                    for &k in &voxels_of[i] {
+                    for &k in voxels_of[i] {
                         solid.set(k, true);
                     }
                 }
@@ -195,7 +135,7 @@ impl PhysicsScene {
         }
         let mut held = Vec::new();
         for (i, o) in candidates.iter().enumerate().filter(|(i, _)| !free[*i]) {
-            for &k in &voxels_of[i] {
+            for &k in voxels_of[i] {
                 statics.set(k, true);
             }
             held.push(o.id);
@@ -211,20 +151,8 @@ impl PhysicsScene {
             ..Default::default()
         };
         world.splat_bones = vec![0; scene.splats.len()];
-        // Room splats in absorbed voxels go with their object.
-        let mut extra: Vec<Vec<usize>> = vec![Vec::new(); candidates.len()];
-        if !absorbed.is_empty() {
-            for (s, &id) in ids.iter().enumerate() {
-                if id == 0
-                    && let Some(&i) = absorbed.get(&field.grid.key_of(scene.splats.positions[s]))
-                {
-                    extra[i].push(s);
-                }
-            }
-        }
         for (i, o) in candidates.iter().enumerate().filter(|(i, _)| free[*i]) {
-            let mut members: Vec<usize> = (0..ids.len()).filter(|&s| ids[s] == o.id).collect();
-            members.extend_from_slice(&extra[i]);
+            let members: Vec<usize> = (0..ids.len()).filter(|&s| ids[s] == o.id).collect();
             if members.is_empty() {
                 continue;
             }
@@ -257,18 +185,9 @@ impl PhysicsScene {
                 let n = world.add_cloth(o.id, &centres, &pts, &members, mass, sim)?;
                 report.cloth.push((o.id, o.label.clone(), n, mass));
             } else {
-                let q = 0.4 * vs;
-                let corners: Vec<Vec3> = centres
-                    .iter()
-                    .flat_map(|c| {
-                        (0..8).map(move |b| {
-                            [0, 1, 2].map(|i| c[i] + if (b >> i) & 1 == 0 { -q } else { q })
-                        })
-                    })
-                    .collect();
-                // A ball's voxels make a lumpy polytope that will not roll.
+                // A ball's voxels make a lumpy shape that will not roll.
                 let round = o.label == "ball";
-                world.add_rigid(o.id, &corners, round, &members, mass, sim)?;
+                world.add_rigid(o.id, voxels_of[i], round, &members, mass, sim)?;
                 report.rigid.push((o.id, o.label.clone(), mass));
             }
         }
@@ -286,60 +205,73 @@ impl PhysicsScene {
         lift.min(0.05)
     }
 
-    /// A rigid body shaped by `pts` (its measured geometry): their convex hull,
-    /// or the sphere that fits them when `round`. `members` are its splats.
+    /// A rigid body shaped exactly like its `voxels` (merged into boxes), or
+    /// the sphere that fits them when `round`. `members` are its splats.
+    ///
+    /// Not a convex hull: a thing is rarely convex (a roll on its stand, a
+    /// chair), and a hull swallows whatever lies in its hollows. On a real
+    /// scan a kitchen roll's hull held part of the table and its stand, and
+    /// the overlap pushed the roll down through the table top. Voxel boxes
+    /// never overlap the room: its voxels and the object's are disjoint.
     fn add_rigid(
         &mut self,
         id: u16,
-        pts: &[Vec3],
+        voxels: &[[i32; 3]],
         round: bool,
         members: &[usize],
         mass: f32,
         sim: SimMaterial,
     ) -> Result<(), String> {
+        let vs = self.grid.voxel_size;
+        let centres: Vec<Vec3> = voxels.iter().map(|&k| self.grid.center_of(k)).collect();
         let centroid = scale(
-            pts.iter().fold([0.0; 3], |a, p| add(a, *p)),
-            1.0 / pts.len() as f32,
+            centres.iter().fold([0.0; 3], |a, p| add(a, *p)),
+            1.0 / centres.len().max(1) as f32,
         );
-        // Points just below the surface under them are clamped onto it: a
-        // look trained on photos puts Gaussians on both sides of a desk top,
-        // and lifting the whole body clear of them dropped a monitor 1 cm,
-        // enough to tip it over.
-        let shape: Vec<Vec3> = downsample(pts, 0.01)
-            .into_iter()
-            .map(|mut p| {
-                if let Some(top) = self.surface_below([p[0], p[1] + 0.02, p[2]], 0.04)
-                    && p[1] < top + 0.001
-                {
-                    p[1] = top + 0.001;
-                }
-                p
-            })
-            .collect();
-        let hull_pts: Vec<Vector> = shape.iter().map(|p| v(sub(*p, centroid))).collect();
-        let lo = pts.iter().fold([f32::MAX; 3], |a, p| {
-            [a[0].min(p[0]), a[1].min(p[1]), a[2].min(p[2])]
-        });
-        let hi = pts.iter().fold([f32::MIN; 3], |a, p| {
-            [a[0].max(p[0]), a[1].max(p[1]), a[2].max(p[2])]
-        });
-        let half = [0, 1, 2].map(|i| (0.5 * (hi[i] - lo[i])).max(0.004));
-        let radius = (half[0] + half[1] + half[2]) / 3.0;
-        let built = if round {
-            Some(ColliderBuilder::ball(radius))
+        let lo = voxels
+            .iter()
+            .fold([i32::MAX; 3], |a, k| [0, 1, 2].map(|j| a[j].min(k[j])));
+        let hi = voxels
+            .iter()
+            .fold([i32::MIN; 3], |a, k| [0, 1, 2].map(|j| a[j].max(k[j])));
+        let half = [0, 1, 2].map(|j| 0.5 * (hi[j] - lo[j] + 1) as f32 * vs);
+        let builder = if round {
+            ColliderBuilder::ball((half[0] + half[1] + half[2]) / 3.0)
         } else {
-            ColliderBuilder::convex_hull(&hull_pts)
+            // The object's voxels in a grid of their own, merged into boxes,
+            // each a hair smaller than its voxels so nothing starts touching.
+            let dims = [0, 1, 2].map(|j| (hi[j] - lo[j] + 1) as u32);
+            let origin = [0, 1, 2].map(|j| self.grid.origin[j] + lo[j] as f32 * vs);
+            let mut own = bonk_scene::VoxelGrid::new(origin, vs, dims);
+            for k in voxels {
+                own.set([k[0] - lo[0], k[1] - lo[1], k[2] - lo[2]], true);
+            }
+            let margin = 0.05 * vs;
+            let parts: Vec<(Pose, SharedShape)> = own
+                .greedy_boxes()
+                .iter()
+                .map(|(k, n)| {
+                    let h = [0, 1, 2].map(|j| 0.5 * n[j] as f32 * vs - margin);
+                    let c =
+                        [0, 1, 2].map(|j| origin[j] + k[j] as f32 * vs + 0.5 * n[j] as f32 * vs);
+                    (
+                        Pose::from_translation(v(sub(c, centroid))),
+                        SharedShape::cuboid(h[0], h[1], h[2]),
+                    )
+                })
+                .collect();
+            if parts.is_empty() {
+                return Err("object without voxels".into());
+            }
+            ColliderBuilder::compound(parts)
         };
-        let collider = built
-            .unwrap_or_else(|| ColliderBuilder::cuboid(half[0], half[1], half[2]))
+        let collider = builder
             .friction(sim.friction)
             .restitution(sim.restitution)
             .mass(mass)
             .build();
-        let lift = self.lift_for(&shape);
-        let start = add(centroid, [0.0, lift, 0.0]);
         let rb = RigidBodyBuilder::dynamic()
-            .pose(Pose::from_parts(v(start), Rotation::IDENTITY))
+            .pose(Pose::from_parts(v(centroid), Rotation::IDENTITY))
             .ccd_enabled(true)
             .linear_damping(0.05)
             .angular_damping(0.1)
@@ -348,6 +280,7 @@ impl PhysicsScene {
         let handle = self.world.insert_body(rb);
         self.world.insert_collider(collider, Some(handle));
         let inner = half[0].min(half[1]).min(half[2]);
+        let radius = (half[0] + half[1] + half[2]) / 3.0;
         self.bodies.push(Body {
             handle,
             shape: if round {

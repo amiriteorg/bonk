@@ -300,31 +300,50 @@ mod scanned_objects {
     }
 
     #[test]
-    fn room_voxels_inside_an_object_go_with_it() {
-        // A real scan's kitchen roll left part of itself in the static room,
-        // inside its own shape; the overlap pushed it down through the table.
-        let (mut s, _, _) = messy_room();
-        let id = object_at(&s, [0.79, 0.05, 0.09]);
-        let o = s.objects.iter_mut().find(|o| o.id == id).unwrap();
-        let ys: Vec<i32> = o.voxels.iter().map(|k| k[1]).collect();
-        let (lo, hi) = (*ys.iter().min().unwrap(), *ys.iter().max().unwrap());
-        assert!(hi - lo >= 2, "box only {} voxels tall", hi - lo + 1);
-        let mid = (lo + hi) / 2;
-        let left: Vec<[i32; 3]> = o.voxels.iter().copied().filter(|k| k[1] == mid).collect();
-        o.voxels.retain(|k| k[1] != mid);
-        assert!(!left.is_empty());
-        let (mut w, r) = PhysicsScene::from_scene(&s).unwrap();
-        assert!(!r.held.contains(&id));
-        for k in &left {
+    fn part_of_a_thing_left_in_the_room_does_not_push_it_away() {
+        // A real scan's kitchen roll on its stand: segmentation left the
+        // stand and part of the roll in the static room, inside the roll's
+        // convex hull, and the overlap pushed the roll down through the
+        // table. Here the middle layer of a stack of books on the desk, and
+        // then a column through it, stay in the room.
+        for inner_column in [false, true] {
+            let (mut s, _, _) = messy_room();
+            // The books on the desk: a thin desk top under them, as under the roll.
+            let id = object_at(&s, [-0.45, 0.78, -0.52]);
+            let o = s.objects.iter_mut().find(|o| o.id == id).unwrap();
+            let lo = o
+                .voxels
+                .iter()
+                .fold([i32::MAX; 3], |a, k| [0, 1, 2].map(|j| a[j].min(k[j])));
+            let hi = o
+                .voxels
+                .iter()
+                .fold([i32::MIN; 3], |a, k| [0, 1, 2].map(|j| a[j].max(k[j])));
             assert!(
-                !w.grid().get(*k),
-                "voxel {k:?} of the box is still part of the room"
+                hi[1] - lo[1] >= 2 && hi[0] - lo[0] >= 4,
+                "box {lo:?}..{hi:?}"
+            );
+            let mid = [0, 1, 2].map(|j| (lo[j] + hi[j]) / 2);
+            let left_in_room = |k: &[i32; 3]| {
+                if inner_column {
+                    (k[0] - mid[0]).abs() <= 1 && (k[2] - mid[2]).abs() <= 1
+                } else {
+                    k[1] == mid[1]
+                }
+            };
+            let n = o.voxels.len();
+            o.voxels.retain(|k| !left_in_room(k));
+            assert!(o.voxels.len() < n);
+            let (mut w, r) = PhysicsScene::from_scene(&s).unwrap();
+            assert!(!r.held.contains(&id));
+            w.wake_objects();
+            run(&mut w, 2.0);
+            let moved = bones_moved(&w, id);
+            assert!(
+                moved < 0.02,
+                "inner column {inner_column}: the books moved {moved} m on their own"
             );
         }
-        w.wake_objects();
-        run(&mut w, 2.0);
-        let moved = bones_moved(&w, id);
-        assert!(moved < 0.02, "the box moved {moved} m on its own");
     }
 
     #[test]
