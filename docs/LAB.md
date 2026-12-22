@@ -87,7 +87,7 @@ compared the modes yet.**
 ## From one demonstration to a policy
 
 ```sh
-uv run bonk-teleop multiply ~/bonk-lab/panda-cube ~/many --count 150
+uv run bonk-teleop multiply ~/bonk-lab/panda-cube ~/many --count 150 --push
 uv run --with 'lerobot[dataset]==0.7.1' bonk-teleop train ~/many ~/policy   # Python 3.12, 1 GB
 uv run --with 'lerobot[dataset]==0.7.1' bonk-teleop eval ~/policy
 uv run --with 'lerobot[dataset]==0.7.1' bonk-teleop lab --policy ~/policy   # run it, correct it
@@ -104,13 +104,19 @@ does **not** carry over to the much smaller SO-101 (0 of 20).
 checkpoint. It sees only the cameras and the joints.
 
 **Result:** one recording of the cube task became 150, and a policy trained on those for 46
-minutes on an Apple M5 Pro (`--steps 10000`) succeeded on **47 of 50** layouts it had not seen. Driving
-live, it did 3 of 3, and 3 of 3 when somebody took over for a second and let go.
+minutes on an Apple M5 Pro (`--steps 10000`). Layouts and nudges were new to it:
 
-It is easily thrown off, though. Nudged sideways by 1.2 cm as it was about to grasp, it failed 6
-of 12 times, and by 3 cm every time: it had never seen itself off course. `multiply --push` is
-meant to fix that. It shoves the arm now and then, but records the command that was right without
-the shove ([DART](https://arxiv.org/abs/1703.09327)). Whether it helps has not been measured yet.
+| Succeeded | without `--push` | with `--push` |
+|---|---|---|
+| Left alone | 47 of 50 | 50 of 50 |
+| Nudged 0.6 cm off course for a second, just before the grasp | 12 of 12 | 12 of 12 |
+| Nudged 1.5 cm | 7 of 12 | 12 of 12 |
+| Nudged 3.5 cm | 0 of 12 | 2 of 12 |
+
+`--push` shoves the arm now and then while it repeats your recording, but records the command that
+was right without the shove, so the policy learns to come back
+([DART](https://arxiv.org/abs/1703.09327)). This is one training run of each, on one task. Neither
+policy tries again after it has closed the gripper on nothing.
 
 It needs a file of object positions that Bonk saves next to each recording, in `bonk/`. LeRobot
 ignores that folder. Datasets recorded before the Lab do not have it.
