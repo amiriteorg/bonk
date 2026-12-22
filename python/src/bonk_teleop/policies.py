@@ -147,6 +147,16 @@ class Learned(Policy):
 
         return cls(*load(folder))
 
+    def check(self, world, images: dict[str, np.ndarray]) -> None:
+        """Try it once, since one trained on another robot may want other cameras or joints."""
+        self._reset()
+        try:
+            size = len(self._act(world.state(), images))
+        except (ValueError, RuntimeError) as error:
+            raise Refused(f"This policy does not fit this robot: {str(error).splitlines()[0]}") from error
+        if size != len(world.action()):
+            raise Refused(f"This policy moves {size} joints; this robot has {len(world.action())}")
+
     def begin(self, world) -> None:
         self._reset()
         self._from = self._to = world.action()

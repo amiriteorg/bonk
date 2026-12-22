@@ -69,10 +69,11 @@ Each step is useful by itself.
    *Status:* met on 2026-12-22. The control felt faulty in four ways; 0.1.1 fixes them and
    needs a second try by hand.
 
-3. **Drive in your own room.** `bonk export room.bonk -o room.xml` writes a MuJoCo scene with
-   the same boxes and masses the playground uses, and `bonk teleop --twin room.bonk` finds a
-   free spot for the arm. The dataset records the twin's SHA-256.
-   *Done when* the cube task passes in CI on the synthetic room, and by hand in one real scan.
+3. **Drive in your own room.** `bonk-teleop lab --room room.bonk` reads the scan directly, finds
+   a free spot for the arm and records the scan's SHA-256 with each episode.
+   *Done when* the cube task passes in CI on a synthetic scan, and by hand in one real scan.
+   *Status:* the first half is done ([LAB](LAB.md)). No real scan has been tried. The scan's own
+   objects stay part of the room.
 
 4. **One front door.** `bonk teleop`, the Python package, one version number, and releases for
    Homebrew and PyPI.
@@ -83,8 +84,8 @@ Each step is useful by itself.
    `pull-scans.sh`. Keep the bundle ID `science.bonk.scan`, or the scans on the phone are lost.
    *Done when* scan → drive in that scan works without a cable.
 
-6. **Make it look real.** Render the scan's splats behind the robot in the recorded video.
-   Needs research; not promised.
+6. **Make it look real.** The scan's splats are now drawn as flat patches behind the robot,
+   which is recognisable but rough. Real splat rendering needs research; not promised.
 
 ## Rules that carry over
 

@@ -190,7 +190,7 @@ class OpenDrawer(Task):
     def bodies(self) -> str:
         s = self.s
         w, deep, h = 0.09 * s, 0.09 * s, 0.045 * s
-        side = f'type="box" rgba=".72 .60 .46 1" friction="0.3 0.005 0.0001"'
+        side = 'type="box" rgba=".72 .60 .46 1" friction="0.3 0.005 0.0001"'
         bar = max(0.007 * s, 0.005)
         return (
             f'<body name="cabinet" pos="{self.cx + 0.2 * s} {self.cy} 0">'

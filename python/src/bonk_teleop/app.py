@@ -185,7 +185,10 @@ class SimApp:
         self.episodes, self.note, self._best, self._touching = 0, "", 0.0, False
         self._enter(new, self._folder(new))
         if self.dataset and (self.dataset / "meta/info.json").exists():
-            self._open_recorder()
+            try:
+                self._open_recorder()
+            except ValueError as error:  # recorded with other cameras, say: drive, but do not record
+                self.dataset, self.note = None, f"Cannot record here: {error}"
 
     @property
     def recording(self) -> bool:
@@ -445,7 +448,9 @@ class SimApp:
         if name == "learned":
             if not self.trained:
                 raise Refused("Start with --policy FOLDER to use a trained policy")
-            return Learned.load(self.trained)
+            policy = Learned.load(self.trained)
+            policy.check(self.world, {key: self.world.render(camera) for key, camera in cameras(self.world).items()})
+            return policy
         return None
 
     def _reset_scene(self) -> None:

@@ -71,7 +71,7 @@ def test_the_gripper_works_as_low_as_the_arm_goes(robot, tilt):
     world.task._place(world.model, world.data, "cube", world.robot.center[0], 0.3 * world.robot.size, 0.02)
     pos, rot = world.commanded()[0]
     rot = rotvec_to_mat(np.array([0, np.radians(tilt), 0])) @ rot
-    down = np.array([world.robot.center[0], -0.05, world.limits.low[2]])
+    down = np.array([world.robot.center[0], world.robot.center[1] - 0.05, world.limits.low[2]])  # bare table
     for ticks, grip in ((300, 0.0), (90, 1.0), (90, 0.0), (90, 0.5)):
         for _ in range(ticks):
             pos = pos + np.clip(down - pos, -0.003, 0.003)

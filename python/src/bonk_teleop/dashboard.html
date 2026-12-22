@@ -179,7 +179,7 @@
     const set = s.recording ? [["save", "Save"], ["discard", "Discard"]] : [...(s.can_record ? [["record", "Record"]] : []), ["reset", "Reset scene"]];
     choices($("buttons"), set, null, (t) => send({ t }));
     $("buttons").firstChild.className = set.length > 1 ? "primary" : "";
-    $("folder").textContent = s.can_record ? `${s.episodes} ${s.episodes === 1 ? "episode" : "episodes"} in ${lab.folder}` : "Start with --dataset DIR, or `bonk-teleop lab`, to record.";
+    $("folder").textContent = s.can_record ? `${s.episodes} ${s.episodes === 1 ? "episode" : "episodes"} in ${lab.folder}.${catalog && catalog.room ? " They show your scanned room, so think before sharing them." : ""}` : "Start with --dataset DIR, or `bonk-teleop lab`, to record.";
   }
   async function poll() {
     try {

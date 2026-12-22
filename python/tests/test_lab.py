@@ -14,6 +14,7 @@ from bonk_teleop.app import SimApp
 from bonk_teleop.demos import Demo, Replay, run
 from bonk_teleop.desk import DeskHand
 from bonk_teleop.link import PhoneLink
+from bonk_teleop.policies import Learned
 from bonk_teleop.modes import MODES, Assist, Goal
 from bonk_teleop.multiply import multiply
 from bonk_teleop.protocol import PoseSample
@@ -258,6 +259,31 @@ def test_switching_robot_and_task_while_running(lab, tmp_path):
     assert info["total_episodes"] == 1 and info["features"]["action"]["shape"] == [16]
     assert {"observation.images.left_wrist", "observation.images.right_wrist"} <= info["features"].keys()
     assert not (tmp_path / "panda-cube").exists()  # nothing was recorded there
+
+
+def test_a_policy_or_dataset_that_does_not_fit_is_refused(lab, tmp_path, monkeypatch):
+    """Neither may stop the arm that is being driven."""
+    one = lab(scene(), library=tmp_path)
+    one.app.trained = tmp_path
+
+    def picky(state, images):
+        raise ValueError("this policy also wants a head camera")
+
+    for act, why in ((lambda state, images: np.zeros(6), "moves 6 joints"), (picky, "head camera")):
+        monkeypatch.setattr(Learned, "load", lambda folder, act=act: Learned(act, lambda: None))
+        one.go(0.1, {"t": "policy", "name": "learned"})
+        assert one.app.policy is None and why in one.app.note
+
+    (tmp_path / "xarm7-cube/meta").mkdir(parents=True)
+    (tmp_path / "xarm7-cube/meta/info.json").write_text('{"fps": 10, "features": {}, "total_episodes": 1}')
+    one.go(0.05, {"t": "setup", "robot": "xarm7", "task": "cube"})
+    deadline = time.monotonic() + 30
+    while one.app.world.robot.name != "xarm7" and time.monotonic() < deadline:
+        one.go(0.1)
+    assert "Cannot record" in one.app.note and not one.app.recording
+    at = one.at()
+    one.hold(0.4, move=[0, 1, 0])
+    assert np.linalg.norm(one.at() - at) > 0.02
 
 
 def test_nonsense_commands_are_ignored(lab):

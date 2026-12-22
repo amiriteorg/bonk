@@ -85,9 +85,14 @@ CI or a recording proves it.
 | First run on a real Android phone | **Open.** ARCore tracking, camera video, QR scanning and haptics are unmeasured. |
 | Android app | Builds, and its wire format and gripper logic pass unit tests. **Never started**, not even in an emulator. |
 | A person completing a task | The cube, twice, on a real iPhone; once it slipped, once it took a second grasp. Pouring and folding have only been done by a scripted phone. "Pour coffee in five minutes" is a goal, not a measurement. |
-| A policy trained on the data | LeRobot reads and batches the dataset. Nothing has been trained on it. |
 | Real robots | None driven. The ROS 2 node publishes correct topics on Jazzy; MoveIt Servo has not been connected to it. |
 | Isaac Lab | `Se3Phone` is tested for its output, not inside Isaac Lab. |
-| SO-101 pouring and towel folding | The scenes load. The scripted operator fails the towel (0 of 4) and has no pour. |
+| Robots and tasks that do not go together | 46 of the 136 pairs fail at least 1 of 4 layouts, mostly small arms ([grid](LAB.md#robots-and-tasks)). Some may work by hand; the page marks them. |
+| Lab, tried by people | **None yet.** Control modes were compared with a simulated operator. The keyboard was tested in a headless browser, a gamepad not at all. |
+| Assisted mode on a real robot | Uses the simulator's object positions. A camera would have to find them. |
+| Lab in a real scan | Only synthetic scans tried. Clutter, floaters and missing floor may leave no free spot. The scan's objects cannot be picked up. |
+| Humanoid | The G1's arms only: no walking or balance, and two-finger grippers instead of its hands. |
+| Two phones, one for each hand | Not started. One phone drives one arm at a time, or both mirrored. |
+| Modes on the phone | The control mode is chosen on the computer. |
 | Store releases | None. Both apps must be built from source. |
 | Tests in CI | Host only. The iOS, Android and ROS 2 checks are run by hand. |

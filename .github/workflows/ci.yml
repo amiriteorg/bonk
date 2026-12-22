@@ -80,6 +80,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1-mesa-dri libgles2
+      - uses: actions/cache@v4  # robot models, about 300 MB
+        with:
+          path: ~/.cache/bonk-teleop
+          key: menagerie-${{ hashFiles('python/src/bonk_teleop/sim/menagerie.json') }}
       - run: pipx install uv
       - run: uv run pytest
 

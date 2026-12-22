@@ -36,13 +36,9 @@ Phone and computer must be on the same network. Then:
 If forward feels wrong, point the phone where you want forward to be and choose
 **Set forward direction** in the menu.
 
-| Task | Panda | SO-101 |
-|---|---|---|
-| `cube`: put the cube in the tray | yes | yes |
-| `pour`: pour coffee beans from a cup into a bowl | yes | runs, not shown to be doable |
-| `towel`: fold a towel in half | yes | runs, not shown to be doable |
-
-"Yes" means a scripted phone completes it over the real control path (`test_sim.py`).
+There are 17 robots, from the SO-101 to a Unitree G1, and 8 tasks. Which go together, and the
+other ways to drive, are in **[Bonk Lab](LAB.md)**: `uv run bonk-teleop lab` lets you switch
+between them while it runs, and also takes a keyboard or gamepad.
 
 ### If it feels jerky
 
@@ -93,6 +89,7 @@ with `--phone-camera`, and the app says when it does.
 
 | | Checked by |
 |---|---|
+| Modes, policies, scans and more robots | `python/tests/test_lab.py`; see [LAB](LAB.md) |
 | Tasks completed end to end; recorded actions, replayed, repeat the task | `python/tests/test_sim.py` |
 | WebRTC link, pairing, refused and replayed offers, camera timing | `python/tests/test_link.py` |
 | LeRobot 0.7.1 reads, batches and resumes the dataset | `python/tests/test_lerobot_compat.py` |
