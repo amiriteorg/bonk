@@ -29,7 +29,8 @@ Phone and computer must be on the same network. Then:
 
 1. **Hold the pad** and move the phone. Let go and the arm stops; move your hand back
    and take hold again, like lifting a mouse.
-2. **Slide down or pinch** to close the gripper.
+2. **Slide down or pinch** to close the gripper. Small or slow thumb movements are ignored,
+   so it keeps its grip while you carry something.
 3. Tap **Record**, do the task, tap **Save** (or **Discard**). The scene resets.
 
 If forward feels wrong, point the phone where you want forward to be and choose
@@ -42,6 +43,13 @@ If forward feels wrong, point the phone where you want forward to be and choose
 | `towel`: fold a towel in half | yes | runs, not shown to be doable |
 
 "Yes" means a scripted phone completes it over the real control path (`test_sim.py`).
+
+### If it feels jerky
+
+The arm bridges gaps of up to 80 ms in the phone's signal, and stops for longer ones. If the
+page on your computer says **Wi-Fi stutters**, the network is losing or delaying poses. When
+the phone disconnects or you stop the program, it prints how many gaps there were and
+whether the network, the phone or the computer caused them.
 
 ## Use the data
 
@@ -89,13 +97,17 @@ with `--phone-camera`, and the app says when it does.
 | WebRTC link, pairing, refused and replayed offers, camera timing | `python/tests/test_link.py` |
 | LeRobot 0.7.1 reads, batches and resumes the dataset | `python/tests/test_lerobot_compat.py` |
 | ROS 2 Jazzy: poses, twists, gripper and images on real topics | `python/tests/ros2.sh` |
+| Fingertips stay clear of the table, short stalls are bridged, a reset opens the gripper | `test_sim.py`, `test_teleop.py` |
 | iPhone app code pairs, drives and records, in the simulator | `apps/ios-teleop/test.sh` |
 | Android wire format and gripper logic; the app builds | `./gradlew testDebugUnitTest` |
 
-**Not tested yet:** either app on a physical phone, so ARKit and ARCore tracking, real
-camera video, QR scanning and haptics are unproven. The Android app has never been
-started. Nor have real Isaac Lab or a real robot been tried. See
-[GAPS](GAPS.md).
+**On a real iPhone** (18 Pro Max, 2026-12-22): it paired by QR code, streamed about 60 poses a
+second at 30–43 ms, and a person put the cube in the tray in two recorded episodes, which
+LeRobot 0.7.1 read. That session also showed the faults that version 0.1.1 fixes; the fixes
+have not been tried by hand yet.
+
+**Not tested yet:** the Android app has never been started. The phone's own camera video, real
+Isaac Lab and a real robot have not been tried either. See [GAPS](GAPS.md).
 
 ## Others doing this
 

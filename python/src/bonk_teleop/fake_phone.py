@@ -65,6 +65,7 @@ class FakePhone:
         self.hand, self.paint = hand, paint
         self.states: list[dict] = []
         self.haptics: list[str] = []
+        self.grips: list[float] = []
         self.view_frames = 0
         self.last_view: np.ndarray | None = None
         self.muted = False  # stop sending poses, to imitate a dropout
@@ -150,6 +151,8 @@ class FakePhone:
             self.states.append(m)
         elif m["t"] == "haptic":
             self.haptics.append(m["kind"])
+        elif m["t"] == "grip":
+            self.grips.append(m["value"])
 
     async def _watch(self, track) -> None:
         while True:

@@ -101,7 +101,7 @@ in [docs/GAPS.md](docs/GAPS.md).
   2 cloths.
 - Tests: `tests::robots`, `bench pipeline`, `python/examples/rover_explore.py`.
 
-**Teleop** (simulated arms; not yet run on a real phone)
+**Teleop** (simulated arms; driven once from a real iPhone, never from Android)
 - **A scripted phone completes three tasks** with a Panda arm: cube in tray,
   pouring beans, folding a towel. Tests: `python/tests/test_sim.py`.
 - **LeRobot reads and batches the recordings.** Tests: `test_lerobot_compat.py`.

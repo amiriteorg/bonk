@@ -42,6 +42,7 @@ class Robot:
     size: float  # scales the scene: 1.0 is a Panda
     rot_weight: float  # how much IK cares about orientation, against 1 m = 1 rad
     joint_speed: float  # rad/s
+    gravity_compensation: bool  # does the real arm hold up its own weight, or do its servos sag?
 
 
 PANDA = Robot(
@@ -62,6 +63,7 @@ PANDA = Robot(
     size=1.0,
     rot_weight=0.3,
     joint_speed=2.5,
+    gravity_compensation=True,
 )
 
 SO101 = Robot(
@@ -82,6 +84,7 @@ SO101 = Robot(
     size=0.6,
     rot_weight=0.05,  # five joints cannot hold a full pose, so position wins
     joint_speed=3.0,
+    gravity_compensation=False,
 )
 
 ROBOTS = {r.name: r for r in (PANDA, SO101)}
@@ -129,6 +132,9 @@ def load(robot: Robot) -> mujoco.MjSpec:
         spec.camera(robot.wrist_camera).name = "wrist"
     else:
         hand.add_camera(name="wrist", pos=robot.wrist_camera[0], quat=robot.wrist_camera[1], fovy=70)
+    if robot.gravity_compensation:
+        for body in spec.bodies:
+            body.gravcomp = 1
     for key in list(spec.keys):
         spec.delete(key)  # keyframes sized for the bare robot do not fit the composed scene
     return spec

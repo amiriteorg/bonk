@@ -75,13 +75,16 @@ CI or a recording proves it.
 
 - `/opt/data/live-digital-twin-brief.md` (the companion research doc) was not on the build machine. Upstream facts in ADR-0003 were re-verified from the projects' own repos on 2026-12-19.
 
-## Bonk Teleop — built, not yet run on a phone
+## Bonk Teleop — run once on an iPhone, never on Android
 
 | item | status |
 |---|---|
-| **First run on a real iPhone and a real Android phone** | **Open, top priority.** ARKit and ARCore tracking, real camera video, QR scanning, haptics and end-to-end latency are unmeasured. The iOS code has paired, driven and recorded in the simulator (`apps/ios-teleop/test.sh`); its buttons and hold pad have not been touched by a finger. |
+| First run on a real iPhone | **Done 2026-12-22** (18 Pro Max): QR pairing, ARKit tracking, the hold pad, recording; about 60 poses/s at 30–43 ms. Not tried: `--phone-camera`. |
+| **Second run, with the 0.1.1 fixes** | **Open, top priority.** The first run showed short freezes, a grip that loosened while carrying, a gripper that started closed after a reset, and fingertips jammed against the table. All four are fixed in tests, not yet tried by hand. |
+| Cause of the short freezes | Unproven. Poses stopped for 30–100 ms about every 0.52 s. The host does not do this over loopback, and 0.524 s is the period of Apple's peer-to-peer Wi-Fi (AWDL). The host now counts gaps and names their cause. |
+| First run on a real Android phone | **Open.** ARCore tracking, camera video, QR scanning and haptics are unmeasured. |
 | Android app | Builds, and its wire format and gripper logic pass unit tests. **Never started**, not even in an emulator. |
-| A person completing a task | Every completed task so far was done by a scripted phone. "Pour coffee in five minutes" is a goal, not a measurement. |
+| A person completing a task | The cube, twice, on a real iPhone; once it slipped, once it took a second grasp. Pouring and folding have only been done by a scripted phone. "Pour coffee in five minutes" is a goal, not a measurement. |
 | A policy trained on the data | LeRobot reads and batches the dataset. Nothing has been trained on it. |
 | Real robots | None driven. The ROS 2 node publishes correct topics on Jazzy; MoveIt Servo has not been connected to it. |
 | Isaac Lab | `Se3Phone` is tested for its output, not inside Isaac Lab. |

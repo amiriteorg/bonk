@@ -46,7 +46,7 @@ class SimApp:
     def __init__(self, link: PhoneLink, world: World, dataset: Path | None, scale: float = 1.0):
         self.link, self.world = link, world
         self.mapper = TeleopMapper(forward=world.forward, scale=scale, limits=world.limits)
-        self.mapper.reset(*world.tool_pose())
+        self.mapper.reset(*world.tool_pose(), sync_grip=True)
         self.recorder: Recorder | None = None
         self.episodes = 0
         if dataset:
@@ -72,7 +72,7 @@ class SimApp:
         """Real-time loop: 600 Hz physics, 120 Hz control, 30 Hz pictures and recording."""
         dt, per_tick = World.CONTROL_DT, round(1 / World.CONTROL_DT / FPS)
         step, start = 0, time.monotonic()
-        self.mapper.reset(*self.world.ik.forward())
+        self.mapper.reset(*self.world.ik.forward(), sync_grip=True)
         while self.running and (seconds is None or step * dt < seconds):
             ahead = start + step * dt - time.monotonic()
             if ahead > 0:
@@ -152,6 +152,8 @@ class SimApp:
         if state == self._last_state and now - self._last_state_at < 1:
             return
         self._last_state, self._last_state_at = state, now
+        if grip := self.mapper.grip_message():
+            self.link.send(grip)
         self.link.send(
             {
                 "t": "state",
@@ -191,5 +193,6 @@ class SimApp:
             self.mapper.align()
 
     def _reset_scene(self) -> None:
-        self.mapper.reset(*self.world.reset())
+        self.mapper.reset(*self.world.reset(), sync_grip=True)
+        self._last_state_at = 0.0  # tell the phone at once
         self.note, self._best, self._touching = "", 0.0, False

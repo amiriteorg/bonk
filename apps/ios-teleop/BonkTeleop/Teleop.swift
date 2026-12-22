@@ -67,7 +67,7 @@ final class Teleop {
 
     func touch(_ points: [CGPoint]) {
         let was = grip.clutch
-        grip.update(points)
+        grip.update(points, at: PoseSource.now)
         let (clutch, value) = (grip.clutch, Float(grip.grip))
         poses.controls.withLock { ($0.clutch, $0.grip) = (clutch, value) }
         if clutch != was { tap.impactOccurred() }
@@ -139,6 +139,10 @@ final class Teleop {
         case .lost:
             if phase == .connected || phase == .connecting { connect() }
         case .state(let state): host = state
+        case .grip(let value):
+            grip.set(value)
+            let now = Float(grip.grip)
+            poses.controls.withLock { $0.grip = now }
         case .haptic(let kind):
             if kind == "contact" { bump.impactOccurred() }
             if kind == "success" { cheer.notificationOccurred(.success) }

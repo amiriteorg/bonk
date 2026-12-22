@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import mujoco
 import numpy as np
 
@@ -27,6 +29,16 @@ class IK:
         mujoco.mj_kinematics(self.model, self.data)
         mujoco.mj_comPos(self.model, self.data)
         return self.data.site_xpos[self.site].copy(), self.data.site_xmat[self.site].reshape(3, 3).copy()
+
+    def solve_above(self, pos: np.ndarray, rot: np.ndarray, dt: float, clearance: Callable[[], float]) -> np.ndarray:
+        """`solve`, then again a little higher if that leaves `clearance()` below zero."""
+        start = self.q.copy()
+        self.solve(pos, rot, dt)
+        self.forward()
+        if (gap := clearance()) < 0:
+            self.q = start
+            self.solve(pos - [0, 0, gap], rot, dt)
+        return self.q
 
     def solve(self, pos: np.ndarray, rot: np.ndarray, dt: float, iterations: int = 4) -> np.ndarray:
         """Joint positions one control step closer to the target pose."""

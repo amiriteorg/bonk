@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.util.Log
@@ -84,7 +85,7 @@ class Teleop(app: Application) : AndroidViewModel(app), Link.Events {
 
     fun touch(points: List<Pair<Float, Float>>) {
         val was = control.clutch
-        control.update(points)
+        control.update(points, SystemClock.elapsedRealtimeNanos() / 1e9)
         poses.grip = control.grip
         poses.clutch = control.clutch
         held = control.clutch
@@ -170,6 +171,11 @@ class Teleop(app: Application) : AndroidViewModel(app), Link.Events {
                     message.optInt("seconds"), message.optInt("episodes"), message.optBoolean("active"),
                     message.optString("note"),
                 )
+                "grip" -> if (message.has("value")) {
+                    control.set(message.optDouble("value", 0.0).toFloat())
+                    poses.grip = control.grip
+                    grip = control.grip
+                }
                 "haptic" -> buzz(
                     if (message.optString("kind") == "success") VibrationEffect.EFFECT_DOUBLE_CLICK
                     else VibrationEffect.EFFECT_CLICK,

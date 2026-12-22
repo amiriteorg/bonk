@@ -72,7 +72,7 @@
       $("arm").textContent = s.active ? "Following" : { released: "Parked", "signal lost": "Signal lost", "tracking lost": "Tracking lost" }[s.reason] || "Parked";
       $("arm").className = s.active ? "on" : "";
       $("hz").textContent = `${r.pose_hz} Hz`;
-      $("ms").textContent = r.latency_ms == null ? "measuring" : `${Math.max(0, r.latency_ms).toFixed(0)} ms`;
+      $("ms").textContent = r.latency_ms == null ? "measuring" : `${Math.max(0, r.latency_ms).toFixed(0)} ms${r.stalls.network_last_10_s >= 5 ? ", Wi-Fi stutters" : ""}`;
       $("episodes").textContent = s.can_record ? s.episodes : "not recording";
       buttons(s);
     } catch { $("note").textContent = "Bonk Teleop has stopped."; }

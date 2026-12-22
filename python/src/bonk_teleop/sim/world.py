@@ -38,6 +38,8 @@ class World:
     """A robot arm at a table with one task, driven by end-effector targets."""
 
     CONTROL_DT = 1 / 120
+    # Fingertips pressed into the table cannot open or close, so they stop just above it.
+    CLEARANCE = 0.002
 
     def __init__(self, robot: Robot, task_type: type[Task], seed: int | None = None):
         self.robot, self.task = robot, task_type(robot.center, robot.size)
@@ -69,6 +71,10 @@ class World:
         self._grip_act = m.actuator(f"robot/{robot.grip_actuator}").id
         self._tool = m.site("robot/tool").id
         self._fingers = {m.body(f"robot/{b}").id for b in robot.finger_bodies}
+        self._table = m.geom("table").id
+        self._finger_geoms = [i for i in range(m.ngeom) if m.geom_bodyid[i] in self._fingers and m.geom_contype[i]]
+        self._finger_qadr = [m.jnt_qposadr[j] for j in range(m.njnt) if m.jnt_bodyid[j] in self._fingers]
+        self._finger_qadr = [a for a in self._finger_qadr if a not in self._qadr]  # the SO-101's wrist carries a jaw
         self._robot_bodies = {i for i in range(m.nbody) if m.body(i).name.startswith("robot/")}
         self.ik = IK(m, self._tool, joints, robot.home, robot.rot_weight, robot.joint_speed)
         self.grip = 0.0
@@ -102,9 +108,15 @@ class World:
         lo, hi = self.robot.grip_ctrl
         self.data.ctrl[self._grip_act] = lo + self.grip * (hi - lo)
 
+    def _clearance(self) -> float:
+        """How far the fingertips would be above their lowest allowed height, up to 5 cm."""
+        near = (mujoco.mj_geomDistance(self.model, self.ik.data, g, self._table, 0.05, None) for g in self._finger_geoms)
+        return min(near) - self.CLEARANCE
+
     def step(self, target: Target) -> None:
         """Advance CONTROL_DT seconds towards the target."""
-        self.ik.solve(target.pos, target.rot, self.CONTROL_DT)
+        self.ik.data.qpos[self._finger_qadr] = self.data.qpos[self._finger_qadr]  # a jaw can swing down
+        self.ik.solve_above(target.pos, target.rot, self.CONTROL_DT, self._clearance)
         self.grip = target.grip
         self._command()
         for _ in range(self.substeps):
@@ -132,7 +144,7 @@ class World:
     def touching(self) -> bool:
         """A finger is in contact with something that is not the robot or the table."""
         m, d = self.model, self.data
-        table = m.geom("table").id
+        table = self._table
         for a, b in d.contact.geom[: d.ncon]:
             if a == table or b == table:
                 continue

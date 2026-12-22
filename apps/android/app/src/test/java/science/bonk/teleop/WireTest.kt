@@ -68,23 +68,44 @@ class WireTest {
 }
 
 class GripTest {
-    private fun grip(vararg steps: List<Pair<Float, Float>>) = GripControl().apply { steps.forEach(::update) }
+    private fun grip(vararg steps: List<Pair<Float, Float>>) = GripControl().apply { steps.forEach { update(it, 0.0) } }
     private fun p(x: Int, y: Int) = x.toFloat() to y.toFloat()
 
     @Test fun slideDownCloses() {
-        assertEquals(0.5f, grip(listOf(p(50, 20)), listOf(p(50, 80))).grip, 1e-5f)
-        assertEquals(0.5f, grip(listOf(p(50, 20)), listOf(p(50, 80)), listOf(), listOf(p(0, 160))).grip, 1e-5f)
+        assertEquals(0.45f, grip(listOf(p(50, 20)), listOf(p(50, 80))).grip, 1e-5f)
+        assertEquals(0.45f, grip(listOf(p(50, 20)), listOf(p(50, 80)), listOf(), listOf(p(0, 160))).grip, 1e-5f)
     }
 
     @Test fun pushingPastTheEndNeedsNoUndoing() =
-        assertEquals(0.5f, grip(listOf(p(0, 0)), listOf(p(0, 500)), listOf(p(0, 440))).grip, 1e-5f)
+        assertEquals(0.7f, grip(listOf(p(0, 0)), listOf(p(0, 500)), listOf(p(0, 440))).grip, 1e-5f)
 
     @Test fun pinchCloses() =
-        assertEquals(0.75f, grip(listOf(p(0, 0), p(200, 0)), listOf(p(60, 0), p(140, 0))).grip, 1e-5f)
+        assertEquals(0.7f, grip(listOf(p(0, 0), p(200, 0)), listOf(p(60, 0), p(140, 0))).grip, 1e-5f)
 
     @Test fun addingAFingerDoesNotMoveTheGripper() {
         val g = grip(listOf(p(50, 0)), listOf(p(50, 60)), listOf(p(50, 60), p(300, 20)), listOf(p(300, 20)))
         assertTrue(g.clutch)
+        assertEquals(0.45f, g.grip, 1e-5f)
+    }
+
+    /** On a real phone the gripper opened from 0.89 to 0.63 in 5 s of carrying, and dropped the cube. */
+    @Test fun aCreepingWobblyThumbKeepsItsGrip() {
+        val g = grip(listOf(p(50, 100)), listOf(p(50, 300)))
+        for (i in 1..600) {
+            val t = i / 60.0
+            g.update(listOf(50f to (300 - 8 * t + 4 * Math.sin(2 * Math.PI * 2 * t)).toFloat()), t)
+        }
+        assertEquals(1f, g.grip, 0f)
+        g.update(listOf(p(50, 220 - 80)), 10.2) // a real slide up still opens it
+        assertTrue(g.grip < 0.6f)
+    }
+
+    @Test fun theComputerCanOpenIt() {
+        val g = grip(listOf(p(0, 0)), listOf(p(0, 200)))
+        g.set(0f)
+        g.update(listOf(p(0, 202)), 0.0)
+        assertEquals(0f, g.grip, 0f)
+        g.update(listOf(p(0, 266)), 0.0)
         assertEquals(0.5f, g.grip, 1e-5f)
     }
 }

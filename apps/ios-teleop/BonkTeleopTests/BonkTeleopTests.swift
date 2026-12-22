@@ -85,27 +85,48 @@ struct PoseTests {
 
 struct GripTests {
     private func grip(_ steps: [[CGPoint]]) -> GripControl {
-        steps.reduce(into: GripControl()) { $0.update($1) }
+        steps.reduce(into: GripControl()) { $0.update($1, at: 0) }
     }
     private func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
 
     @Test func slideDownCloses() {
         let g = grip([[p(50, 20)], [p(50, 80)]])
-        #expect(g.clutch && abs(g.grip - 0.5) < 1e-6)
-        #expect(abs(grip([[p(50, 20)], [p(50, 80)], [], [p(0, 160)]]).grip - 0.5) < 1e-6)  // lifting keeps it
+        #expect(g.clutch && abs(g.grip - 0.45) < 1e-6)
+        #expect(abs(grip([[p(50, 20)], [p(50, 80)], [], [p(0, 160)]]).grip - 0.45) < 1e-6)  // lifting keeps it
     }
 
     @Test func pushingPastTheEndNeedsNoUndoing() {
-        #expect(abs(grip([[p(0, 0)], [p(0, 500)], [p(0, 440)]]).grip - 0.5) < 1e-6)
+        #expect(abs(grip([[p(0, 0)], [p(0, 500)], [p(0, 440)]]).grip - 0.7) < 1e-6)
     }
 
     @Test func pinchCloses() {
-        #expect(abs(grip([[p(0, 0), p(200, 0)], [p(60, 0), p(140, 0)]]).grip - 0.75) < 1e-6)
+        #expect(abs(grip([[p(0, 0), p(200, 0)], [p(60, 0), p(140, 0)]]).grip - 0.7) < 1e-6)
     }
 
     @Test func addingAFingerDoesNotMoveTheGripper() {
         let g = grip([[p(50, 0)], [p(50, 60)], [p(50, 60), p(300, 20)], [p(300, 20)]])
-        #expect(g.clutch && abs(g.grip - 0.5) < 1e-6)
+        #expect(g.clutch && abs(g.grip - 0.45) < 1e-6)
+    }
+
+    /// On a real phone the gripper opened from 0.89 to 0.63 in 5 s of carrying, and dropped the cube.
+    @Test func aCreepingWobblyThumbKeepsItsGrip() {
+        var g = grip([[p(50, 100)], [p(50, 300)]])
+        for i in 1...600 {
+            let t = Double(i) / 60
+            g.update([p(50, 300 - 8 * t + 4 * sin(2 * .pi * 2 * t))], at: t)
+        }
+        #expect(g.grip == 1)
+        g.update([p(50, 220 - 80)], at: 10.2)  // a real slide up still opens it
+        #expect(g.grip < 0.6)
+    }
+
+    @Test func theComputerCanOpenIt() {
+        var g = grip([[p(0, 0)], [p(0, 200)]])
+        g.set(0)
+        g.update([p(0, 202)], at: 0)
+        #expect(g.clutch && g.grip == 0)
+        g.update([p(0, 266)], at: 0)
+        #expect(abs(g.grip - 0.5) < 1e-6)
     }
 }
 
