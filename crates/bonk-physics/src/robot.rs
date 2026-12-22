@@ -957,7 +957,7 @@ impl PhysicsScene {
                 [l.x, l.y, l.z],
                 [a.x, a.y, a.z],
                 mass,
-                crate::STEP_DT,
+                self.dt,
             );
             for (rot, th) in r.rotors.iter_mut().zip(t) {
                 rot.thrust = th.clamp(0.0, rot.spec.max_thrust);
@@ -1032,19 +1032,25 @@ impl PhysicsScene {
         world.into_iter().chain(voxels).fold(range, f32::min)
     }
 
-    pub fn robot_obs(&self, id: usize) -> Result<RobotObs, String> {
+    /// Pose and velocity of a robot's base (without reading its sensors).
+    pub fn robot_base(&self, id: usize) -> Result<BaseState, String> {
         let r = self.robots.get(id).ok_or("no such robot")?;
         let root = &self.world.bodies[r.root];
         let tf = Tf::of_body(root);
         let (l, a) = (root.linvel(), root.angvel());
         let fwd = quat_rotate(tf.rot, [1.0, 0.0, 0.0]);
-        let base = BaseState {
+        Ok(BaseState {
             position: tf.pos,
             orientation: tf.rot,
             linear_velocity: [l.x, l.y, l.z],
             angular_velocity: [a.x, a.y, a.z],
-            yaw: (-fwd[2]).atan2(fwd[0]),
-        };
+            yaw: libm::atan2f(-fwd[2], fwd[0]),
+        })
+    }
+
+    pub fn robot_obs(&self, id: usize) -> Result<RobotObs, String> {
+        let base = self.robot_base(id)?;
+        let r = self.robots.get(id).ok_or("no such robot")?;
         let mut obs = RobotObs {
             name: r.name.clone(),
             kind: r.kind.clone(),
@@ -1099,7 +1105,8 @@ impl PhysicsScene {
                             } else {
                                 -fov / 2.0 + fov * i as f32 / (n - 1) as f32
                             };
-                            let d = quat_rotate(sensor.rot, [ang.cos(), ang.sin(), 0.0]);
+                            let d =
+                                quat_rotate(sensor.rot, [libm::cosf(ang), libm::sinf(ang), 0.0]);
                             self.cast_excluding(sensor.pos, d, range, &r.bodies)
                         })
                         .collect();
@@ -1111,7 +1118,7 @@ impl PhysicsScene {
                     fov,
                     range,
                 } => {
-                    let fx = (width as f32 / 2.0) / (fov / 2.0).tan();
+                    let fx = (width as f32 / 2.0) / libm::tanf(fov / 2.0);
                     let mut depth = Vec::with_capacity((width * height) as usize);
                     for vy in 0..height {
                         for ux in 0..width {
@@ -1191,7 +1198,10 @@ impl PhysicsScene {
                     };
                     let p = add(
                         sensor.pos,
-                        scale(quat_rotate(sensor.rot, [ang.cos(), ang.sin(), 0.0]), d),
+                        scale(
+                            quat_rotate(sensor.rot, [libm::cosf(ang), libm::sinf(ang), 0.0]),
+                            d,
+                        ),
                     );
                     out.extend_from_slice(&p);
                 }
@@ -1263,7 +1273,7 @@ fn joint_angle(world: &PhysicsWorld, j: &Joint) -> f32 {
     } else {
         (q[0], q[3])
     };
-    2.0 * x.atan2(w)
+    2.0 * libm::atan2f(x, w)
 }
 
 fn joint_state(world: &PhysicsWorld, j: &Joint) -> (f32, f32) {

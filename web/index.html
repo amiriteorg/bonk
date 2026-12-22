@@ -42,6 +42,7 @@
   button:hover { background: rgba(255,255,255,0.12); }
   button.on { background: var(--accent); color: #1b1300; border-color: var(--accent); font-weight: 600; }
   button.primary { border-color: var(--accent); color: var(--accent); }
+  .row[hidden] { display: none; }
   label.small { color: var(--dim); font-size: 11.5px; display: block; margin-top: 8px; }
   .stats { font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--dim); margin-top: 8px;
     border-top: 1px solid var(--line); padding-top: 8px; white-space: pre-wrap; }
@@ -65,6 +66,17 @@
     background: rgba(0,0,0,0.35); border: 1px solid var(--line); border-radius: 8px; padding: 8px; tab-size: 2; }
   #obsView { margin: 0; max-height: 22vh; overflow: auto; font: 11px/1.4 ui-monospace, Menlo, monospace; color: var(--dim); white-space: pre-wrap; }
   #robotList { color: var(--dim); }
+  #labPanel { top: 12px; right: 12px; width: min(600px, calc(100vw - 304px)); max-height: calc(100vh - 24px); overflow: auto;
+    background: rgba(18, 20, 26, 0.96); z-index: 3; }
+  #labPanel h1 { flex: 1; }
+  #labText { width: 100%; min-height: 34vh; resize: vertical; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text);
+    background: rgba(0,0,0,0.35); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+  #labThing { max-width: 100%; }
+  #labStatus { color: var(--dim); min-height: 1.4em; font-variant-numeric: tabular-nums; }
+  #labStatus.warn { color: var(--warn); }
+  #labReport:not(:empty) { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 14px; }
+  @media (max-width: 760px) { #labPanel { left: 8px; width: auto; right: 8px; top: calc(8px + env(safe-area-inset-top));
+    max-height: calc(100vh - 16px - env(safe-area-inset-top)); } }
   @media (max-width: 760px) { #codePanel { left: 12px; width: auto; top: auto; bottom: 12px; max-height: 60vh; } }
   #objects { margin-top: 6px; border-top: 1px solid var(--line); padding-top: 6px; }
   #objects .small { color: var(--dim); font-size: 11.5px; margin-bottom: 4px; }
@@ -76,7 +88,7 @@
   @media (max-width: 760px) {
     #hud { top: auto; left: 8px; right: 8px; bottom: calc(8px + env(safe-area-inset-bottom)); width: auto;
       max-height: 58vh; border-radius: 16px; padding: 10px 12px; }
-    #hud:not(.open) > :not(.head):not(#tools) { display: none; }
+    #hud:not(.open) > :not(.head):not(#tools):not(#arrange) { display: none; }
     #hud:not(.open) .head .sub { display: none; }
     #sheetToggle { display: block; }
     #hud #tools { flex-wrap: nowrap; overflow-x: auto; margin-bottom: 0; }
@@ -124,6 +136,14 @@
     <button data-tool="box" title="2">■ Crate</button>
     <button data-tool="domino" title="3">▮ Dominoes</button>
     <button data-tool="orbit" title="4">⟲ Look</button>
+    <button data-tool="arrange" title="5: move furniture, or take it away">✥ Rearrange</button>
+  </div>
+  <div class="row" id="arrange" hidden>
+    <button id="turnL" title="Q: turn left">↺ Turn</button>
+    <button id="turnR" title="E: turn right">↻ Turn</button>
+    <button id="takeAway" title="Delete">Remove</button>
+    <button id="undo" title="Z: take back the last change">Undo</button>
+    <button id="arranged" class="primary" title="Physics starts in the new room">Done</button>
   </div>
   <label class="small">Material <span id="massinfo" class="mass"></span></label>
   <div class="row">
@@ -145,13 +165,22 @@
     <button data-style="toon" title="Flat colour bands">Toon</button>
     <button data-style="toy" title="A toy-block world: the room in calm clay, the things you can knock about in colour">Bonk</button>
   </div>
+  <label class="small" for="mood">Light</label>
   <div class="row">
+    <select id="mood"></select>
+    <button data-tool="lamp" id="lamp" title="Then tap where it should hang (up to four)">+ Lamp</button>
+    <button id="noLamps">Remove lamps</button>
+  </div>
+  <div class="row">
+    <button id="inside" title="I: look past the ceiling and the walls in front">See inside</button>
     <button id="voxels" title="V">Collision voxels</button>
     <button id="pause" title="Space">Pause</button>
   </div>
   <div class="row">
     <button id="replay" class="primary" title="Replay a recorded phone scan of a messy room: fusion, segmentation and physics, live">Replay phone scan</button>
     <button id="room" title="The messy room, already scanned">Messy room</button>
+    <button id="lounge" title="A living room to rearrange">Living room</button>
+    <button id="kitchen" title="A run of cupboards: tap a door or a drawer to open it">Kitchen</button>
   </div>
   <div id="objects" hidden></div>
   <label class="small">Robots — click “+”, then click where to put it</label>
@@ -170,6 +199,16 @@
     <button id="open">Open .bonk / .bonkcap / .spz / .ply…</button>
     <button id="save" title="Save the scene as a .bonk bundle">Save .bonk</button>
     <input id="file" type="file" accept=".bonk,.bonkcap,.spz,.ply" hidden>
+  </div>
+  <label class="small">Ask what would happen, and how sure that is</label>
+  <div class="row">
+    <button id="lab" class="primary" title="Run an experiment in this room, many times over">Lab…</button>
+  </div>
+  <label class="small">Take it to another simulator, physics and all</label>
+  <div class="row">
+    <button id="mjcf" title="MJCF .xml, for MuJoCo">MuJoCo</button>
+    <button id="usd" title="OpenUSD .usda with UsdPhysics, for Isaac Sim and others">OpenUSD</button>
+    <button id="urdf" title="URDF, for PyBullet, ROS tools and others (fabric becomes rigid)">URDF</button>
   </div>
   <div class="stats" id="stats">loading…</div>
 </div>
@@ -195,6 +234,30 @@
   </div>
   <textarea id="codeText" spellcheck="false" autocomplete="off"></textarea>
   <pre id="obsView"></pre>
+</div>
+<div id="labPanel" class="panel" role="dialog" aria-label="Lab" hidden>
+  <div class="head"><h1>Lab</h1><button id="labClose" aria-label="Close the Lab">×</button></div>
+  <div class="row">
+    <select id="labAsk" aria-label="Question">
+      <option value="knock">How hard can you knock…</option>
+      <option value="drop">Drop a ball on…</option>
+      <option value="own">My own experiment</option>
+    </select>
+    <select id="labThing" aria-label="Thing"></select>
+    <select id="labTrials" aria-label="Trials">
+      <option value="20">20 trials each: quick</option>
+      <option value="60" selected>60 trials each</option>
+      <option value="200">200 trials each: sure</option>
+    </select>
+    <button id="labRun" class="primary">Run</button>
+  </div>
+  <textarea id="labText" spellcheck="false" autocomplete="off" aria-label="Experiment" hidden></textarea>
+  <div id="labStatus" role="status"></div>
+  <div id="labReport"></div>
+  <div class="row" id="labSaves" hidden>
+    <button id="labSaveJson" title="Runs again with: bonk lab run experiment.json">Save experiment</button>
+    <button id="labSaveCsv" title="Every trial, one row each">Save trials (CSV)</button>
+  </div>
 </div>
 <div id="error" class="panel" hidden></div>
 <div id="scanHud" class="panel" hidden>

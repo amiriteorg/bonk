@@ -104,12 +104,25 @@ dependencies = [
 name = "bonk-cli"
 version = "0.1.0"
 dependencies = [
+ "bonk-lab",
  "bonk-material",
  "bonk-physics",
  "bonk-scene",
  "clap",
  "crc32fast",
  "flate2",
+ "serde_json",
+]
+
+[[package]]
+name = "bonk-lab"
+version = "0.1.0"
+dependencies = [
+ "bonk-material",
+ "bonk-physics",
+ "bonk-scene",
+ "libm",
+ "serde",
  "serde_json",
 ]
 
@@ -126,6 +139,7 @@ version = "0.1.0"
 dependencies = [
  "bonk-material",
  "bonk-scene",
+ "libm",
  "rapier3d",
  "roxmltree",
  "serde",
@@ -137,6 +151,7 @@ name = "bonk-scene"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "libm",
  "ruzstd",
  "serde",
  "serde_json",
@@ -147,6 +162,7 @@ dependencies = [
 name = "bonk-web"
 version = "0.1.0"
 dependencies = [
+ "bonk-lab",
  "bonk-material",
  "bonk-physics",
  "bonk-scene",
@@ -408,6 +424,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "indexmap"
+version = "2.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
+dependencies = [
+ "equivalent",
+ "hashbrown 0.17.2",
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -584,6 +612,7 @@ dependencies = [
  "foldhash",
  "glamx",
  "hashbrown 0.17.2",
+ "indexmap",
  "log",
  "num-derive",
  "num-traits",
@@ -764,6 +793,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1a7200d82ff1c7b4235efd12f11e2537a402c91cf83a5cb97ce80eef787fde7"
 dependencies = [
  "approx",
+ "libm",
  "num-complex",
  "num-traits",
  "wide",

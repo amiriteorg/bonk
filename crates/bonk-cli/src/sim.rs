@@ -4,12 +4,14 @@
 //! per line. Nothing is opened on the network.
 //!
 //! Requests (`op`):
-//! - `reset` `{scene: "room"|"desk"|"<path>.bonk", segment?: bool}`
+//! - `reset` `{scene: "room"|"kitchen"|"desk"|"<path>.bonk", segment?: bool}`
 //! - `add_robot` `{kind: "rover"|"arm"|"drone"|"urdf", urdf?: text, at: [x, z], yaw?: rad}` → `{robot}`
 //! - `step` `{n?: steps (120 Hz), actions?: {"<robot>": RobotAction}}` → `{time, obs: [RobotObs…]}`
 //! - `obs` `{robot}` → `{obs}`
 //! - `spawn` `{shape: "ball"|"box", at: [x,y,z], size?: m, velocity?: [..], material?: name}` → `{body}`
-//! - `objects` → scanned objects with their current positions
+//! - `open` `{object, amount?: 0..1}`: move a door or drawer (default 1, open)
+//! - `objects` → scanned objects with their current positions, doors and
+//!   drawers with how far they stand open
 //! - `info` → robots, joints, scene stats
 //! - `quit`
 
@@ -26,7 +28,7 @@ struct Sim {
     time: f64,
 }
 
-fn load_scene(name: &str, segment: bool) -> Result<Scene, String> {
+pub(crate) fn load_scene(name: &str, segment: bool) -> Result<Scene, String> {
     let mut scene = match name {
         "desk" => {
             let f = fixture::desk(fixture::DeskOptions::full());
@@ -36,9 +38,13 @@ fn load_scene(name: &str, segment: bool) -> Result<Scene, String> {
                 .map_err(|e| e.to_string())?;
             s
         }
-        "room" => {
-            // The messy room as a phone would capture it: synthetic LiDAR → fusion.
-            let f = fixture::desk(fixture::DeskOptions::cluttered());
+        "room" | "kitchen" => {
+            // The place as a phone would capture it: synthetic LiDAR → fusion.
+            let f = if name == "room" {
+                fixture::desk(fixture::DeskOptions::cluttered())
+            } else {
+                fixture::kitchen()
+            };
             let truth =
                 Scene::from_source(f.splats_source, f.gravity).map_err(|e| e.to_string())?;
             let cap = fixture::scan(&truth.splats, 48, 1.0);
@@ -61,17 +67,14 @@ fn load_scene(name: &str, segment: bool) -> Result<Scene, String> {
         scene
             .segment_objects(&bonk_scene::segment::SegmentParams::default())
             .map_err(|e| e.to_string())?;
+        scene.find_joints().map_err(|e| e.to_string())?;
         bonk_material::estimate_all(&mut scene);
     }
     Ok(scene)
 }
 
 fn world_for(scene: &Scene) -> Result<PhysicsScene, String> {
-    if scene
-        .objects
-        .iter()
-        .any(|o| o.movable && !o.voxels.is_empty())
-    {
+    if scene.objects.iter().any(|o| o.has_body()) {
         Ok(PhysicsScene::from_scene(scene)?.0)
     } else {
         let v = scene.voxels.as_ref().ok_or("scene has no voxel field")?;
@@ -181,6 +184,16 @@ impl Sim {
                 }
                 Ok(json!({"body": self.world.spawn(&spec)}))
             }
+            "open" => {
+                let id = req
+                    .get("object")
+                    .and_then(Value::as_u64)
+                    .and_then(|id| u16::try_from(id).ok())
+                    .ok_or("open needs an object id")?;
+                let amount = req.get("amount").and_then(Value::as_f64).unwrap_or(1.0);
+                self.world.set_open(id, amount as f32)?;
+                Ok(json!({}))
+            }
             "objects" => {
                 let mut bones = Vec::new();
                 self.world.write_bones(&mut bones);
@@ -191,7 +204,8 @@ impl Sim {
                     .map(|o| {
                         let b = self.world.object_bones(o.id);
                         let pos = b.first().map(|&i| self.world.bone_position(i));
-                        json!({"id": o.id, "label": o.label, "position": pos, "rest_bounds": o.bounds, "mass_kg": o.effective_mass()})
+                        json!({"id": o.id, "label": o.label, "position": pos, "rest_bounds": o.bounds, "mass_kg": o.effective_mass(),
+                               "joint": o.joint, "open": self.world.openness(o.id)})
                     })
                     .collect();
                 Ok(json!({"objects": objects}))

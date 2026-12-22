@@ -334,11 +334,18 @@ async function sharpen(ctx, name, live) {
       pg.free();
       return;
     }
-    ctx.adopt(pg, 'my room', false);
-    ctx.hint(`Full detail · ${describe(pg)}`);
-    saveNative(pg.export_bundle(), `${name}.bonk`, { dir: 'captures', share: false })
+    const bundle = pg.export_bundle();
+    if (ctx.state.arranging || ctx.state.rearranged) {
+      // Never swap a room away under someone who has moved its furniture.
+      pg.free();
+      ctx.hint('The full-detail scan is saved; the room you rearranged stays as it is');
+    } else {
+      ctx.adopt(pg, 'my room', false);
+      ctx.hint(`Full detail · ${describe(pg)}`);
+      post({ type: 'classify', items: JSON.parse(pg.classification_requests()) });
+    }
+    saveNative(bundle, `${name}.bonk`, { dir: 'captures', share: false })
       .catch((e) => post({ type: 'error', message: String(e.message ?? e) }));
-    post({ type: 'classify', items: JSON.parse(pg.classification_requests()) });
     post({ type: 'sharpen', state: 'done', seconds: (performance.now() - t0) / 1000 });
   } catch (e) {
     post({ type: 'sharpen', state: 'failed', message: String(e.message ?? e) });

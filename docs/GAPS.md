@@ -45,7 +45,7 @@ CI or a recording proves it.
 | Pets and moving objects during a scan | No free-space carving: only people are masked, so anything else that moves leaves a ghost. |
 | Android | WebXR depth-sensing scan page not built. It would feed the same `Scanner` API. |
 | Physics on real scans | Bodies are each object's voxels merged into boxes (a fitted sphere only for a round ball), never the splats, so a look does not change physics. An object nothing holds up, and a rigid one a voxel thick, stays part of the room. An object takes back the room voxels it touches within its footprint, up to half its size. A scanned object 30 cm below the room's lowest voxel goes back to where it was scanned. On scan 211229 (233 objects): 0 below the room at 25 s (was 1; 39–42 before the support rule), 3 move more than 50 cm on their own (was 8), physics 1.1 ms/step (was 3.7), and no object is worse than before except a 2-voxel floor sheet that dips 1.5 mm for a few seconds. 113 objects are held: most "objects" on real scans are still segmentation junk. |
-| Holes under moved objects | The floor under a sock was never seen, so moving the sock shows a hole in the splats (physics floor stays solid). Needs inpainting. |
+| Holes under moved objects | The floor under a sock was never seen, so knocking the sock away shows a hole in the splats (physics floor stays solid). Rearranging fills holes (ADR-0010); play does not yet. |
 
 ## Understanding (Phase 3) — partly built
 
@@ -57,6 +57,46 @@ CI or a recording proves it.
 | Measured-mass benchmark (5 real objects), blind "looks right" test | Open: needs real scans. |
 | Fracture (Fracture-GS style MPM) | Not started. |
 | Cloth | Particle-spring cloth from the scanned surface. No self-collision within a cloth, no bending model beyond 2-ring springs, no wrinkles in the splats (translation-only skinning). |
+
+## Doors, drawers and export — built
+
+| item | status |
+|---|---|
+| Finding fronts | Tuned on **one** real kitchen. Cupboards on the wall, fronts without a visible gap, and trained looks (no gaps left) are missed. The hinge side is a guess when no handle shows. On nine real scans it found five fronts, all real, and missed at least two cupboards. All can be corrected by hand. |
+| Clutter against a front | In the real kitchen one door swings slightly open by itself and another is blocked at a sixth of its way, by things scanned touching them. Bonk's own physics does the same. |
+| Loose things on real scans | In MuJoCo, 5 of 115 (attic room) and 11 of 257 (kitchen) shift by more than 5 cm in 3 s: badly cut out. |
+| Speed on real scans | 0.1–0.2× real time in MuJoCo for a whole room, in files of 28 MB (MJCF) to 115 MB (USD). |
+| Isaac Sim, PyBullet, ROS | Not run. USD is checked with OpenUSD's physics parser, URDF in MuJoCo. Neither check runs in CI. |
+| A robot that tidies the room | Not built. The export is the scene for it, not the policy. |
+| Mass and friction | Priors with σ, never measured (see the open mass benchmark above). |
+
+## Rearranging and light — built
+
+| item | status |
+|---|---|
+| On a phone | **Open.** Run in desktop Chrome with mouse and emulated touch, never on a device. Entering, lifting and putting down took 1–3 s on a 1.8M-splat scan on the Mac. |
+| From one photo | Not supported: it needs a scan. A photo has no metric depth and no back of the sofa. |
+| Pieces | Splats and voxels, not meshes. On a cluttered real scan things that touch at one height come along (a bed took its bedside table), and others take several taps. Furniture reaching 2 m counts as wall and stays. |
+| Filled floor and wall | Made up. Good on plain surfaces, smudgy where the surroundings were cluttered. Next to blurry splats a small hole can stay. Walls narrower than about 2 m are not recognised and not filled. |
+| Moved furniture | Hollow where the scan never saw it, and it can be put through other furniture. |
+| Light | The scan's own light stays in the colours. Lamps and mood are not saved with the room. |
+| See inside | Only for Photo and Toon, not the Bonk look. A look added before 2026-12-22 has to be fused again (`bonk fuse --look`); splats trained without a Bonk scan do not know which side they were seen from. |
+
+## Lab — built
+
+| item | status |
+|---|---|
+| Held against the real world | **In part.** One run is about as close as Drake to 456 real throws of a cube in position, and worse in rotation (21° against 17°). The ranges are too sure: far too sure on guessed friction, a little after learning ([BENCH](BENCH.md#physics-against-real-throws)). Never compared with something done in a scanned room. The priors are from tables and judgement. |
+| What is drawn | Mass, friction and bounce. Not shape, where the weight sits (everything is solid through), a cloth's stiffness, or a robot's own masses. |
+| Shapes | Bodies and room are 2 cm voxels. A mug is a stack of boxes, without a handle or a hollow. |
+| Stuck things | On the latest real scan 23 things are loose or hemmed in. Pushed at 1.5 m/s, the ball, three laptops and a monitor move; the rest (bags, boxes and books on full shelves, a remote, a dish) are wedged into what is around them, some truly, some by a rough scan. The Lab says so when one is pushed; `bonk lab things` marks only the plain cases. |
+| Bouncing off a robot or a door | Still as Rapier does it: the push of the bounce gets no friction. The Lab repairs that only between things and the room, and the game nowhere. |
+| Rolling | No rolling resistance; a small fixed spin damping stands in. |
+| Air | No drag. |
+| Same numbers everywhere | Compared on 2026-12-22: Apple silicon, Intel (under Rosetta), and the engines of Chrome (Node) and Safari (JavaScriptCore) give the same bits. Not in CI; no real Intel or AMD chip, Windows or Linux. |
+| iPhone app | The app builds with the panel in it and Safari's engine runs the Lab, but the panel was never opened on a phone. The iOS 26.1 simulator has no WebGPU, so it cannot stand in. |
+| Browser | Robots are the built-in ones; own URDF needs the command line. A trial cannot be watched in 3D; `bonk lab trace` writes its path as CSV. |
+| Learning from a sharp measurement | Few trials fit, so it takes many. The report says how many are left. |
 
 ## Robots — built
 

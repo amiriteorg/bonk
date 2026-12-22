@@ -960,7 +960,7 @@ fn soft_lump(o: &Segment, planes: &[SupportPlane], splats: &SplatCloud, vs: f32)
 
 /// A splat's thin axis (unit; its sign is the side it was seen from, for
 /// fused surfels, and arbitrary for trained splats).
-fn thin_axis(s: &SplatCloud, i: usize) -> [f32; 3] {
+pub(crate) fn thin_axis(s: &SplatCloud, i: usize) -> [f32; 3] {
     let ls = s.log_scales[i];
     let thin = if ls[0] <= ls[1] && ls[0] <= ls[2] {
         0

@@ -57,7 +57,7 @@ impl Hasher for CellHasher {
     }
 }
 
-type CellMap<K, V> = HashMap<K, V, BuildHasherDefault<CellHasher>>;
+pub(crate) type CellMap<K, V> = HashMap<K, V, BuildHasherDefault<CellHasher>>;
 
 use serde::{Deserialize, Serialize};
 

@@ -71,7 +71,7 @@ pub fn quat_rotate(q: Quat, v: Vec3) -> Vec3 {
 
 pub fn quat_from_axis_angle(axis: Vec3, angle: f32) -> Quat {
     let a = normalize(axis);
-    let (s, c) = (angle * 0.5).sin_cos();
+    let (s, c) = libm::sincosf(angle * 0.5);
     [a[0] * s, a[1] * s, a[2] * s, c]
 }
 

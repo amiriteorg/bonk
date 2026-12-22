@@ -9,3 +9,5 @@ scenes/*
 !scenes/desk.bonk
 !scenes/room.bonk
 !scenes/room.bonkcap
+!scenes/kitchen.bonk
+!scenes/lounge.bonk

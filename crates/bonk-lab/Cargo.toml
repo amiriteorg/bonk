@@ -1,0 +1,20 @@
+[package]
+name = "bonk-lab"
+description = "Bonk Lab: repeatable experiments in a scanned room, with honest uncertainty."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libm.workspace = true
+bonk-scene.workspace = true
+bonk-material.workspace = true
+bonk-physics.workspace = true
+serde.workspace = true
+# Trials cross from worker to page as JSON, exactly.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[lints]
+workspace = true

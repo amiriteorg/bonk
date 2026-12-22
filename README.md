@@ -38,6 +38,7 @@ its own origin, so a scan you open there can't be sent anywhere.
      rigid things and a particle-spring cloth for fabric.
    - Apple Vision on the phone names each object, and you can relabel
      anything. The physics follows the label.
+   - Cupboard doors and drawers are found by the gaps between them, and open.
 3. **Play and experiment.**
    - Throw things.
    - Run 50 dominoes across your keyboard.
@@ -47,6 +48,12 @@ its own origin, so a scan you open there can't be sent anywhere.
      Python.
    - On the phone, switch to **AR**: the simulation is drawn over the
      camera, registered to the real room.
+4. **Rearrange.** Drag the sofa, take the bookshelf away, and try the room
+   by lamplight. Physics runs in the new room.
+5. **Find out.** Ask how hard you can knock the mug before it falls. Bonk
+   Lab runs hundreds of trials over what the scan cannot know, and answers
+   with a chance or a range.
+6. **Take it elsewhere.** Export the room to MuJoCo, OpenUSD or URDF.
 
 ## What works today
 
@@ -81,6 +88,43 @@ in [docs/GAPS.md](docs/GAPS.md).
 - **Identification.** Phone classifier labels map to physics categories,
   the most confident usable label wins, and user labels beat everything.
   - Tests: `bonkcap_becomes_a_playable_twin_with_objects`, `priors::tests`.
+
+- **Doors and drawers.** In a synthetic phone scan of a kitchen, both doors
+  and all three drawers are found, open and close.
+  - Tests: `articulate::tests`, `tests::objects`.
+
+**Rearranging**
+- **Pieces of furniture** can be moved, turned, removed and put back, with
+  what stands on them. The floor and wall they hid are filled in (made up
+  from what surrounds them).
+  - Tests: `arrange::tests`, `arrange_path`.
+- **See inside** leaves out ceiling and walls seen from behind.
+  - Tests: `facing::tests`.
+- **Lamps** cast shadows in the scan.
+  - Tests: `light::tests`.
+
+**Bonk Lab** ([manual](docs/LAB.md))
+- **Experiments** are small JSON files, run in the browser, on the command
+  line or from Python, with the same numbers in each.
+  - Mass, friction and bounce are drawn anew in each trial. The report gives
+    chances and ranges, and the unknown they hang on most.
+  - A measurement in the real room narrows the unknowns.
+  - Tests: `bonk-lab`; browser against native: `scripts/check-lab-web.mjs`
+    (not in CI).
+- **The physics holds up** against 17 textbook answers.
+  - Check: `bonk lab verify`; results: [BENCH](docs/BENCH.md).
+- **Compared with 456 real throws** of a cube: in position about as close as
+  Drake, in rotation worse. Its ranges are too sure of themselves until you
+  measure friction.
+  - Check: `scripts/check-real.py` (needs the
+    [data](https://github.com/DAIRLab/contact-nets); not in CI).
+
+**Other simulators**
+- **MJCF, OpenUSD and URDF** with rigid objects, cloth, doors, drawers, and
+  mass and friction with their uncertainty.
+  - The synthetic kitchen loads in MuJoCo 4.2 and OpenUSD 26.11. Loose
+    things stay within 1 mm for 3 s and every front opens and closes.
+  - Check: `scripts/check-exports.py`; tests: `export::tests`.
 
 **Robots** (URDF + Bonk sensor tags, Rapier multibodies)
 - **Rover:**
@@ -118,6 +162,8 @@ cargo install wasm-bindgen-cli --version 0.2.130 --locked
 - **Replay phone scan:** watch the fusion happen.
 - **+ Rover / + Arm / + Drone,** then click in the scene to place it.
 - **Controller code…** to drive it yourself.
+- **Living room**, then **Rearrange:** tap the sofa and drag it.
+- **Kitchen:** tap a door or a drawer.
 
 | Input | Action |
 |---|---|
@@ -126,6 +172,8 @@ cargo install wasm-bindgen-cli --version 0.2.130 --locked
 | Right-drag | Orbit |
 | Arrow keys | Drive the selected rover |
 | L | Lidar view |
+| I | See inside, past ceiling and near walls |
+| 5 | Rearrange: tap to pick, drag to move, Q / E turn, Delete, Z undo |
 
 ### Scan with your iPhone
 
@@ -156,6 +204,16 @@ with Sim("room") as sim:                       # or a .bonk scan of your own roo
   `<bonk_imu>` and `<bonk_rotor>` tags. See [robots/](robots/) and
   [ADR-0007](docs/adr/0007-robotics.md).
 
+### A better-looking twin
+
+```sh
+python/polish_scan.py scan.bonkcap -o scan.bonk --brush path/to/brush
+```
+
+Names the things in your photos, trains the look on them with
+[Brush](https://github.com/ArthurBrussee/brush) and fuses it all, on your own
+machine. The photos never leave it; only the labelling models are downloaded.
+
 ### Headless tools
 
 ```sh
@@ -163,7 +221,12 @@ bonk fuse capture.bonkcap -o room.bonk    # phone capture → segmented twin
 bonk import scan.spz --up +y -o scan.bonk  # Scaniverse/SuperSplat splats → twin
 bonk inspect room.bonk                     # stats, objects, masses, registration
 bonk override room.bonk --object 3 --material ceramic --mass-kg 0.35 -o room.bonk
+bonk joints room.bonk --set 7=hinge_left -o room.bonk        # doors and drawers
+bonk arrange room.bonk --move 3=0.5,0,90 --remove 5 -o new.bonk
+bonk export room.bonk -o room.xml          # or .usda, .urdf (.spz, .ply: splats)
 bonk sim room.bonk                         # JSON-lines simulation server
+bonk lab run experiments/mug-off-the-desk.json -o out      # experiment → report
+bonk lab verify                            # physics against textbook answers
 bonk bench pipeline | physics | tunnel | mass | voxelize
 ```
 
@@ -174,12 +237,14 @@ bonk bench pipeline | physics | tunnel | mass | voxelize
 | `crates/bonk-scene` | splats, SPZ/PLY/PlayCanvas I/O, **RGB-D fusion**, voxel bake, gravity, **segmentation**, `.bonk` bundle, registration, fixtures |
 | `crates/bonk-material` | material and category priors, volume → mass with σ, classifier-label mapping, overrides |
 | `crates/bonk-physics` | Rapier world, **scanned objects (rigid and cloth)**, **robots (URDF, sensors, controllers)**, swept guard |
+| `crates/bonk-lab` | **experiments**: trials, statistics, checks against theory |
 | `crates/bonk-web` | the WASM API: playground, scanner, robots |
 | `crates/bonk-cli` | the `bonk` tool, including `sim` |
 | `web/` | WebGPU renderer (WGSL), scan module, robot controller sandbox |
 | `apps/ios` | **Bonk Scan**: ARKit LiDAR capture, AR viewer, Vision identification |
 | `robots/` | built-in robots as URDF |
 | `python/` | `bonk_sim.py` client and examples |
+| `experiments/` | example experiments for Bonk Lab |
 | `docs/` | [ADRs](docs/adr), [BENCH](docs/BENCH.md), [GAPS](docs/GAPS.md), retros ([0](docs/PHASE-0.md), [1](docs/PHASE-1.md), [2–3](docs/PHASE-2-3.md)) |
 
 ## Deploy

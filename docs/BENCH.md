@@ -35,6 +35,89 @@ boxes, rained onto the desk and floor; ms per 60 Hz frame (two 120 Hz steps).
 | 500 | 1.57 ms | 1.26 ms | 2.75 ms | 3.53 ms | **CI gate: p95 < 12 ms** |
 | 1000 | 3.72 ms | 3.05 ms | 8.17 ms | 10.78 ms | — |
 
+### Physics against textbook answers
+
+`bonk lab verify`; also `cargo test -p bonk-lab`. How far off each check is:
+
+| check | at 120 steps/s | at 480 steps/s | limit | |
+|---|---|---|---|---|
+| Falling for 0.9 s | 0.0092 | 0.0023 | 0.02 | m |
+| Range of a throw | 0.0000 | 0.0000 | 0.02 | m |
+| Bounce, restitution 0.3 | 0.0004 | 0.0002 | 0.003 | m |
+| Bounce, restitution 0.6 | 0.0013 | 0.0001 | 0.003 | m |
+| Bounce, restitution 0.9 | 0.0051 | 0.0007 | 0.006 | m |
+| Sinks in, landing at 4.4 m/s | 0.0007 | 0.0033 | 0.005 | m |
+| Lost to a skid while bouncing | 0.0163 | 0.0041 | 0.02 | m/s |
+| Sliding to a stop, friction 0.2 | 0.0021 | 0.0005 | 0.01 | m |
+| Sliding to a stop, friction 0.5 | 0.0021 | 0.0005 | 0.01 | m |
+| Sliding turns into rolling | 0.0140 | 0.0109 | 0.02 | m/s |
+| Rolling without slipping | 0.0081 | 0.0005 | 0.01 | m/s |
+| Momentum in a collision | 0.0000 | 0.0000 | 0.001 | kg m/s |
+| The struck ball's speed | 0.0000 | 0.0000 | 0.01 | m/s |
+| Pushed with 0.9 of its grip | 0.0010 | 0.0002 | 0.01 | m/s² |
+| Pushed with 1.5 of its grip | 0.0000 | 0.0000 | 0.01 | m/s² |
+| Ten stacked blocks after 5 s | 0.0027 | 0.0027 | 0.004 | m |
+| A pile-up of 40 balls, run twice | 0.0000 | 0.0000 | 0 | m |
+
+The pile-up compares two runs bit by bit.
+
+### Physics against real throws
+
+`scripts/check-real.py <tosses_processed> --bonk target/release/bonk` (2 min on
+12 cores), run 2026-12-22. The data is DAIR Lab's
+[contact-nets](https://github.com/DAIRLab/contact-nets) (BSD-3-Clause, not in
+this repository). Friction, bounce and the other simulators' errors are from
+[Acosta, Yang and Posa](https://arxiv.org/abs/2110.00541), tables I and V.
+456 throws are judged; 114 others were for fitting.
+
+| one run a throw | position, % of the cube | rotation | right face up | rests off by (median) |
+|---|---|---|---|---|
+| Drake, fitted (published) | 13.5 | 16.5° | | |
+| MuJoCo, fitted (published) | 25.1 | 21.7° | | |
+| Bullet, fitted (published) | 14.9 | 16.5° | | |
+| Bonk, friction 0.18 and bounce 0.125 as published, nothing fitted | 13.8 ± 9.0 | 20.8 ± 20.7° | 80 % | 22 mm |
+| Bonk, fitted: 0.20 and 0.375 | 18.5 ± 10.2 | 20.2 ± 19.6° | 80 % | 34 mm |
+
+The others were fitted to and judged by the same 550 throws. Bonk's own fit
+does worse than the measured numbers: it goes by position and rotation
+together, and a few throws that end on the wrong face outweigh the rest. The
+rule was set beforehand, so it stays. The others were given the cube's measured
+inertia; the Lab takes it as solid, which cost about 1° before the repair
+below. Why the rest of the rotation is worse is not known. (Also tried before
+the repair, without a difference clear of the ± 2° noise: Coulomb friction per
+contact point, four times the solver iterations, stiffer or softer contacts,
+corners rounded by 3 or 8 mm.)
+
+| 100 trials a throw | told "plastic on wood" | having learned |
+|---|---|---|
+| Real throws in the nine-in-ten range, along the throw | 20 % (107 mm wide) | 100 % (278 mm) |
+| The same, across it | 52 % (87 mm) | 69 % (32 mm) |
+| Face up, when 95–100 % sure | right 64 % of 152 | right 95 % of 258 |
+| when 80–95 % sure | 45 % of 109 | 79 % of 105 |
+| when 50–80 % sure | 43 % of 149 | 56 % of 82 |
+
+Learned one throw at a time with `seen`, from the 83 of 114 throws that at
+least ten trials fit: friction 0.200 ± 0.058 (a tilt test said 0.18), bounce
+0.23 ± 0.13.
+
+**What the throws found.** A finer time step used to make the match worse.
+Rapier gives the push of a bounce no friction, and the finer the step, the more
+of a landing is left to that push. The Lab now does that push itself, with
+friction (`crates/bonk-physics/src/bounce.rs`); the game does not. Position
+error on the 114 throws to learn from, in % of the cube, friction 0.2:
+
+| steps a second | bounce 0.175 before | after | bounce 0.25 before | after |
+|---|---|---|---|---|
+| 240 | 14.7 | 18.6 | 14.7 | 18.2 |
+| 480 (the Lab's) | 14.2 | 18.2 | 15.0 | 17.7 |
+| 960 | 16.3 | 18.1 | 17.1 | 17.2 |
+| 1920 | 18.2 | 18.0 | 19.9 | 17.2 |
+
+At this friction the missing part had made up for a number that is too high.
+With bounce 0.125 the measured 0.18 is now the best of three, at 480, 960 and
+1920 steps alike: 13.2–13.4 %, against 17.3 % for 0.16 and 18.5–18.7 % for 0.20.
+Half the step now moves a resting place by 0.1 mm on average; it was 13 mm.
+
 ### Tunnelling at 30 m/s
 
 | test | command | result |

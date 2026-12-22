@@ -63,7 +63,7 @@ targets:
         script: |
           W="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/web"
           rm -rf "$W/install" "$W/local"
-          find "$W/scenes" -type f ! -name desk.bonk ! -name room.bonk ! -name room.bonkcap -delete 2>/dev/null || true
+          find "$W/scenes" -type f ! -name desk.bonk ! -name room.bonk ! -name room.bonkcap ! -name kitchen.bonk ! -name lounge.bonk -delete 2>/dev/null || true
     preBuildScripts:
       - name: Check web build
         basedOnDependencyAnalysis: false

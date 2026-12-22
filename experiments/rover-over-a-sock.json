@@ -1,0 +1,25 @@
+{
+  "title": "How fast must the rover go to get past the sock?",
+  "scene": "room",
+  "seconds": 6,
+  "trials": 60,
+  "values": {
+    "wheel": [4, 8, 12],
+    "aim": { "from": -10, "to": 10 }
+  },
+  "robots": { "rover": { "kind": "rover", "at": [-0.5, 0.85], "yaw": "90 + aim" } },
+  "do": [
+    {
+      "at": 0.5,
+      "drive": {
+        "robot": "rover",
+        "speed": { "left_wheel_joint": "wheel", "right_wheel_joint": "wheel" }
+      }
+    }
+  ],
+  "measure": {
+    "gets past": "least(z(rover)) < 0.2",
+    "takes": "first(z(rover) < 0.2)",
+    "pushes the sock": "moved('fabric#1')"
+  }
+}
