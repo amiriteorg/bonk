@@ -34,6 +34,7 @@ float lit(vec2 where, float z) {
 void main() {
   vec3 p = (view * vec4(at, 1.0)).xyz;
   float z = -p.z;
+  if (z < 0.03) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); rgba = vec4(0.0); local = vec2(9.0); return; }
   mat3 turn = mat3(view);
   mat3 c = turn * mat3(spread_a, vec3(spread_a.y, spread_b.xy), vec3(spread_a.z, spread_b.yz)) * transpose(turn);
   vec3 u = vec3(lens.x / z, 0.0, lens.x * p.x / (z * z)), v = vec3(0.0, lens.y / z, lens.y * p.y / (z * z));
@@ -96,7 +97,7 @@ class Splats:
         self.data = np.repeat(one, 4)
         self.data["corner"] = np.tile(CORNERS, (len(pos), 1))
         self._ready: dict[int, tuple] = {}
-        self._orders: dict[bytes, np.ndarray] = {}
+        self._orders: list[tuple] = []  # the last few: camera, lens, how far it may move, order
         self._shade: tuple[float, np.ndarray, np.ndarray, float] | None = None  # when, depths, the light's pose and focal length
         self._lamp: mujoco.Renderer | None = None
 
@@ -105,7 +106,7 @@ class Splats:
 
     def render(self, renderer: mujoco.Renderer, model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
         """What `renderer.render()` would return, with the splats in it."""
-        if self._shade is None or self._shade[0] != data.time:
+        if self._shade is None or abs(self._shade[0] - data.time) > 0.05:  # every other picture
             self._look_from_light(model, data)
         out = np.empty((renderer.height, renderer.width, 3), np.uint8)
         self._mujoco(renderer)
@@ -149,21 +150,23 @@ class Splats:
         self._shade = data.time, 1 - depth, _pose(eye, ahead, up), focal
 
     def _order(self, view: np.ndarray, slopes: tuple[float, float]) -> np.ndarray:
-        """The corners of those in view, far to near. Cameras that stand still sort once."""
-        key = view.tobytes() + np.float32(slopes).tobytes()
-        if key in self._orders:
-            return self._orders[key]
+        """The corners of those in view, far to near. A camera that has hardly moved since it was
+        last sorted for, given how near things are, can do with the same order."""
+        eye = -view[:3, :3].T @ view[:3, 3]
+        for old, lens, slack, order in self._orders:
+            if lens == slopes and np.linalg.norm(old[:3, :3] - view[:3, :3]) < 0.05 and np.linalg.norm(eye + old[:3, :3].T @ old[:3, 3]) < slack:
+                return order
         p = self.pos @ view[:3, :3].T + view[:3, 3]
         z = -p[:, 2]
-        margin = 0.15  # they are wider than their middles
-        seen = np.flatnonzero((z > 0.05) & (np.abs(p[:, 0]) < slopes[0] * z + margin) & (np.abs(p[:, 1]) < slopes[1] * z + margin))
+        wide, high = 1.15 * slopes[0] * z + 0.15, 1.15 * slopes[1] * z + 0.15  # for that, and as they have a size
+        seen = np.flatnonzero((z > 0.03) & (np.abs(p[:, 0]) < wide) & (np.abs(p[:, 1]) < high))
         # 16 bits, which numpy sorts in linear time, spent mostly on what is near.
-        rank = (np.sqrt(0.05 / z[seen]) * 65535).astype(np.uint16)
+        rank = (np.sqrt(0.03 / z[seen]) * 65535).astype(np.uint16)
         seen = seen[np.argsort(rank, kind="stable")].astype(np.uint32)
-        while len(self._orders) > 3:
-            self._orders.pop(next(iter(self._orders)))
-        self._orders[key] = out = (seen[:, None] * 4 + np.arange(4, dtype=np.uint32)).reshape(-1)
-        return out
+        order = (seen[:, None] * 4 + np.arange(4, dtype=np.uint32)).reshape(-1)
+        nearest = float(np.partition(z[seen], len(seen) // 50)[len(seen) // 50]) if len(seen) else 1.0
+        self._orders = [*self._orders[-5:], (view, slopes, 0.02 * nearest, order)]
+        return order
 
     def _draw(self, renderer: mujoco.Renderer) -> None:
         from OpenGL import GL as gl

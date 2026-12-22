@@ -115,8 +115,11 @@ minutes on an Apple M5 Pro (`--steps 10000`). Layouts and nudges were new to it:
 
 `--push` shoves the arm now and then while it repeats your recording, but records the command that
 was right without the shove, so the policy learns to come back
-([DART](https://arxiv.org/abs/1703.09327)). This is one training run of each, on one task. Neither
+([DART](https://arxiv.org/abs/1703.09327)). This is one training run of each. Neither
 policy tries again after it has closed the gripper on nothing.
+
+Stacking two blocks, done the same way from one recording and with `--push`, worked on 50 of 50 new
+layouts.
 
 It needs a file of object positions that Bonk saves next to each recording, in `bonk/`. LeRobot
 ignores that folder. Datasets recorded before the Lab do not have it.
