@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shutil
 import time
 from pathlib import Path
 
@@ -295,6 +296,77 @@ def test_a_policy_or_dataset_that_does_not_fit_is_refused(lab, tmp_path, monkeyp
     assert np.linalg.norm(one.at() - at) > 0.02
 
 
+def test_keys_go_the_same_way_after_turning_and_changing_arm(lab):
+    """A review found that a new arm took the turned gripper for a new forward."""
+    one = lab(scene("panda", "lift"))
+    one.go(0.05, {"t": "arm", "name": "left"})
+    one.hold(1.2, turn=[0, 1, 0])
+    one.go(0.1, {"t": "arm", "name": "right"})
+    at = one.at(1)
+    one.hold(0.6, move=[0, 0, 1])
+    moved = one.at(1) - at
+    assert moved[0] > 0.05 and abs(moved[1]) < 0.01
+
+
+def test_mirroring_during_a_hold_does_not_swing_the_arm(lab):
+    one = lab(scene("panda", "lift"))
+    one.go(0.05, {"t": "arm", "name": "right"})
+    one.hold(0.7, move=[1, 0, 0])
+    at = one.at(1)
+    one.go(0.3, {"t": "hand", "hold": True}, {"t": "arm", "name": "both"})
+    assert np.linalg.norm(one.at(1) - at) < 0.02
+
+
+def test_forward_is_forgotten_for_every_device():
+    mapper = TeleopMapper()
+    mapper.reset(np.zeros(3), np.eye(3))
+    give = lambda i, p, yaw: mapper.step(  # noqa: E731
+        PoseSample(i, i / 60, np.array(p, float), np.array([0, np.sin(yaw / 2), 0, np.cos(yaw / 2)]), 0, np.zeros(3), True, True), 0, i / 60
+    )
+    give(0, [0, 0, 0], 0)
+    mapper.listen_to("nobody")
+    mapper.align()
+    mapper.listen_to("phone")
+    for i in range(1, 40):  # now facing left, and moving that way
+        give(i, [-0.002 * i, 0, 0], np.pi / 2)
+    assert mapper.target.pos[0] > 0.05 and abs(mapper.target.pos[1]) < 0.01
+
+
+def test_a_new_scene_never_costs_a_recording(lab, tmp_path):
+    one = lab(scene(), dataset=tmp_path / "panda-cube", library=tmp_path)
+    one.app.building = "something slow"
+    one.go(0.1, {"t": "record"})
+    assert not one.app.recording and "Wait" in one.app.note
+    one.app.building = ""
+    one.go(0.3, {"t": "record"})
+    one.app._built.append(scene("xarm7"))
+    one.go(0.2)
+    assert one.app.recording and one.app.world.robot.name == "panda"
+    one.go(0.5, {"t": "save"})
+    assert one.app.world.robot.name == "xarm7"
+    assert len(Demo.all(tmp_path / "panda-cube")) == 1
+
+
+def test_recordings_that_do_not_fit_or_open_are_explained(lab, shown, tmp_path):
+    shutil.copytree(shown / "cube", tmp_path / "mixed")
+    one = lab(scene(task="stack"), dataset=tmp_path / "mixed")
+    one.go(0.1, {"t": "policy", "name": "taught"})
+    assert one.app.policy is None and "Record" in one.app.note  # only of another task
+    next((tmp_path / "mixed/bonk").iterdir()).write_bytes(b"PK broken")
+    one.go(0.1, {"t": "policy", "name": "taught"})
+    assert one.app.policy is None and "did not work" in one.app.note
+
+
+def test_switching_a_policy_off_during_a_nudge_leaves_the_arm_there(lab):
+    one = lab(scene())
+    one.go(0.05, {"t": "nudge", "on": True}, {"t": "policy", "name": "script"})
+    for _ in range(40):
+        one.go(0.05, {"t": "hand", "hold": True, "move": [0, 0.05, 0]})
+    at = one.at()
+    one.go(0.4, {"t": "hand"}, {"t": "policy", "name": ""})
+    assert np.linalg.norm(one.at() - at) < 0.02
+
+
 def test_nonsense_commands_are_ignored(lab):
     one = lab(scene())
     nonsense = [
@@ -389,6 +461,28 @@ def test_multiplying_makes_a_dataset_that_does_the_task(shown, tmp_path, push):
     assert len(Demo.all(tmp_path / "many")) == 3
     with pytest.raises(ValueError, match="where things were"):
         multiply(tmp_path, tmp_path / "x", 1)
+
+
+def test_recordings_of_your_own_arm_are_multiplied(shown, tmp_path, monkeypatch):
+    mine = tmp_path / "my_arm.xml"
+    folder = fetch(ROBOTS["panda"].folder)
+    text = (folder / ROBOTS["panda"].xml).read_text()
+    mine.write_text(text.replace('meshdir="assets"', f'meshdir="{folder / "assets"}"'))
+    monkeypatch.setattr("bonk_teleop.sim.robots.ROBOTS", dict(ROBOTS))
+    source = tmp_path / "source"
+    shutil.copytree(shown / "cube", source)
+    for path in (source / "bonk").iterdir():
+        columns = dict(np.load(path))
+        columns["about"] = np.array(json.dumps(json.loads(str(columns["about"])) | {"robot": "my_arm"}))
+        np.savez_compressed(path, **columns)
+    with pytest.raises(ValueError, match="--robot"):
+        multiply(source, tmp_path / "many", 1)
+    assert multiply(source, tmp_path / "many", 2, robot=str(mine), jobs=2)[0] == 2
+
+
+def test_nothing_is_left_behind_when_nothing_worked(shown, tmp_path):
+    assert multiply(shown / "cube", tmp_path / "many", 1, robot="so101", jobs=4)[0] == 0
+    assert not list((tmp_path / "many").iterdir())
 
 
 # ---- scans ----

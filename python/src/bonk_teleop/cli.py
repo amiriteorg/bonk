@@ -42,7 +42,7 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("source", type=Path, help="a dataset recorded here")
     s.add_argument("target", type=Path, help="where to put the new one")
     s.add_argument("--count", type=int, default=50, help="how many episodes to make (default 50)")
-    s.add_argument("--robot", help="another robot than the one it was recorded with")
+    s.add_argument("--robot", help="another robot than the one it was recorded with, or your own arm's .xml file")
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--jobs", type=int, default=0, help="processes to use (default: half the processor cores)")
     s.add_argument("--push", action="store_true", help="shove the arm and start from missed grasps now and then, so that a policy learns to recover")
@@ -108,21 +108,18 @@ def _drive(args) -> int:
 
     from .app import SimApp
     from .link import PhoneLink, load_key
-    from .sim.robots import ROBOTS, tested
+    from .sim.robots import ROBOTS, find, tested
     from .sim.tasks import TASKS
     from .sim.world import World
 
     demo, lab = args.command == "demo", args.command == "lab"
     if args.robot.endswith(".xml"):
-        from .sim.fit import from_file
-
         print("Working out how your arm moves...", flush=True)
-        robot = from_file(Path(args.robot))
-        args.robot = robot.name
-        ROBOTS[robot.name] = robot
-    for kind, name, known in (("robot", args.robot, ROBOTS), ("task", args.task, TASKS)):
-        if name not in known:
-            raise ValueError(f"No {kind} called {name!r}. There are: {', '.join(known)}")
+    args.robot = find(args.robot).name
+    if args.task not in TASKS:
+        raise ValueError(f"No task called {args.task!r}. There are: {', '.join(TASKS)}")
+    if not demo and args.policy and not (args.policy / "config.json").exists():
+        raise ValueError(f"{args.policy} is not a trained policy")
     if demo and tested(args.robot, args.task) == 0:
         raise ValueError(f"The scripted operator cannot do {args.task!r} with this arm. See `bonk-teleop robots`.")
     room = None

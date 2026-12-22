@@ -174,7 +174,7 @@ class SimApp:
         threading.Thread(target=work, name="build", daemon=True).start()
 
     def _swap(self) -> None:
-        if not self._built:
+        if not self._built or self.recording:
             return
         new, self.building = self._built.pop(), ""
         if isinstance(new, Exception):
@@ -404,6 +404,8 @@ class SimApp:
         kind = command.get("t")
         if kind == "hand":
             self.desk.hear(command)
+        elif kind == "record" and self.building:
+            self.note = "Wait for the new scene"
         elif kind == "record" and self.dataset and not self.recording:
             if self.link.camera and self.link.newest_camera_time() < time.monotonic() - 0.5:
                 self.note = "Waiting for the phone camera"
@@ -434,6 +436,7 @@ class SimApp:
             self.use(self.mode)
         elif kind == "arm" and command["name"] in (*SIDES, "both"):
             self.arm = command["name"]
+            self.use(self.mode)
         elif kind == "view":
             self.view |= {
                 "azimuth": self.view["azimuth"] + _number(command.get("turn", 0), -360, 360),
@@ -444,17 +447,31 @@ class SimApp:
             self._change(command["robot"], command["task"])
         elif kind == "nudge":
             self.nudge = bool(command["on"])
+            self._settle()
         elif kind == "policy":
-            self.policy = self._policy(command["name"])
-            if self.policy:
-                self.policy.begin(self.world)
-            self.note = ""
+            try:
+                policy = self._policy(command["name"])
+                if policy:
+                    policy.begin(self.world)
+            except Refused:
+                raise
+            except Exception as error:  # a file that is damaged or missing, or LeRobot is not installed
+                log.exception("could not start %r", command["name"])
+                raise Refused(f"That did not work: {str(error).splitlines()[0] if str(error) else type(error).__name__}") from error
+            self.policy, self.note = policy, ""
+            self._settle()
+
+    def _settle(self) -> None:
+        """Whoever drives next goes on from where the arms are now."""
+        self._nudges = [Nudge() for _ in self.mappers]
+        self._start_over(self.world.commanded())
 
     def _policy(self, name: str) -> Policy | None:
         if name == "script":
             return Script()
         if name == "taught":
-            return Taught(Demo.all(self.dataset) if self.dataset else [])
+            demos = Demo.all(self.dataset) if self.dataset else []
+            return Taught([d for d in demos if (d.task, d.pos.shape[1]) == (self.world.task.name, len(self.world.arms))])
         if name == "learned":
             if not self.trained:
                 raise Refused("Start with --policy FOLDER to use a trained policy")

@@ -118,6 +118,7 @@ class TeleopMapper:
     def align(self) -> None:
         """Take a new "forward" at the next clutch press."""
         self._align = None
+        self._aligns.clear()
         self._anchor = None
 
     def step(self, sample: PoseSample | None, age: float, now: float) -> Target:
@@ -158,7 +159,9 @@ class TeleopMapper:
 
         if self._anchor is None:
             if self._align is None:
-                phone_axes = self._axes(phone_forward(rot), np.array([0.0, 1.0, 0.0]))
+                # Keys move along fixed axes, however far they have turned the gripper.
+                facing = np.eye(3) if self.source == "desk" else rot
+                phone_axes = self._axes(phone_forward(facing), np.array([0.0, 1.0, 0.0]))
                 self._align = self._robot_axes @ phone_axes.T
             self.filter.reset()
             p, r = self.filter(sample.t, sample.pos, rot)

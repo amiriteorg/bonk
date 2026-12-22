@@ -46,7 +46,8 @@ def _read(root: Path) -> tuple[dict, dict[str, np.ndarray], np.ndarray]:
     table = pq.read_table(root / "data", columns=["observation.state", "action", "episode_index", "index"]).sort_by("index")
     episode = table["episode_index"].to_numpy()
     out = {k: np.array(table[k].to_pylist(), np.float32) for k in ("observation.state", "action")}
-    keys = [k for k, v in info["features"].items() if v["dtype"] == "video" and k.startswith("observation.")]
+    cameras = (k for k, v in info["features"].items() if v["dtype"] == "video" and k.startswith("observation."))
+    keys = [k for k in cameras if k != "observation.images.phone"]  # nobody holds a phone for a policy
     starts = np.flatnonzero(np.diff(episode, prepend=-1))
     ends = np.append(starts[1:], len(episode))
     for key in keys:
@@ -186,7 +187,7 @@ def evaluate(folder: Path, robot: str | None, task: str | None, episodes: int, s
     """How many of `episodes` fresh layouts end in success. `folder` is a policy or a dataset."""
     from .app import cameras
     from .policies import Learned, Taught
-    from .sim.robots import ROBOTS
+    from .sim.robots import find
     from .sim.tasks import TASKS
     from .sim.world import World
 
@@ -201,7 +202,9 @@ def evaluate(folder: Path, robot: str | None, task: str | None, episodes: int, s
         policy = Taught(demos)
         robot, task = robot or demos[0].robot, task or demos[0].task
         seconds = 2.5 * max(map(len, demos)) / FPS
-    world = World(ROBOTS[robot], TASKS[task])
+    if task not in TASKS:
+        raise ValueError(f"No task called {task!r}. There are: {', '.join(TASKS)}")
+    world = World(find(robot), TASKS[task])
     views, done = cameras(world), 0
     for k in range(episodes):
         world.rng = np.random.default_rng(seed + k)

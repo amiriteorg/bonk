@@ -83,6 +83,19 @@ ROBOTS = _table()
 _TESTED = json.loads((Path(__file__).parent / "tested.json").read_text())
 
 
+def find(name: str) -> Robot:
+    """A robot by its name, or your own from its MJCF file, which then has a name too."""
+    if name.endswith(".xml"):
+        from .fit import from_file
+
+        robot = from_file(Path(name))
+        ROBOTS[robot.name] = robot
+        return robot
+    if name not in ROBOTS:
+        raise ValueError(f"No robot called {name!r}. For your own, add --robot and its .xml file. There are: {', '.join(ROBOTS)}")
+    return ROBOTS[name]
+
+
 def tested(robot: str, task: str) -> int | None:
     """How many of 4 layouts the scripted operator manages, or None if it was not tried."""
     return _TESTED.get(robot, {}).get(task)

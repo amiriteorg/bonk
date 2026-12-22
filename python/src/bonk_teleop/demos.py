@@ -50,7 +50,7 @@ class Trace:
     def arrays(self) -> dict[str, np.ndarray]:
         w = self.world
         keys = ("qpos", "tool_pos", "tool_quat", "grip", "body_pos", "body_quat")
-        head = {"robot": w.robot.name, "task": w.task.name, "arms": len(w.arms), "room": w.room_sha, "bodies": self.names}
+        head = {"robot": w.robot.name, "size": w.robot.size, "task": w.task.name, "arms": len(w.arms), "room": w.room_sha, "bodies": self.names}
         columns = {k: np.array(v, np.float32) for k, v in zip(keys, zip(*self.rows))}
         return columns | {"about": np.array(json.dumps(head)), "model_body_pos": w.model.body_pos.astype(np.float32)}
 
@@ -69,6 +69,7 @@ class Demo:
     rot: np.ndarray  # (frames, arms, 3, 3)
     grip: np.ndarray  # (frames, arms)
     bodies: dict[str, tuple[np.ndarray, np.ndarray]]  # name -> positions, rotations over time
+    size: float  # of the robot
 
     @classmethod
     def load(cls, path: Path) -> Demo:
@@ -80,7 +81,7 @@ class Demo:
                 for i, n in enumerate(head["bodies"])
             }
             rot = np.array([[quat_to_mat(q) for q in row] for row in quats])
-            return cls(head["robot"], head["task"], f["tool_pos"].astype(float), rot, f["grip"].astype(float), bodies)
+            return cls(head["robot"], head["task"], f["tool_pos"].astype(float), rot, f["grip"].astype(float), bodies, head.get("size") or _size(head["robot"]))
 
     @classmethod
     def all(cls, root: Path) -> list[Demo]:
@@ -124,7 +125,7 @@ class Replay:
             raise ValueError(f"this demonstration is of {demo.task!r} with {demo.pos.shape[1]} arm(s)")
         self.demo, self.start = demo, start
         tools = world.commanded()
-        self.scale = world.robot.size / _size(demo.robot)
+        self.scale = world.robot.size / demo.size
         self.plans = [self._plan(world, k, *tools[k], start) for k in range(len(tools))]
 
     def _plan(self, world, arm: int, pos: np.ndarray, rot: np.ndarray, start: int):
