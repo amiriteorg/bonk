@@ -171,6 +171,12 @@ is large enough; there the script does the task on 4 of 4 layouts in 53. The ARX
 slip off the mug (0 of 4), and the SO-100 and G1 each miss one layout of one thing. One Panda
 recording of the mug worked on 20 of 20 layouts on each of the SO-101, SO-100, UR5e, reBot and G1.
 
+**From one recording of the scanned mug to a policy**, in the same way as for the cube (150 episodes
+with `--push`, 10,000 steps, one training run): 50 of 50 new layouts, and 23 of 24 after a missed
+grasp. Nudged 0.6 or 1.5 cm just before the grasp it did 12 of 12 each, but at 3.5 cm only 6 of 12,
+where the cube policy did 12 and 10 of 12. A mug that is 80% as wide as the gripper opens forgives
+less.
+
 The idea of multiplying one demonstration with scanned objects is from
 [Real2Render2Real](https://arxiv.org/abs/2505.09601), which has no physics; here the grasp has to
 hold. Left out: cloth (socks, towels), anything over half a metre, flat things under 1.5 cm, and
