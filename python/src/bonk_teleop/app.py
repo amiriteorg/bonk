@@ -1,18 +1,26 @@
-"""The simulator loop: phone in, robot, pictures out, demonstrations to disk."""
+"""The simulator loop: phone or keyboard in, robot, pictures out, demonstrations to disk."""
 
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
+from .demos import Demo, Trace, sidecar
+from .desk import DeskHand
 from .geometry import mat_to_quat
 from .link import PhoneLink
-from .protocol import VIDEO_H, VIDEO_W
+from .modes import MODES, Assist, FirstPerson, Mode, Refused
+from .policies import Learned, Policy, Script, Taught
+from .protocol import VIDEO_H, VIDEO_W, PoseSample
 from .recorder import DatasetWriter, Recorder, image, vector
+from .sim.robots import ROBOTS
+from .sim.tasks import TASKS
 from .sim.world import World
 from .teleop import TeleopMapper
 
@@ -21,17 +29,25 @@ log = logging.getLogger("bonk_teleop")
 FPS = 30
 PHONE_CAMERA = "observation.images.phone"
 PHONE_CAMERA_OFFSET = "teleop.phone_image_offset"
+SIDES = ("left", "right")
+
+
+def cameras(world: World) -> dict[str, str]:
+    """Name in the dataset -> camera in the scene."""
+    wrists = ["wrist"] if len(world.arms) == 1 else [f"{side}_wrist" for side in SIDES]
+    return {f"observation.images.{name}": name for name in ("front", *wrists)}
 
 
 def features(world: World, phone_camera: bool) -> dict[str, dict]:
     """`observation.*` and `action` are what a policy trains on. `teleop.*` is what the
     operator did; LeRobot carries it along but does not feed it to policies."""
+    pose = ["x", "y", "z", "qw", "qx", "qy", "qz", "gripper"]
+    sides = [""] if len(world.arms) == 1 else [f"{side}_" for side in SIDES]
     out = {
         "observation.state": vector(world.names),
         "action": vector(world.names),
-        "observation.images.front": image(480, 640),
-        "observation.images.wrist": image(480, 640),
-        "teleop.ee_target": vector(["x", "y", "z", "qw", "qx", "qy", "qz", "gripper"]),
+        **{key: image(480, 640) for key in cameras(world)},
+        "teleop.ee_target": vector([side + p for side in sides for p in pose]),
         "teleop.phone_pose": vector(["x", "y", "z", "qx", "qy", "qz", "qw"]),
         "teleop.phone_gyro": vector(["wx", "wy", "wz"]),
         "teleop.clutch": vector(["clutch"]),
@@ -43,36 +59,140 @@ def features(world: World, phone_camera: bool) -> dict[str, dict]:
 
 
 class SimApp:
-    def __init__(self, link: PhoneLink, world: World, dataset: Path | None, scale: float = 1.0):
-        self.link, self.world = link, world
-        self.mapper = TeleopMapper(forward=world.forward, scale=scale, limits=world.limits)
-        self.mapper.reset(*world.tool_pose(), sync_grip=True)
+    """One dataset with one robot and task (`dataset`), or a lab where both can be changed while
+    it runs, with a dataset for each combination in `library`."""
+
+    HAND_BACK_S = 0.7  # after you let go, before a policy carries on; long enough to take a new grip
+
+    def __init__(
+        self,
+        link: PhoneLink,
+        world: World,
+        dataset: Path | None = None,
+        scale: float = 1.0,
+        library: Path | None = None,
+        build: Callable[..., World] | None = None,
+    ):
+        self.link, self.scale, self.library = link, scale, library
+        self._build = build or (lambda robot, task: World(ROBOTS[robot], TASKS[task]))
+        self.desk, self.source = DeskHand(), "phone"
+        self.mode, self.arm = "follow", "left"
+        self.policy: Policy | None = None
+        self.trained: Path | None = None  # a folder with a trained policy
         self.recorder: Recorder | None = None
         self.episodes = 0
-        if dataset:
-            writer = DatasetWriter(dataset, FPS, features(world, link.camera), world.robot.name)
-            self.episodes = writer.episodes
-            keys = (PHONE_CAMERA, PHONE_CAMERA_OFFSET) if link.camera else (None, None)
-            self.recorder = Recorder(writer, link, *keys)
         self.note = ""
         self.late_s = 0.0
         self.sim_time = 0.0  # falls behind the clock on the wall if the computer is too slow
+        self.view = {"azimuth": None, "elevation": -28.0, "distance": 2.2}
+        self._built: list = []  # a World, or why there is none, from the building thread
+        self.building = ""
         self._pending: tuple[dict, float] | None = None
         self._touching = False
         self._best = 0.0
         self._last_state: tuple = ()
         self._last_state_at = 0.0
         self.running = True
+        self._enter(world, dataset)
+        if dataset:
+            self._open_recorder()  # says at once if the folder will not do
+
+    # ---- which robot, which task ----
+
+    def _enter(self, world: World, dataset: Path | None) -> None:
+        self.world, self.dataset = world, dataset
+        self.mappers = [TeleopMapper(world.forward, self.scale, arm.limits) for arm in world.arms]
+        self.view["azimuth"] = float(np.degrees(np.arctan2(world.forward[1], world.forward[0])))
+        self._front = self.view["azimuth"]
+        self.policy, self._driving, self._let_go_at = None, False, -np.inf
+        self._trace: Trace | None = None
+        self.use(self.mode)
+        self._start_over(world.commanded())
+
+    @property
+    def mapper(self) -> TeleopMapper:
+        """The one the operator is using, or the first of two that move together."""
+        return self.mappers[self.driven[0]]
+
+    @property
+    def driven(self) -> list[int]:
+        if len(self.mappers) == 1:
+            return [0]
+        return {"left": [0], "right": [1], "both": [0, 1]}[self.arm]
+
+    def use(self, mode: str) -> None:
+        if mode not in MODES:
+            raise ValueError(f"no control mode called {mode!r}")
+        self.mode = mode
+        for k, mapper in enumerate(self.mappers):
+            mapper.use(self._mode_for(k))
+            mapper.scale = self.scale
+
+    def _mode_for(self, k: int) -> Mode:
+        arm = self.world.arms[k]
+        if self.mode == "drift" and self.source == "desk":
+            return Mode()  # a key is a speed already
+        if self.mode == "assist":
+            return Assist(lambda: self._goals(k))
+        return FirstPerson(arm.view) if self.mode == "tool" else MODES[self.mode]()
+
+    def _goals(self, k: int):
+        arm = self.world.arms[k]
+        holding = arm.grip > 0.5 and arm.touching(self.world.data)
+        return self.world.task.goals(self.world.data, self.mappers[k].target.rot, holding)
+
+    def _open_recorder(self) -> None:
+        link = self.link
+        writer = DatasetWriter(self.dataset, FPS, features(self.world, link.camera), self.world.robot.name)
+        self.episodes = writer.episodes
+        keys = (PHONE_CAMERA, PHONE_CAMERA_OFFSET) if link.camera else (None, None)
+        self.recorder = Recorder(writer, link, *keys)
+
+    def _folder(self, world: World) -> Path | None:
+        return self.library / f"{world.robot.name}-{world.task.name}" if self.library else None
+
+    def _change(self, robot: str, task: str) -> None:
+        """Build another scene on the side, so that this one keeps running meanwhile."""
+        if self.building or self.recording:
+            self.note = "Save or discard first" if self.recording else self.note
+            return
+        if robot not in ROBOTS or task not in TASKS:
+            raise ValueError(f"no such robot or task: {robot!r}, {task!r}")
+
+        def work() -> None:
+            try:
+                self._built.append(self._build(robot, task))
+            except Exception as error:  # shown to the operator; the old scene is still fine
+                log.exception("could not build %s with %s", robot, task)
+                self._built.append(error)
+
+        self.building = f"{ROBOTS[robot].title}, {TASKS[task].prompt[0].lower()}{TASKS[task].prompt[1:]}"
+        threading.Thread(target=work, name="build", daemon=True).start()
+
+    def _swap(self) -> None:
+        if not self._built:
+            return
+        new, self.building = self._built.pop(), ""
+        if isinstance(new, Exception):
+            self.note = f"That did not work: {new}"
+            return
+        self._close_recorder()
+        self.world.close()
+        self.episodes, self.note, self._best, self._touching = 0, "", 0.0, False
+        self._enter(new, self._folder(new))
+        if self.dataset and (self.dataset / "meta/info.json").exists():
+            self._open_recorder()
 
     @property
     def recording(self) -> bool:
         return bool(self.recorder and self.recorder.recording)
 
+    # ---- 120 Hz ----
+
     def run(self, seconds: float | None = None) -> None:
         """Real-time loop: 600 Hz physics, 120 Hz control, 30 Hz pictures and recording."""
         dt, per_tick = World.CONTROL_DT, round(1 / World.CONTROL_DT / FPS)
         step, start = 0, time.monotonic()
-        self.mapper.reset(*self.world.ik.forward(), sync_grip=True)
         while self.running and (seconds is None or step * dt < seconds):
             ahead = start + step * dt - time.monotonic()
             if ahead > 0:
@@ -81,38 +201,91 @@ class SimApp:
                 self.late_s -= ahead
                 start -= ahead
             for command in self.link.commands():
-                self._handle(command)
+                try:
+                    self._handle(command)
+                except Refused as error:
+                    self.note = str(error)
+                except (ValueError, KeyError, TypeError, ImportError) as error:
+                    log.warning("ignored a command: %r", error)
             if step % per_tick == 0:
+                self._swap()
                 self._tick()
-            sample, age = self.link.latest()
-            self.world.step(self.mapper.step(sample, age, time.monotonic()))
+            self._control(time.monotonic())
             step += 1
             self.sim_time += dt
 
+    def _control(self, now: float) -> None:
+        phone, age = self.link.latest()
+        on_phone = bool(phone and phone.clutch and age < TeleopMapper.STALE_S)
+        if self.desk.holding or on_phone:
+            source = "desk" if self.desk.holding else "phone"
+            if source != self.source:
+                self.source = source
+                self.use(self.mode)
+            self._driving, self._let_go_at = True, now
+        elif self._driving and now - self._let_go_at > self.HAND_BACK_S:
+            self._driving = False
+            if self.policy:
+                self.policy.begin(self.world)
+        if self.policy and not self._driving:
+            self.policy.step(self.world)
+            self._start_over(self.world.commanded())
+            return
+        sample = phone
+        if self.source == "desk":
+            self.desk.yaw = 0.0 if self.mode == "tool" else np.radians(self.view["azimuth"] - self._front)
+            sample, age = self.desk.sample(now), 0.0
+        self._sample = sample
+        targets = []
+        for k, mapper in enumerate(self.mappers):
+            mine = k in self.driven
+            mapper.listen_to(self.source if mine else "nobody")
+            mapper.mirror = mine and self.arm == "both" and k == 1
+            targets.append(mapper.step(sample if mine else None, age, now))
+        self.world.step(*targets)
+
+    def _start_over(self, tools: list[tuple[np.ndarray, np.ndarray]]) -> None:
+        for mapper, arm, tool in zip(self.mappers, self.world.arms, tools):
+            mapper.reset(*tool, arm.grip, sync_grip=True)
+
     def close(self) -> None:
+        self._close_recorder()
+        self.world.close()
+
+    def _close_recorder(self) -> None:
         if self.recorder:
             self.recorder.close()
-        self.world.close()
+            self._count_saved()
+            if not self.recorder.error:
+                self.recorder = None
 
     # ---- 30 Hz ----
 
     def _tick(self) -> None:
         world, now = self.world, time.monotonic()
         self._flush()
-        front, wrist = world.render("front"), world.render("wrist")
-        self.link.show(self._phone_view(front, wrist))
+        policy = self.policy if self.policy and not self._driving else None
+        if self.recording or self.link.wants("phone") or (policy and policy.cameras):
+            views = {key: world.render(camera) for key, camera in cameras(world).items()}
+            pictures = list(views.values())
+            self.link.show(self._phone_view(pictures[0], pictures[1 + (self.driven[0] if len(self.mappers) > 1 else 0)]))
+            if policy and policy.cameras:
+                policy.observe(world.state(), views)
+        if self.link.wants("lab"):
+            self.link.show(world.orbit(**self.view, markers=self._markers()), "lab")
         if self.recording:
-            sample, _ = self.link.latest()
-            target = self.mapper.target
+            sample: PoseSample | None = self._sample
+            grips = [[arm.grip] for arm in world.arms]
+            poses = world.commanded() if policy else [(m.target.pos, m.target.rot) for m in self.mappers]
             frame = {
                 "observation.state": world.state(),
-                "observation.images.front": front,
-                "observation.images.wrist": wrist,
-                "teleop.ee_target": np.concatenate([target.pos, mat_to_quat(target.rot), [target.grip]]),
+                **views,
+                "teleop.ee_target": np.concatenate([x for (p, r), g in zip(poses, grips) for x in (p, mat_to_quat(r), g)]),
                 "teleop.phone_pose": np.concatenate([sample.pos, sample.quat]) if sample else np.zeros(7),
                 "teleop.phone_gyro": sample.gyro if sample else np.zeros(3),
-                "teleop.clutch": np.array([float(target.active)]),
+                "teleop.clutch": np.array([float(self.mapper.target.active)]),
             }
+            self._trace.add()
             self._pending = frame, now
 
         touching = world.touching()
@@ -125,6 +298,22 @@ class SimApp:
             self.note = "Done. Tap Save." if self.recording else "Done"
         self._best = max(self._best, progress)
         self._send_state(progress, now)
+
+    _sample: PoseSample | None = None
+
+    def _markers(self) -> list[tuple[np.ndarray, float, tuple]]:
+        """Drawn in the lab view only: where the hand is steering to, and what help is aiming at."""
+        out = []
+        size = 0.012 * self.world.robot.size
+        for mapper in self.mappers:
+            if mapper.target.active:
+                out.append((mapper.target.pos, size, (1.0, 0.74, 0.18, 0.55)))
+            mode = mapper.mode
+            if isinstance(mode, Assist) and mapper.target.active and mode.guess:
+                goals = {g.name: g for g in mode.goals()}
+                if mode.guess in goals:
+                    out.append((goals[mode.guess].pos, 2.2 * size, (0.35, 0.82, 0.6, 0.2 + 0.4 * mode.help)))
+        return out
 
     def _flush(self) -> None:
         """Complete the last tick with the command that was in force by the end of it, which
@@ -140,14 +329,36 @@ class SimApp:
         small = [np.asarray(Image.fromarray(v).resize((480, 360), Image.Resampling.BILINEAR)) for v in (front, wrist)]
         return np.vstack(small)
 
+    def _count_saved(self) -> None:
+        while not self.recorder.saved.empty():
+            self.episodes = self.recorder.saved.get() + 1
+
     def _send_state(self, progress: float, now: float) -> None:
         if self.recorder:
-            while not self.recorder.saved.empty():
-                self.episodes = self.recorder.saved.get() + 1
+            self._count_saved()
         frames = self.recorder.frames if self.recording else 0
+        target, assist = self.mapper.target, self.mapper.mode
+        self.link.lab = {
+            "robot": self.world.robot.name,
+            "task": self.world.task.name,
+            "arms": len(self.mappers),
+            "mode": self.mode,
+            "arm": self.arm,
+            "scale": self.scale,
+            "source": self.source,
+            "grip": round(target.grip, 2),
+            "policy": self.policy.name if self.policy else "",
+            "pilot": "you" if self._driving or not self.policy else "policy",
+            "help": round(float(assist.help), 2) if isinstance(assist, Assist) and target.active else 0,
+            "guess": assist.guess if isinstance(assist, Assist) and target.active else "",
+            "building": self.building,
+            "can_change": self.dataset is None or self.library is not None,
+            "folder": str(self.dataset) if self.dataset else "",
+            "trained": bool(self.trained),
+        }
         state = (
-            self.recording, self.episodes, self.mapper.target.active, self.mapper.target.reason, self.note,
-            round(progress, 2), frames // FPS,
+            self.recording, self.episodes, target.active, target.reason, self.note, round(progress, 2),
+            frames // FPS, self.world.task.prompt,
         )  # fmt: skip
         if state == self._last_state and now - self._last_state_at < 1:
             return
@@ -158,7 +369,7 @@ class SimApp:
             {
                 "t": "state",
                 "task": self.world.task.prompt,
-                "can_record": self.recorder is not None,
+                "can_record": self.dataset is not None,
                 "recording": state[0],
                 "seconds": state[6],
                 "episodes": state[1],
@@ -173,15 +384,21 @@ class SimApp:
 
     def _handle(self, command: dict) -> None:
         kind = command.get("t")
-        if kind == "record" and self.recorder and not self.recording:
+        if kind == "hand":
+            self.desk.hear(command)
+        elif kind == "record" and self.dataset and not self.recording:
             if self.link.camera and self.link.newest_camera_time() < time.monotonic() - 0.5:
                 self.note = "Waiting for the phone camera"
                 return
+            if not self.recorder:
+                self._open_recorder()
             self.recorder.begin(self.world.task.prompt)
+            self._trace = Trace(self.world)
             self.note = ""
         elif kind == "save" and self.recording:
             self._flush()
-            self.recorder.save()
+            arrays, folder = self._trace.arrays(), self.dataset
+            self.recorder.save(lambda index: _write_trace(sidecar(folder, index), arrays))
             self._reset_scene()
         elif kind == "discard" and self.recording:
             self._pending = None
@@ -190,9 +407,46 @@ class SimApp:
         elif kind == "reset" and not self.recording:
             self._reset_scene()
         elif kind == "align":
-            self.mapper.align()
+            for mapper in self.mappers:
+                mapper.align()
+        elif kind == "mode":
+            self.use(command["name"])
+        elif kind == "scale":
+            self.scale = float(np.clip(float(command["value"]), 0.1, 3.0))
+            self.use(self.mode)
+        elif kind == "arm" and command["name"] in (*SIDES, "both"):
+            self.arm = command["name"]
+        elif kind == "view":
+            self.view["azimuth"] += float(np.nan_to_num(float(command.get("turn", 0)))) % 360
+            for k, (low, high) in {"elevation": (-89.0, 5.0), "distance": (0.4, 6.0)}.items():
+                self.view[k] = float(np.clip(np.nan_to_num(float(command.get(k, self.view[k]))), low, high))
+        elif kind == "setup" and (self.library or not self.dataset):
+            self._change(command["robot"], command["task"])
+        elif kind == "policy":
+            self.policy = self._policy(command["name"])
+            if self.policy:
+                self.policy.begin(self.world)
+            self.note = ""
+
+    def _policy(self, name: str) -> Policy | None:
+        if name == "script":
+            return Script()
+        if name == "taught":
+            return Taught(Demo.all(self.dataset) if self.dataset else [])
+        if name == "learned":
+            if not self.trained:
+                raise Refused("Start with --policy FOLDER to use a trained policy")
+            return Learned.load(self.trained)
+        return None
 
     def _reset_scene(self) -> None:
-        self.mapper.reset(*self.world.reset(), sync_grip=True)
+        self._start_over(self.world.reset())
         self._last_state_at = 0.0  # tell the phone at once
         self.note, self._best, self._touching = "", 0.0, False
+        if self.policy:
+            self.policy.begin(self.world)
+
+
+def _write_trace(path: Path, arrays: dict[str, np.ndarray]) -> None:
+    path.parent.mkdir(exist_ok=True)
+    np.savez_compressed(path, **arrays)

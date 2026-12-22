@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from pathlib import Path
 
 import mujoco
 import numpy as np
@@ -122,6 +123,8 @@ def _fit_gripper(robot: Robot, seed: np.ndarray) -> tuple[Robot, float]:
     # The gripper joint that moves most, and the solid parts that move with it.
     moving = [j for j in range(m.njnt) if m.jnt_bodyid[j] in under and j != wrist.id]
     travel = {j: closed.qpos[m.jnt_qposadr[j]] - opened.qpos[m.jnt_qposadr[j]] for j in moving}
+    if not travel:
+        raise ValueError(f"{robot.name}: there is no gripper after its last joint")
     grip_joint = max(travel, key=lambda j: abs(travel[j]))
     fingers = {}
     for b in under - {hand}:
@@ -130,6 +133,9 @@ def _fit_gripper(robot: Robot, seed: np.ndarray) -> tuple[Robot, float]:
             shift = _in_frame(m, closed, geoms, hand) - _in_frame(m, opened, geoms, hand)
             if np.linalg.norm(shift, axis=1).max() > 0.004:
                 fingers[b] = geoms
+
+    if not fingers:
+        raise ValueError(f"{robot.name}: working its gripper does not move anything solid")
 
     # The last joint rolls the hand about the way it approaches things.
     approach = np.array(m.jnt_axis[wrist.id])
@@ -183,7 +189,10 @@ def _fit_gripper(robot: Robot, seed: np.ndarray) -> tuple[Robot, float]:
     lo, hi = gap(half)
     middle = middle + (lo + hi) / 2 * across
     tool = np.column_stack([np.cross(across, approach), across, approach])
-    if b_side == [hand]:  # aim beside the jaw that stays put, so that closing does not shove things
+    if b_side == [hand]:
+        if (_in_frame(m, opened, fingers[first], hand) @ approach).max() > reach_of[first]:
+            raise ValueError(f"{robot.name}: its jaw reaches further open than closed")  # open and closed are swapped
+        # Aim beside the jaw that stays put, so that closing does not shove things.
         shut = (_in_frame(m, closed, fingers[first], hand) @ across).max()  # touching the other jaw
         middle = middle + (shut - 0.0125 - middle @ across) * across
         width = float(np.linalg.norm(moves[first]))
@@ -276,3 +285,36 @@ def _place(robot: Robot, reach: float, seed: np.ndarray) -> Robot:
         if best:
             return best
     raise ValueError(f"{robot.name}: cannot point its gripper down over the table")
+
+
+def from_file(path: Path) -> Robot:
+    """Any arm with a gripper, from its MJCF. The last actuator must be the gripper's and the
+    others position actuators, one for each joint of the arm."""
+    path = path.resolve()
+    m = mujoco.MjModel.from_xml_path(str(path))
+    if m.nu < 4 or any(m.actuator_trntype[: m.nu - 1] != mujoco.mjtTrn.mjTRN_JOINT):
+        raise ValueError(f"{path.name}: needs a position actuator for each joint, and then one for the gripper")
+    home = m.key_qpos[0] if m.nkey else m.qpos0
+    joints = [int(j) for j in m.actuator_trnid[: m.nu - 1, 0]]
+    grip = m.nu - 1
+    ends = m.actuator_ctrlrange[grip] if m.actuator_ctrllimited[grip] else m.jnt_range[m.actuator_trnid[grip, 0]]
+    robot = Robot(
+        name=path.stem,
+        title=path.stem.replace("_", " "),
+        folder=str(path.parent),
+        xml=path.name,
+        joints=tuple(m.joint(j).name for j in joints),
+        grip_actuator=m.actuator(grip).name,
+        grip_ctrl=(float(ends[1]), float(ends[0])),
+        home=tuple(float(home[m.jnt_qposadr[j]]) for j in joints),
+        rot_weight=0.3 if len(joints) > 5 else 0.05,
+    )
+    found, why = [], ""
+    for ctrl in (robot.grip_ctrl, robot.grip_ctrl[::-1]):  # which end is open?
+        try:
+            found.append(fit(replace(robot, grip_ctrl=ctrl)))
+        except ValueError as error:
+            why = str(error) if path.stem in str(error) else f"{path.stem}: could not make sense of its gripper"
+    if not found:
+        raise ValueError(why)
+    return max(found, key=lambda r: r.size)

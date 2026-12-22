@@ -25,6 +25,7 @@ class DeskHand:
         self.move, self.turn, self.grip, self.hold = np.zeros(3), np.zeros(3), 0.0, False
         self._speed, self._spin = np.zeros(3), np.zeros(3)
         self._at, self._t, self._seq = -np.inf, None, 0
+        self.yaw = 0.0  # which way the operator is looking, so that forward stays into the picture
 
     def hear(self, message: dict) -> None:
         """`move` is right, up, forward and `turn` is pitch, yaw, roll, each -1..1."""
@@ -49,9 +50,10 @@ class DeskHand:
         self._speed += ease * (self.SPEED * self.move * on - self._speed)
         self._spin += ease * (self.TURN * self.turn * on - self._spin)
         right, up, forward = self._speed * dt
-        self.pos = self.pos + [right, up, -forward]
+        look = rotvec_to_mat(np.array([0, self.yaw, 0]))
+        self.pos = self.pos + look @ [right, up, -forward]
         pitch, yaw, roll = self._spin * dt
-        self.rot = rotvec_to_mat(np.array([pitch, yaw, -roll])) @ self.rot
+        self.rot = rotvec_to_mat(look @ [pitch, yaw, -roll]) @ self.rot
         self._seq += 1
         quat = np.roll(mat_to_quat(self.rot), -1)
         return PoseSample(self._seq, now, self.pos.copy(), quat, self.grip, np.zeros(3), on, True)

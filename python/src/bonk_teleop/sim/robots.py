@@ -64,6 +64,12 @@ def _table() -> dict[str, Robot]:
 
 
 ROBOTS = _table()
+_TESTED = json.loads((Path(__file__).parent / "tested.json").read_text())
+
+
+def tested(robot: str, task: str) -> int | None:
+    """How many of 4 layouts the scripted operator manages, or None if it was not tried."""
+    return _TESTED.get(robot, {}).get(task)
 
 
 def fetch(folder_name: str) -> Path:

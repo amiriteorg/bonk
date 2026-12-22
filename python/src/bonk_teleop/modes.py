@@ -24,6 +24,10 @@ class Target:
     reason: str = ""  # why not, when inactive
 
 
+class Refused(ValueError):
+    """The operator asked for something that cannot be done; the message is for them."""
+
+
 class Mode:
     """Follow: the gripper does exactly what the hand does."""
 

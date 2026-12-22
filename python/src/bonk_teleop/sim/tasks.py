@@ -54,9 +54,10 @@ class Task:
         the gripper's attitude now; `holding` is whether it has something in it."""
         return []
 
-    # What a demonstration is about, in order: until the gripper first closes it moves relative to
-    # the first body, until it next opens relative to the second. Used to make new demonstrations.
-    about: tuple[str, ...] = ()
+    # What each arm's motion is about: until its gripper closes, the first thing, and then the
+    # second. With each, the turn in degrees after which it looks the same (0: turns do not
+    # matter). "" is something fixed. demos.py uses this to reuse demonstrations.
+    about: dict[int, tuple[tuple[str, float], ...]] = {}
 
     def _on(self, data, body: str, rot: np.ndarray, up: float = 0.0) -> Goal:
         """Gripping an upright square thing: fingers flat against whichever faces are nearest."""
@@ -70,7 +71,7 @@ class Task:
 
 class PickCube(Task):
     name, prompt = "cube", "Put the red cube in the tray"
-    about = ("cube", "tray")
+    about = {0: (("cube", 90), ("tray", 0))}
 
     def bodies(self) -> str:
         s, h = self.s, 0.02 * self.s
@@ -116,7 +117,7 @@ def _cube(name: str, half: float, rgba: str) -> str:
 
 class StackCubes(Task):
     name, prompt = "stack", "Put the red cube on top of the green cube"
-    about = ("red", "green")
+    about = {0: (("red", 90), ("green", 90))}
 
     def bodies(self) -> str:
         return _cube("red", self.half, ".85 .16 .12 1") + _cube("green", self.half * 1.15, ".2 .62 .3 1")
@@ -141,7 +142,7 @@ class InsertPeg(Task):
     """The classic precision task: 2.5 mm to spare on each side."""
 
     name, prompt = "insert", "Put the peg in the hole"
-    about = ("peg", "socket")
+    about = {0: (("peg", 90), ("socket", 0))}
     GAP = 0.0025
 
     def __init__(self, center, size):
@@ -184,7 +185,7 @@ class InsertPeg(Task):
 
 class OpenDrawer(Task):
     name, prompt = "drawer", "Open the drawer"
-    about = ("handle",)
+    about = {0: (("handle", 0),)}
 
     def bodies(self) -> str:
         s = self.s
@@ -227,6 +228,7 @@ class HandOver(Task):
 
     name, prompt = "handover", "Pass the stick from one hand to the other, and put it in the tray"
     arms = 2
+    about = {0: (("", 0), ("tray", 0)), 1: (("stick", 180), ("", 0))}
 
     def bodies(self) -> str:
         s = self.s
@@ -253,6 +255,7 @@ class HandOver(Task):
 class LiftPot(Task):
     name, prompt = "lift", "Lift the pot with both hands"
     arms = 2
+    about = {0: (("pot", 0),), 1: (("pot", 0),)}
 
     def bodies(self) -> str:
         s = self.s
@@ -289,7 +292,7 @@ class LiftPot(Task):
 
 class PourCoffee(Task):
     name, prompt = "pour", "Pour the coffee beans from the cup into the bowl"
-    about = ("cup", "bowl")
+    about = {0: (("cup", 0), ("bowl", 0))}
     BEANS = 40
 
     def bodies(self) -> str:

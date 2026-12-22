@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .fake_phone import Hand
+from .fake_phone import FakePhone, Hand
 from .geometry import mat_to_quat, mat_to_rotvec, rotvec_to_mat
 from .sim.tasks import square_to
 from .sim.world import World
@@ -293,3 +293,23 @@ def run(app, phone, operator: Operator, episodes: int) -> list[bool]:
         while (app.recording or app.link.stats()["pose_hz"] == 0) and time.monotonic() < deadline:
             app.run(0.1)
     return results
+
+
+def perform(app, episodes: int) -> tuple[list[bool], object | None]:
+    """Record demonstrations of whatever `app` is set to; also returns the fake phone it used, if
+    any. One phone cannot make two different movements, so two-armed tasks run from the script."""
+    if len(app.mappers) == 1:
+        operator = Operator(app.world)
+        phone = FakePhone(app.link.uri, operator.hand).start()
+        return run(app, phone, operator, episodes), phone
+    results = []
+    for _ in range(episodes):
+        for command in ({"t": "record"}, {"t": "policy", "name": "script"}):
+            app.link.press(command)
+        app.run(0.1)
+        app.run(app.policy.seconds + 0.5)
+        results.append(app.world.progress() >= 1)
+        app.link.press({"t": "policy", "name": ""})
+        app.link.press({"t": ("save" if results[-1] else "discard") if app.recorder else "reset"})
+        app.run(0.2)
+    return results, None

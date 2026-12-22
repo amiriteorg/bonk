@@ -6,29 +6,56 @@ import sys
 import webbrowser
 from pathlib import Path
 
-import segno
-
-from .link import PhoneLink, load_key
+LAB = Path.home() / "bonk-lab"
 
 
 def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="bonk-teleop", description="Drive a simulated arm with your phone and record it.")
+    p = argparse.ArgumentParser(prog="bonk-teleop", description="Drive simulated arms with your phone, record them, teach them.")
     sub = p.add_subparsers(dest="command", required=True)
-    for name, text in (("sim", "drive a simulated arm"), ("demo", "watch a scripted phone do the task, no phone needed")):
+    for name, text in (
+        ("lab", "every robot, task and control mode, to switch between while it runs"),
+        ("sim", "drive one simulated arm, and record one dataset"),
+        ("demo", "watch a scripted phone do the task, no phone needed"),
+    ):
         s = sub.add_parser(name, help=text)
-        s.add_argument("--robot", choices=["panda", "so101"], default="panda")
-        s.add_argument("--task", choices=["cube", "pour", "towel"], default="cube")
-        s.add_argument("--dataset", type=Path, metavar="DIR", help="record episodes here as a LeRobotDataset v3.0")
+        s.add_argument("--robot", default="panda", help="a name from `bonk-teleop robots`, or your own arm's MJCF file")
+        s.add_argument("--task", default="cube", help="a name from `bonk-teleop robots`")
+        s.add_argument("--room", type=Path, metavar="FILE.bonk", help="put the table in a room scanned with Bonk")
         s.add_argument("--seed", type=int, help="make the object placement repeatable")
         s.add_argument("--port", type=int, default=8765)
         s.add_argument("--phone-camera", action="store_true", help="also record the phone's own camera")
         s.add_argument("--no-browser", action="store_true", help="do not open the dashboard")
-        if name == "sim":
+        if name == "lab":
+            s.add_argument("--library", type=Path, default=LAB, metavar="DIR", help=f"where datasets go (default {LAB})")
+        else:
+            s.add_argument("--dataset", type=Path, metavar="DIR", help="record episodes here as a LeRobotDataset v3.0")
+        if name == "demo":
+            s.add_argument("--episodes", type=int, default=3)
+        else:
+            s.add_argument("--policy", type=Path, metavar="DIR", help="a policy from `bonk-teleop train`, to run and correct")
             s.add_argument("--scale", type=float, default=1.0, help="robot metres per phone metre (default 1)")
             s.add_argument("--host-ip", help="address to put in the QR code, if the guess is wrong")
             s.add_argument("--new-key", action="store_true", help="unpair every phone")
-        else:
-            s.add_argument("--episodes", type=int, default=3)
+    sub.add_parser("robots", help="list the robots and tasks, and which go together")
+
+    s = sub.add_parser("multiply", help="turn a few recordings into many, by replaying them on new layouts")
+    s.add_argument("source", type=Path, help="a dataset recorded here")
+    s.add_argument("target", type=Path, help="where to put the new one")
+    s.add_argument("--count", type=int, default=50, help="how many episodes to make (default 50)")
+    s.add_argument("--robot", help="another robot than the one it was recorded with")
+    s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--jobs", type=int, default=0, help="processes to use (default: half the processor cores)")
+
+    s = sub.add_parser("train", help="train a policy on a dataset (needs the `learn` extra)")
+    s.add_argument("dataset", type=Path)
+    s.add_argument("output", type=Path)
+    s.add_argument("--steps", type=int, default=20_000)
+    s = sub.add_parser("eval", help="count how often a policy succeeds")
+    s.add_argument("policy", type=Path, help="a folder from `train`, or a dataset to replay (`Your demonstrations`)")
+    s.add_argument("--robot", help="default: what it was made with")
+    s.add_argument("--task")
+    s.add_argument("--episodes", type=int, default=50)
+    s.add_argument("--seed", type=int, default=10_000, help="of the first layout; training used others")
     return p
 
 
@@ -36,16 +63,72 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("aioice").setLevel(logging.WARNING)
-    demo = args.command == "demo"
-    if demo and (args.robot, args.task) not in {("panda", "cube"), ("panda", "pour"), ("panda", "towel"), ("so101", "cube")}:
-        print("The scripted operator only knows the cube task on the so101. Drive the others with `sim`.", file=sys.stderr)
-        return 2
+    try:
+        if args.command == "robots":
+            return _robots()
+        if args.command == "multiply":
+            from .multiply import multiply
 
+            made, tried = multiply(args.source, args.target, args.count, args.robot, args.seed, args.jobs)
+            print(f"{made} episodes in {args.target}. {made} of {tried} replays did the task; the rest were thrown away.")
+            return 0 if made else 1
+        if args.command == "train":
+            from .learn import train
+
+            train(args.dataset, args.output, args.steps)
+            return 0
+        if args.command == "eval":
+            from .learn import evaluate
+
+            done = evaluate(args.policy, args.robot, args.task, args.episodes, args.seed)
+            print(f"{done} of {args.episodes} succeeded")
+            return 0
+        return _drive(args)
+    except (ValueError, OSError, ImportError) as error:
+        print(error, file=sys.stderr)
+        return 1
+
+
+def _robots() -> int:
+    from .sim.robots import ROBOTS, tested
+    from .sim.tasks import TASKS
+
+    print("Out of 4 tries by a scripted phone with fresh layouts:\n")
+    print(f"{'':22}" + "".join(f"{t:>9}" for t in TASKS))
+    for name, robot in ROBOTS.items():
+        print(f"{name:8}{robot.title[:13]:14}" + "".join(f"{tested(name, t) or '-':>9}" for t in TASKS))
+    print("\n- means it was tried and did not work: the arm is too small or bends the wrong way.")
+    return 0
+
+
+def _drive(args) -> int:
     # MuJoCo is slow to import; fail on bad arguments first.
+    import segno
+
     from .app import SimApp
-    from .sim.robots import ROBOTS
+    from .link import PhoneLink, load_key
+    from .sim.robots import ROBOTS, tested
     from .sim.tasks import TASKS
     from .sim.world import World
+
+    demo, lab = args.command == "demo", args.command == "lab"
+    if args.robot.endswith(".xml"):
+        from .sim.fit import from_file
+
+        print("Working out how your arm moves...", flush=True)
+        robot = from_file(Path(args.robot))
+        args.robot = robot.name
+        ROBOTS[robot.name] = robot
+    for kind, name, known in (("robot", args.robot, ROBOTS), ("task", args.task, TASKS)):
+        if name not in known:
+            raise ValueError(f"No {kind} called {name!r}. There are: {', '.join(known)}")
+    if demo and tested(args.robot, args.task) == 0:
+        raise ValueError(f"The scripted operator cannot do {args.task!r} with this arm. See `bonk-teleop robots`.")
+    room = None
+    if args.room:
+        from .sim.room import Room
+
+        room = Room.load(args.room)
 
     link = PhoneLink(
         port=args.port,
@@ -53,17 +136,19 @@ def main(argv: list[str] | None = None) -> int:
         host_ip="127.0.0.1" if demo else args.host_ip,
         camera=args.phone_camera,
     )
-    world = World(ROBOTS[args.robot], TASKS[args.task], args.seed)
-    try:
-        app = SimApp(link, world, args.dataset, scale=1.0 if demo else args.scale)
-    except ValueError as error:
-        print(error, file=sys.stderr)
-        return 1
-    try:
-        link.start()
-    except OSError as error:
-        print(error, file=sys.stderr)
-        return 1
+    build = lambda robot, task: World(ROBOTS[robot], TASKS[task], args.seed, room=room)  # noqa: E731
+    library = args.library.expanduser() if lab else None
+    dataset = library / f"{args.robot}-{args.task}" if lab else args.dataset
+    app = SimApp(link, build(args.robot, args.task), dataset, 1.0 if demo else args.scale, library, build)
+    app.trained = None if demo else args.policy
+    link.catalog = {
+        "robots": [{"name": r.name, "title": r.title, "joints": len(r.joints)} for r in ROBOTS.values()],
+        "tasks": [{"name": t.name, "prompt": t.prompt, "arms": t.arms} for t in TASKS.values()],
+        "tested": {r: {t: n for t in TASKS if (n := tested(r, t)) is not None} for r in ROBOTS},
+        "modes": modes(),
+        "room": room.name if room else "",
+    }
+    link.start()
 
     dashboard = f"http://localhost:{args.port}"
     phone = None
@@ -71,34 +156,36 @@ def main(argv: list[str] | None = None) -> int:
         if not args.no_browser:
             webbrowser.open(dashboard)
         if demo:
-            from .demo import Operator, run
-            from .fake_phone import FakePhone
+            from .demo import perform
 
-            operator = Operator(world)
-            phone = FakePhone(link.uri, operator.hand).start()
-            results = run(app, phone, operator, args.episodes)
+            results, phone = perform(app, args.episodes)
             print(f"{sum(results)} of {len(results)} attempts succeeded")
         else:
             segno.make(link.uri, error="m").terminal(compact=True)
-            print(f"Scan with your phone, or open {dashboard}\nCtrl-C to stop.", flush=True)
+            print(f"Scan with your phone, or drive with the keyboard at {dashboard}\nCtrl-C to stop.", flush=True)
             app.run()
     except KeyboardInterrupt:
         print()
     finally:
+        recorded = app.recorder
         if phone:
             phone.stop()
         app.close()
         link.stop()
-    if app.recorder:
-        while not app.recorder.saved.empty():
-            app.episodes = app.recorder.saved.get() + 1
-        print(f"{app.episodes} episodes in {args.dataset}")
-        if app.recorder.error:
-            print(f"Recording failed: {app.recorder.error}", file=sys.stderr)
+    if recorded:
+        print(f"{app.episodes} episodes in {app.dataset}")
+        if recorded.error:
+            print(f"Recording failed: {recorded.error}", file=sys.stderr)
             return 1
     if app.late_s > 2:
         print(f"The simulator fell {app.late_s:.0f} s behind real time; motion will have felt slow.", file=sys.stderr)
     return 0
+
+
+def modes() -> list[dict]:
+    from .modes import MODES
+
+    return [{"name": m.name, "title": m.title, "about": m.about} for m in MODES.values()]
 
 
 if __name__ == "__main__":

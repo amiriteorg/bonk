@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+
 import mujoco
 import numpy as np
 
@@ -7,6 +9,7 @@ from ..geometry import look_at, mat_to_quat
 from ..teleop import Target
 from .arm import Arm
 from .robots import Robot, mount
+from .room import TABLE_HEIGHT, Room
 from .tasks import Task
 
 SCENE = """
@@ -15,7 +18,7 @@ SCENE = """
   <option timestep="0.0016666666666667" integrator="implicitfast" cone="elliptic" impratio="10"/>
   <size memory="64M"/>
   <visual>
-    <global offwidth="640" offheight="480"/>
+    <global offwidth="960" offheight="720"/>
     <headlight ambient=".35 .35 .35" diffuse=".35 .35 .35" specular="0 0 0"/>
     <quality shadowsize="2048"/>
   </visual>
@@ -26,6 +29,7 @@ SCENE = """
   <worldbody>
     <light pos="0.3 -0.8 1.8" dir="0.1 0.4 -1" diffuse=".7 .7 .7" castshadow="true"/>
     <geom name="table" type="box" size="{tx} {ty} 0.02" pos="{cx} 0 -0.02" material="table" friction="0.8 0.005 0.0001"/>
+    {legs}
     <camera name="front" pos="{eye}" quat="{quat}" fovy="36"/>
     {bodies}
   </worldbody>
@@ -41,7 +45,7 @@ class World:
 
     CONTROL_DT = 1 / 120
 
-    def __init__(self, robot: Robot, task_type: type[Task], seed: int | None = None, arms: int | None = None):
+    def __init__(self, robot: Robot, task_type: type[Task], seed: int | None = None, arms: int | None = None, room: Room | None = None):
         arms = arms or task_type.arms
         self.robot, self.task = robot, task_type(robot.center, robot.size)
         s, cx = robot.size, robot.center[0]
@@ -52,24 +56,41 @@ class World:
         view = look_at(eye, look)
         self.forward = -view[:, 2] * [1, 1, 0]
         self.forward /= np.linalg.norm(self.forward)
+        tx, ty, mid, legs, spot = 0.75 * s, (0.6 if arms == 1 else 0.85) * s, cx, "", None
+        if room:
+            back, front = -0.2 * s, cx + 0.34 * s
+            tx, ty, mid = (front - back) / 2, (0.45 if arms == 1 else 0.8) * s, (front + back) / 2
+            spot = room.place((back, front), ty, 0.8 * s, eye, look)
+            if spot.stand:
+                legs = "".join(
+                    f'<geom type="box" size=".02 .02 {TABLE_HEIGHT / 2 - 0.02}" material="table" '
+                    f'pos="{mid + a * (tx - 0.03)} {b * (ty - 0.03)} {-TABLE_HEIGHT / 2 - 0.02}"/>'
+                    for a in (-1, 1) for b in (-1, 1)
+                )  # fmt: skip
         fmt = lambda v: " ".join(f"{x:.6f}" for x in v)  # noqa: E731
         spec = mujoco.MjSpec.from_string(
             SCENE.format(
-                cx=cx, tx=0.75 * s, ty=(0.6 if arms == 1 else 0.85) * s, eye=fmt(eye), quat=fmt(mat_to_quat(view)),
-                bodies=self.task.bodies(),
+                cx=mid, tx=tx, ty=ty, eye=fmt(eye), quat=fmt(mat_to_quat(view)), bodies=self.task.bodies(), legs=legs,
             )  # fmt: skip
         )
         sides = {"robot/": 0.0} if arms == 1 else {"left/": SPREAD * s, "right/": -SPREAD * s}
         for prefix, y in sides.items():
             mount(spec, robot, (0, y, 0), prefix)
+        if room:
+            if not spot.stand:
+                spec.geom("table").group = 3  # it is level with the scanned one, which is what you see
+            clear = np.array([back, -ty, 0.004]), np.array([front, ty, 0.8 * s])
+            room.furnish(spec, spot, clear, 1.3 * (front - back))
         self.model = m = spec.compile()
         self.data = mujoco.MjData(m)
         self.rng = np.random.default_rng(seed)
         self.arms = [Arm(robot, m, prefix, np.array([0, y, 0])) for prefix, y in sides.items()]
         for arm in self.arms:
             arm.limits.low[1], arm.limits.high[1] = -0.42 * s, 0.42 * s
+        self.room_sha = room.sha if room else ""
         self.substeps = max(1, round(self.CONTROL_DT / m.opt.timestep))
         self._renderer: mujoco.Renderer | None = None
+        self._wide: mujoco.Renderer | None = None
         self.reset()
 
     # The first arm, which is the only one in most scenes.
@@ -88,6 +109,19 @@ class World:
         for _ in range(int(0.6 / m.opt.timestep)):  # let everything settle
             mujoco.mj_step(m, d)
         return self.commanded()
+
+    def save(self) -> tuple:
+        """The whole situation, for `load`."""
+        arms = [(arm.ik.q.copy(), arm.grip) for arm in self.arms]
+        return copy.copy(self.data), self.model.body_pos.copy(), arms
+
+    def load(self, saved: tuple) -> None:
+        data, body_pos, arms = saved
+        mujoco.mj_copyData(self.data, self.model, data)
+        self.model.body_pos[:] = body_pos
+        for arm, (q, grip) in zip(self.arms, arms):
+            arm.ik.q, arm.grip = q.copy(), grip
+        mujoco.mj_forward(self.model, self.data)
 
     def commanded(self) -> list[tuple[np.ndarray, np.ndarray]]:
         """Where each tool is being told to be."""
@@ -138,12 +172,31 @@ class World:
         self._renderer.update_scene(self.data, camera=self._camera(camera))
         return self._renderer.render()
 
+    def orbit(self, azimuth: float, elevation: float, distance: float, markers=()) -> np.ndarray:
+        """720x960 RGB from a camera the viewer can turn. `markers` are (position, radius, rgba)
+        balls that only exist in this picture. `distance` is in robot sizes."""
+        if self._wide is None:
+            self._wide = mujoco.Renderer(self.model, 720, 960)
+        s, cam = self.robot.size, mujoco.MjvCamera()
+        cam.azimuth, cam.elevation, cam.distance = azimuth, elevation, distance * s
+        cam.lookat[:] = self.robot.center[0] - 0.12 * s, 0, 0.16 * s
+        self._wide.update_scene(self.data, camera=cam)
+        scene = self._wide.scene
+        for pos, radius, rgba in markers:
+            if scene.ngeom < scene.maxgeom:
+                geom = scene.geoms[scene.ngeom]
+                size, turn = np.array([radius, 0, 0]), np.eye(3).ravel()
+                mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_SPHERE, size, np.asarray(pos, float), turn, np.array(rgba, np.float32))
+                scene.ngeom += 1
+        return self._wide.render()
+
     def _camera(self, name: str) -> str:
         if name == "wrist":
             return self.arms[0].prefix + "wrist"
         return name.replace("_wrist", "/wrist")
 
     def close(self) -> None:
-        if self._renderer is not None:
-            self._renderer.close()
-            self._renderer = None
+        for renderer in (self._renderer, self._wide):
+            if renderer is not None:
+                renderer.close()
+        self._renderer = self._wide = None
