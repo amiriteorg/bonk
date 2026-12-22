@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import os
 import shutil
@@ -15,7 +16,10 @@ import mujoco
 import numpy as np
 
 MENAGERIE = "google-deepmind/mujoco_menagerie"
-COMMIT = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+# The commit, and its files with their git hashes. Listing them here avoids GitHub's API,
+# which turns away busy shared addresses (campuses, CI).
+_PINNED = json.loads((Path(__file__).parent / "menagerie.json").read_text())
+COMMIT, FILES = _PINNED["commit"], _PINNED["files"]
 CACHE = Path(os.environ.get("BONK_TELEOP_CACHE", Path.home() / ".cache" / "bonk-teleop"))
 
 
@@ -89,30 +93,23 @@ def fetch(robot: Robot) -> Path:
     if folder.exists():
         return folder / robot.xml
     print(f"Downloading the {robot.name} model (first run only)...", flush=True)
-    api = f"https://api.github.com/repos/{MENAGERIE}/git/trees/{COMMIT}?recursive=1"
-    with urllib.request.urlopen(api, timeout=30) as r:
-        tree = json.load(r)["tree"]
-    wanted = [
-        f["path"]
-        for f in tree
-        if f["type"] == "blob"
-        and f["path"].startswith(robot.folder + "/")
-        and (f["path"].startswith(robot.folder + "/assets/") or f["path"].endswith((robot.xml, "LICENSE")))
-    ]
     folder.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(dir=folder.parent))
     try:
 
-        def get(path: str) -> None:
-            out = tmp / Path(path).relative_to(robot.folder)
+        def get(item: tuple[str, str]) -> None:
+            path, sha = item
+            url = f"https://raw.githubusercontent.com/{MENAGERIE}/{COMMIT}/{robot.folder}/{path}"
+            with urllib.request.urlopen(url, timeout=60) as r:
+                data = r.read()
+            if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != sha:
+                raise OSError(f"{url} is not the file we pinned")
+            out = tmp / path
             out.parent.mkdir(parents=True, exist_ok=True)
-            with urllib.request.urlopen(
-                f"https://raw.githubusercontent.com/{MENAGERIE}/{COMMIT}/{path}", timeout=60
-            ) as r:
-                out.write_bytes(r.read())
+            out.write_bytes(data)
 
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
-            list(pool.map(get, wanted))
+            list(pool.map(get, FILES[robot.folder].items()))
         tmp.rename(folder)  # all or nothing, so an interrupted download is not mistaken for a model
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
