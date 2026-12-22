@@ -118,10 +118,14 @@ A policy that has only seen things go right does not know what to do when they g
 does two things while it repeats your recording. It shoves the arm now and then, but records the
 command that was right without the shove, so the policy learns to come back
 ([DART](https://arxiv.org/abs/1703.09327)). And it starts one episode in three with the gripper
-closed on nothing beside the object, so the policy learns to try again. This is one training run of
-each. The last row starts the way those episodes do, on other layouts; the nudges were never trained on.
+closed on nothing beside the object, so the policy learns to try again. The last
+row starts the way those episodes do, on other layouts; the nudges were never trained on.
 
-Stacking two blocks, from one recording and with the shoves only, worked on 50 of 50 new layouts.
+The last column was repeated with other layouts and another random start: 50 of 50 left alone, 12, 12
+and 10 of 12 nudged, 24 of 24 after a missed grasp. The other columns are one training run each.
+
+Stacking two blocks, from one recording: with the shoves only it worked on 50 of 50 new layouts, but
+on 1 of 24 after a missed grasp. With `--push` as it is now, on 49 of 50 and on 21 of 24.
 
 It needs a file of object positions that Bonk saves next to each recording, in `bonk/`. LeRobot
 ignores that folder. Datasets recorded before the Lab do not have it.

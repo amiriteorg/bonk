@@ -87,7 +87,7 @@ CI or a recording proves it.
 | A person completing a task | The cube, twice, on a real iPhone; once it slipped, once it took a second grasp. Pouring and folding have only been done by a scripted phone. "Pour coffee in five minutes" is a goal, not a measurement. |
 | Real robots | None driven. The ROS 2 node publishes correct topics on Jazzy; MoveIt Servo has not been connected to it. |
 | Isaac Lab | `Se3Phone` is tested for its output, not inside Isaac Lab. |
-| A policy trained on the data | Two, in simulation, on the cube and stack tasks: 50 of 50 each ([LAB](LAB.md#from-one-demonstration-to-a-policy)). Trying again after a missed grasp was only tested on the cube. The one demonstration came from a script; nothing recorded by a person has been trained on. |
+| A policy trained on the data | Two, in simulation, on the cube and stack tasks: 50 and 49 of 50 ([LAB](LAB.md#from-one-demonstration-to-a-policy)). The one demonstration came from a script; nothing recorded by a person has been trained on. |
 | Robots and tasks that do not go together | 46 of the 136 pairs fail at least 1 of 4 layouts, mostly small arms ([grid](LAB.md#robots-and-tasks)). Some may work by hand; the page marks them. |
 | Lab, tried by people | **None yet.** Control modes were compared with a simulated operator. The keyboard and a simulated gamepad were tested in a headless browser, a real gamepad not at all. |
 | Assisted mode on a real robot | Uses the simulator's object positions. A camera would have to find them. |
