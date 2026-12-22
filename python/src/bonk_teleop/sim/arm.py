@@ -14,8 +14,9 @@ class Arm:
     # Fingertips pressed into the table cannot open or close, so they stop just above it.
     CLEARANCE = 0.002
 
-    def __init__(self, robot: Robot, model: mujoco.MjModel, prefix: str, base: np.ndarray, home=None):
+    def __init__(self, robot: Robot, model: mujoco.MjModel, prefix: str, base: np.ndarray, hand: str = ""):
         self.robot, self.model, self.prefix, self.base = robot, model, prefix, base
+        self.at_hand = prefix + hand  # its tool and camera
         m = model
         joints = [m.joint(prefix + j).id for j in robot.joints]
         self.qadr, self.dadr = m.jnt_qposadr[joints], m.jnt_dofadr[joints]
@@ -23,7 +24,7 @@ class Arm:
         actuator_of = {m.actuator_trnid[i, 0]: i for i in range(m.nu) if m.actuator_trntype[i] == 0}
         self.act = [actuator_of[j] for j in joints]
         self.grip_act = m.actuator(prefix + robot.grip_actuator).id
-        self.tool = m.site(prefix + "tool").id
+        self.tool = m.site(self.at_hand + "tool").id
         self.fingers = {m.body(prefix + b).id for b in robot.finger_bodies}
         self.table = m.geom("table").id
         self.finger_geoms = [i for i in range(m.ngeom) if m.geom_bodyid[i] in self.fingers and m.geom_contype[i]]
@@ -34,7 +35,7 @@ class Arm:
             for j in range(m.njnt)
             if m.jnt_bodyid[j] in self.bodies and j not in joints and m.jnt_type[j] != mujoco.mjtJoint.mjJNT_FREE
         ]
-        self.ik = IK(m, self.tool, joints, robot.home if home is None else home, robot.rot_weight, robot.joint_speed)
+        self.ik = IK(m, self.tool, joints, robot.home, robot.rot_weight, robot.joint_speed)
         self.grip = 0.0
         s, (cx, cy) = robot.size, robot.center
         self.limits = Limits(
@@ -50,7 +51,7 @@ class Arm:
         self.ik.forward()
         mujoco.mj_camlight(self.model, d)
         tool = d.site_xmat[self.tool].reshape(3, 3)
-        right = tool.T @ d.cam_xmat[self.model.camera(self.prefix + "wrist").id].reshape(3, 3)[:, 0]
+        right = tool.T @ d.cam_xmat[self.model.camera(self.at_hand + "wrist").id].reshape(3, 3)[:, 0]
         forward = np.array([0.0, 0.0, 1.0])
         right = right - (right @ forward) * forward
         right /= np.linalg.norm(right)

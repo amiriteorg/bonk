@@ -10,7 +10,7 @@ import os
 import shutil
 import tempfile
 import urllib.request
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 import mujoco
@@ -51,6 +51,22 @@ class Robot:
     center: tuple[float, float] = (0.5, 0.0)  # middle of the work area on the table
     size: float = 1.0  # scales the scene: 1.0 is a Panda
     yaw: float = 0.0  # turns the base so that the arm faces +x
+    # For a body with two arms: names contain "{side}", and the numbers are for the right arm.
+    mirror: tuple[float, ...] = ()  # each joint's sign on the left arm
+    hand_mount: str = ""  # the wrist that carries the gripper
+    base: tuple[float, float, float] = (0.0, 0.0, 0.0)  # of the model, from the table's surface
+    hold: tuple[tuple[str, float], ...] = ()  # joints that stay put, at these angles
+    desk: float | None = None  # where the table's near edge is, if the robot stands behind it
+
+    def side(self, side: str) -> Robot:
+        """One arm of a two-armed body."""
+        name = lambda text: text.format(side=side)  # noqa: E731
+        return replace(
+            self,
+            joints=tuple(map(name, self.joints)), grip_actuator=name(self.grip_actuator), grip_joint=name(self.grip_joint),
+            finger_bodies=tuple(map(name, self.finger_bodies)), hand_body=name(self.hand_body),
+            home=tuple(q * (s if side == "left" else 1) for q, s in zip(self.home, self.mirror)), mirror=(),
+        )  # fmt: skip
 
 
 GRIPPERS = {"2f85": ("robotiq_2f85", "2f85.xml")}
@@ -112,13 +128,21 @@ def _same_options(spec: mujoco.MjSpec, parent: mujoco.MjSpec) -> None:
 def mount(parent: mujoco.MjSpec, robot: Robot, pos=(0.0, 0.0, 0.0), prefix: str = "") -> None:
     """Stand the robot in `parent`, with its gripper on, a `tool` site and a `wrist` camera."""
     spec = mujoco.MjSpec.from_file(str(fetch(robot.folder) / robot.xml))
-    if robot.gripper:
+    for side in ("left", "right") if robot.mirror else ():  # grippers instead of its hands
+        wrist = spec.body(robot.hand_mount.format(side=side))
+        for finger in list(wrist.bodies):
+            spec.delete(finger)
+        for geom in [g for g in wrist.geoms if "palm" in g.meshname]:
+            spec.delete(geom)
+        wrist.add_site(name=robot.gripper_site.format(side=side), pos=[0.05, 0, 0], quat=[0.70711, 0, 0.70711, 0])
+    for name in [robot.gripper_site.format(side=s) for s in (("left", "right") if robot.mirror else ("",))] if robot.gripper else ():
         folder, xml = GRIPPERS[robot.gripper]
-        site = spec.site(robot.gripper_site)
+        site = spec.site(name)
+        at = f"{name.removesuffix('_gripper')}_{robot.gripper}/" if robot.mirror else f"{robot.gripper}/"
         grip = mujoco.MjSpec.from_file(str(fetch(folder) / xml))
         _same_options(grip, spec)
-        wrist, bodies = site.parent, [f"{robot.gripper}/{b.name}" for b in grip.bodies if b.name != "world"]
-        spec.attach(grip, site=site, prefix=f"{robot.gripper}/")
+        wrist, bodies = site.parent, [at + b.name for b in grip.bodies if b.name != "world"]
+        spec.attach(grip, site=site, prefix=at)
         for body in bodies:
             spec.add_exclude(bodyname1=wrist.name, bodyname2=body)
     # MuJoCo lets a link touch the one it hangs from, except when that one is bolted down.
@@ -129,20 +153,24 @@ def mount(parent: mujoco.MjSpec, robot: Robot, pos=(0.0, 0.0, 0.0), prefix: str 
                 spec.add_exclude(bodyname1=body.name, bodyname2=child.name)
             elif not child.joints:
                 fixed.append(child)
-    if robot.tool:
-        for camera in list(spec.cameras):
-            if camera.name == "wrist":
-                spec.delete(camera)
+    for joint in list(spec.joints):
+        if joint.type == mujoco.mjtJoint.mjJNT_FREE:
+            spec.delete(joint)  # a humanoid's pelvis is held where it is
+    hands = [(f"{side}/", robot.side(side)) for side in ("left", "right")] if robot.mirror else [("", robot)] if robot.tool else []
+    for camera in list(spec.cameras) if hands else []:
+        if camera.name == "wrist":
+            spec.delete(camera)
+    for at_hand, robot in hands:
         hand = spec.body(robot.hand_body)
         if isinstance(robot.tool, str):
-            spec.site(robot.tool).name = "tool"
+            spec.site(robot.tool).name = at_hand + "tool"
         else:
-            hand.add_site(name="tool", pos=robot.tool[0], quat=robot.tool[1], group=4)
+            hand.add_site(name=at_hand + "tool", pos=robot.tool[0], quat=robot.tool[1], group=4)
         if isinstance(robot.wrist_camera, str) and robot.wrist_camera:
-            spec.camera(robot.wrist_camera).name = "wrist"
+            spec.camera(robot.wrist_camera).name = at_hand + "wrist"
         else:
             at, quat = robot.wrist_camera or _wrist_view(*robot.tool, robot.size)
-            hand.add_camera(name="wrist", pos=at, quat=quat, fovy=70)
+            hand.add_camera(name=at_hand + "wrist", pos=at, quat=quat, fovy=70)
     if robot.gravity_compensation:
         for body in spec.bodies:
             body.gravcomp = 1
@@ -150,7 +178,7 @@ def mount(parent: mujoco.MjSpec, robot: Robot, pos=(0.0, 0.0, 0.0), prefix: str 
         spec.delete(key)  # keyframes sized for the bare robot do not fit the composed scene
     _same_options(spec, parent)
     turn = [math.cos(robot.yaw / 2), 0, 0, math.sin(robot.yaw / 2)]
-    parent.attach(spec, site=parent.worldbody.add_site(name=f"{prefix}mount", pos=pos, quat=turn), prefix=prefix)
+    parent.attach(spec, site=parent.worldbody.add_site(name=f"{prefix}mount", pos=np.add(pos, robot.base), quat=turn), prefix=prefix)
 
 
 def _wrist_view(tool_pos, tool_quat, size: float) -> tuple[list, list]:

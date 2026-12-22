@@ -337,7 +337,7 @@ class FoldTowel(Task):
         spacing = 0.2 * self.s / (self.N - 1)
         return (
             f'<flexcomp name="towel" type="grid" dim="2" count="{self.N} {self.N} 1" spacing="{spacing} {spacing} 0.05" '
-            f'pos="{self.cx} {self.cy} 0.012" radius="0.004" mass="0.05" rgba=".2 .62 .6 1">'
+            f'pos="{self.cx} {self.cy} 0.012" radius="{min(0.004, 0.45 * spacing)}" mass="0.05" rgba=".2 .62 .6 1">'
             '<edge equality="true" damping="0.002"/>'
             '<contact condim="4" friction="1.2 0.01 0.001" selfcollide="none" solref="0.01 1"/>'
             "</flexcomp>"

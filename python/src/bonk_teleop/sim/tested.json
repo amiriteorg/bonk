@@ -1,18 +1,19 @@
 {
  "panda": {"cube": 4, "stack": 4, "insert": 4, "drawer": 4, "pour": 4, "towel": 4, "handover": 4, "lift": 4},
  "so101": {"cube": 4, "stack": 4, "insert": 2, "drawer": 0, "pour": 0, "towel": 0, "handover": 0, "lift": 0},
- "so100": {"cube": 4, "stack": 4, "insert": 4, "drawer": 0, "pour": 0, "towel": 0, "handover": 3, "lift": 4},
+ "so100": {"cube": 4, "stack": 4, "insert": 4, "drawer": 0, "pour": 0, "towel": 0, "handover": 4, "lift": 4},
  "xarm7": {"cube": 4, "stack": 4, "insert": 4, "drawer": 4, "pour": 4, "towel": 4, "handover": 4, "lift": 4},
  "ur5e": {"cube": 4, "stack": 4, "insert": 4, "drawer": 4, "pour": 0, "towel": 4, "handover": 4, "lift": 4},
  "gen3": {"cube": 4, "stack": 4, "insert": 4, "drawer": 4, "pour": 4, "towel": 4, "handover": 4, "lift": 4},
  "iiwa14": {"cube": 4, "stack": 4, "insert": 4, "drawer": 4, "pour": 0, "towel": 4, "handover": 0, "lift": 4},
  "fr3": {"cube": 4, "stack": 4, "insert": 4, "drawer": 4, "pour": 4, "towel": 4, "handover": 0, "lift": 4},
  "piper": {"cube": 4, "stack": 4, "insert": 0, "drawer": 0, "pour": 0, "towel": 0, "handover": 0, "lift": 0},
- "yam": {"cube": 4, "stack": 4, "insert": 4, "drawer": 0, "pour": 2, "towel": 0, "handover": 0, "lift": 0},
+ "yam": {"cube": 4, "stack": 4, "insert": 4, "drawer": 0, "pour": 1, "towel": 0, "handover": 0, "lift": 0},
  "arx-l5": {"cube": 4, "stack": 4, "insert": 0, "drawer": 0, "pour": 0, "towel": 0, "handover": 0, "lift": 0},
  "vx300s": {"cube": 4, "stack": 4, "insert": 4, "drawer": 4, "pour": 4, "towel": 0, "handover": 0, "lift": 4},
  "wx250s": {"cube": 4, "stack": 4, "insert": 4, "drawer": 4, "pour": 4, "towel": 0, "handover": 4, "lift": 4},
  "wxai": {"cube": 4, "stack": 4, "insert": 4, "drawer": 0, "pour": 0, "towel": 4, "handover": 0, "lift": 0},
  "rebot": {"cube": 4, "stack": 4, "insert": 4, "drawer": 4, "pour": 0, "towel": 0, "handover": 0, "lift": 4},
- "omy": {"cube": 4, "stack": 4, "insert": 4, "drawer": 0, "pour": 0, "towel": 4, "handover": 0, "lift": 4}
+ "omy": {"cube": 4, "stack": 4, "insert": 4, "drawer": 0, "pour": 0, "towel": 4, "handover": 0, "lift": 4},
+ "g1": {"cube": 4, "stack": 4, "insert": 4, "drawer": 1, "pour": 0, "towel": 4, "handover": 0, "lift": 4}
 }

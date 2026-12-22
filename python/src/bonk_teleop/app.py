@@ -105,6 +105,8 @@ class SimApp:
         self.mappers = [TeleopMapper(world.forward, self.scale, arm.limits) for arm in world.arms]
         self.view["azimuth"] = float(np.degrees(np.arctan2(world.forward[1], world.forward[0])))
         self._front = self.view["azimuth"]
+        if world.robot.desk is not None:
+            self.view |= {"azimuth": self._front + 48, "elevation": -24.0, "distance": 2.6}  # not through its back
         self.policy, self._driving, self._let_go_at = None, False, -np.inf
         self._nudges = [Nudge() for _ in world.arms]
         self._trace: Trace | None = None

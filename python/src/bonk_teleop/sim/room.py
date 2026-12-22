@@ -72,10 +72,11 @@ class Room:
 
     # ---- finding a place ----
 
-    def place(self, reach: tuple[float, float], width: float, height: float, eye: np.ndarray, look: np.ndarray) -> Spot:
+    def place(self, reach: tuple[float, float], width: float, height: float, eye: np.ndarray, look: np.ndarray, standing: float | None = None) -> Spot:
         """A clear place for an arm that works from x = `reach[0]` to `reach[1]`, `width` either
         side, up to `height`: on a table or desk in the scan if one has room, else on the floor
-        with a table of its own. `eye` is where its camera will be."""
+        with a table of its own. `eye` is where its camera will be. A robot with legs is `standing`
+        with its feet this far below the table's surface."""
         k = max(1, round(0.04 / self.cell))
         n = np.array(self.occupied.shape)
         padded = np.pad(self.occupied, [(0, int(-a % k)) for a in n])
@@ -88,8 +89,8 @@ class Room:
         cy = self.origin[1] + (np.arange(b) + 0.5) * cell
         xs, ys = np.meshgrid(cx, cy, indexing="ij")
         middle = np.array([xs[grid[:, :, floor]].mean(), ys[grid[:, :, floor]].mean()])
-        stand = floor + 1 + round(TABLE_HEIGHT / cell)
-        tops = [z for z in range(floor + round(0.35 / cell), min(floor + round(1.2 / cell), c)) if layers[z] * cell**2 > 0.15]
+        stand = floor + 1 + round((standing or TABLE_HEIGHT) / cell)
+        tops = [] if standing else [z for z in range(floor + round(0.35 / cell), min(floor + round(1.2 / cell), c)) if layers[z] * cell**2 > 0.15]
 
         found = []
         for turn in range(4):
@@ -121,7 +122,8 @@ class Room:
         if not found:
             raise ValueError(f"No free spot for this arm in {self.name}. A smaller one may fit.")
         found.sort(key=lambda f: (f[0], f[1]))
-        spots = [self._spot(own, base, ahead, level * cell, cell) for own, _, base, ahead, level in found[:: max(1, len(found) // 300)]]
+        height = standing or TABLE_HEIGHT
+        spots = [self._spot(base, ahead, (floor + 1 if own else level) * cell, cell, height if own else 0.0) for own, _, base, ahead, level in found[:: max(1, len(found) // 300)]]
         flat = [s for s in spots if s.stand or self._flat(s, reach, width)]
         if not flat:
             raise ValueError(f"No clear, flat spot for this arm in {self.name}. A smaller one may fit.")
@@ -135,17 +137,16 @@ class Room:
         solid = [self._solid((q - spot.pos) @ spot.rot).mean() for q in (above, under)]
         return solid[0] < 0.01 and solid[1] > 0.95
 
-    def _spot(self, own: bool, base: np.ndarray, ahead: np.ndarray, level: float, cell: float) -> Spot:
-        z = self.origin[2] + level
-        if not own:  # the scanned surface, to the voxel
-            i, j = ((base + 0.15 * ahead - self.origin[:2]) / self.cell).astype(int)
-            near = self.occupied[max(i - 3, 0) : i + 4, max(j - 3, 0) : j + 4]
-            k = round(level / self.cell)
-            column = near[:, :, max(k - round(2 * cell / self.cell), 0) : k + 1].any((0, 1))
-            if column.any():
-                z = self.origin[2] + (max(k - round(2 * cell / self.cell), 0) + np.flatnonzero(column)[-1] + 1) * self.cell
+    def _spot(self, base: np.ndarray, ahead: np.ndarray, level: float, cell: float, own: float) -> Spot:
+        """`level` is roughly how high the scanned surface is; `own` is the height of a table to put on it."""
+        i, j = ((base + 0.15 * ahead - self.origin[:2]) / self.cell).astype(int)
+        near = self.occupied[max(i - 3, 0) : i + 4, max(j - 3, 0) : j + 4]
+        k = round(level / self.cell)
+        low = max(k - round(2 * cell / self.cell), 0)
+        column = np.flatnonzero(near[:, :, low : k + 1].any((0, 1)))
+        z = self.origin[2] + (low + column[-1] + 1 if len(column) else k) * self.cell + own
         rot = np.array([[ahead[0], ahead[1], 0], [-ahead[1], ahead[0], 0], [0, 0, 1]])
-        return Spot(rot, -rot @ [*base, z], own)
+        return Spot(rot, -rot @ [*base, z], own > 0)
 
     def _sees(self, spot: Spot, eye: np.ndarray, look: np.ndarray) -> bool:
         line = eye + np.linspace(-0.1, 0.8, 40)[:, None] * (look - eye)
