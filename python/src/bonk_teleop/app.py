@@ -56,6 +56,7 @@ class SimApp:
             self.recorder = Recorder(writer, link, *keys)
         self.note = ""
         self.late_s = 0.0
+        self.sim_time = 0.0  # falls behind the clock on the wall if the computer is too slow
         self._pending: tuple[dict, float] | None = None
         self._touching = False
         self._best = 0.0
@@ -86,6 +87,7 @@ class SimApp:
             sample, age = self.link.latest()
             self.world.step(self.mapper.step(sample, age, time.monotonic()))
             step += 1
+            self.sim_time += dt
 
     def close(self) -> None:
         if self.recorder:

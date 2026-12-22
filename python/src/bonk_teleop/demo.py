@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -113,6 +114,7 @@ class Operator:
         self.align = axes(world.forward, Z) @ axes(phone_forward(self.rot0), up).T
         self.path: list[Waypoint] = []
         self.start_t: float | None = None
+        self.clock: Callable[[], float] | None = None  # overrides the phone's own time
 
     def begin(self, clock_now: float) -> float:
         """Plan from the current scene; returns the duration."""
@@ -126,6 +128,8 @@ class Operator:
         self.start_t = None
 
     def hand(self, t: float) -> Hand:
+        if self.clock:
+            t = self.clock()
         if self.start_t is None:
             return Hand(self.pos0, np.roll(mat_to_quat(self.rot0), -1))
         t -= self.start_t
@@ -151,12 +155,14 @@ class Operator:
 def run(app, phone, operator: Operator, episodes: int) -> list[bool]:
     """Record `episodes` demonstrations. Call on the thread that owns the simulator."""
     results = []
+    # People watch the picture, so they slow down with a simulator that cannot keep up.
+    operator.clock = lambda: app.sim_time
     for _ in range(episodes):
         app.run(0.5)
         if app.recorder:
             phone.press("record")
         app.run(0.2)
-        seconds = operator.begin(phone.clock())
+        seconds = operator.begin(app.sim_time)
         app.run(seconds + 0.5)
         ok = app.world.progress() >= 1
         results.append(ok)
