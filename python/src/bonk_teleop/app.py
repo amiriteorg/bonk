@@ -249,6 +249,8 @@ class SimApp:
         for k, mapper in enumerate(self.mappers):
             mine = k in self.driven
             mapper.listen_to(self.source if mine else "nobody")
+            if mine and self.source == "desk" and self.desk.meant:
+                mapper.trust_grip()
             mapper.mirror = mine and self.arm == "both" and k == 1
             targets.append(mapper.step(sample if mine else None, age, now))
         if self.policy and self.nudge:

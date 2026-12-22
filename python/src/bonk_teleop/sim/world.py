@@ -92,6 +92,7 @@ class World:
                 spec.geom("table").group = 3  # it is level with the scanned one, which is what you see
             clear = np.array([back, -ty, 0.004]), np.array([front, ty, 0.8 * s])
             room.furnish(spec, spot, clear, 1.3 * (front - back))
+        self.splats = room.splats_for(spot, clear) if room else None
         self.model = m = spec.compile()
         self.data = mujoco.MjData(m)
         self.rng = np.random.default_rng(seed)
@@ -184,13 +185,13 @@ class World:
         return self.task.progress(self.model, self.data)
 
     def render(self, camera: str) -> np.ndarray:
-        """480x640 RGB. Call from one thread only. In a scan, which has its own shadows, the wrist
-        views go without: they take half the drawing time."""
+        """480x640 RGB. Call from one thread only. In a scan the wrist views go without shadows on
+        the table and objects, which take half the drawing time."""
         if self._renderer is None:
             self._renderer = mujoco.Renderer(self.model, 480, 640)
         self._renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = not self.room_sha or camera == "front"
         self._renderer.update_scene(self.data, camera=self._camera(camera))
-        return self._renderer.render()
+        return self.splats.render(self._renderer, self.model, self.data) if self.splats else self._renderer.render()
 
     def orbit(self, azimuth: float, elevation: float, distance: float, markers=()) -> np.ndarray:
         """720x960 RGB from a camera the viewer can turn. `markers` are (position, radius, rgba)
@@ -208,7 +209,7 @@ class World:
                 size, turn = np.array([radius, 0, 0]), np.eye(3).ravel()
                 mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_SPHERE, size, np.asarray(pos, float), turn, np.array(rgba, np.float32))
                 scene.ngeom += 1
-        return self._wide.render()
+        return self.splats.render(self._wide, self.model, self.data) if self.splats else self._wide.render()
 
     def _camera(self, name: str) -> str:
         if name == "front":
@@ -220,3 +221,5 @@ class World:
             if renderer is not None:
                 renderer.close()
         self._renderer = self._wide = None
+        if self.splats:
+            self.splats.close()

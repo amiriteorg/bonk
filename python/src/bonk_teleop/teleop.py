@@ -82,6 +82,10 @@ class TeleopMapper:
         """What to tell the phone while its gripper disagrees after a reset, else None."""
         return None if self._grip_synced else {"t": "grip", "value": self.target.grip}
 
+    def trust_grip(self) -> None:
+        """The operator has just asked for this grip, so it need not agree first."""
+        self._grip_synced = True
+
     def _grip(self, sample: PoseSample) -> float:
         self._grip_synced = self._grip_synced or abs(sample.grip - self.target.grip) < 0.05
         return sample.grip if self._grip_synced else self.target.grip

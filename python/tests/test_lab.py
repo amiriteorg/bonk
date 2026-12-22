@@ -21,6 +21,7 @@ from bonk_teleop.protocol import PoseSample
 from bonk_teleop.sim.fit import from_file
 from bonk_teleop.sim.robots import ROBOTS, fetch
 from bonk_teleop.sim.room import Room
+from bonk_teleop.sim.splats import Splats
 from bonk_teleop.sim.tasks import TASKS
 from bonk_teleop.sim.world import World
 from bonk_teleop.teleop import TeleopMapper
@@ -145,6 +146,14 @@ def test_keys_move_the_way_the_viewer_looks_and_stop_when_the_page_goes_quiet():
     assert desk.pos[0] < -0.02 and abs(desk.pos[2]) < 1e-9
     time.sleep(DeskHand.SILENT_S + 0.05)
     assert not desk.holding and not desk.sample(1.0).clutch
+
+
+def test_the_first_key_can_be_the_gripper(lab):
+    one = lab(scene())
+    one.go(0.2, {"t": "hand", "grip": 1, "hold": True})  # left over from before a reset
+    assert one.app.world.arms[0].grip == 0
+    one.go(0.2, {"t": "hand", "grip": 1, "hold": True, "meant": True})
+    assert one.app.world.arms[0].grip == 1
 
 
 def test_another_device_takes_over_without_a_jump_or_opening_the_gripper():
@@ -369,6 +378,50 @@ def test_multiplying_makes_a_dataset_that_does_the_task(shown, tmp_path, push):
 
 
 # ---- scans ----
+
+
+def splat(world, at, size, rgba=(1, 0, 1, 1)):
+    """One splat with these half-lengths along x, y and z, or many if `at` is a list."""
+    at = np.atleast_2d(at).astype(float)
+    world.splats = Splats(at, np.tile(np.diag(np.square(size)), (len(at), 1, 1)), np.tile(rgba, (len(at), 1)), (np.array([0.4, 0, 0.1]), 1.0))
+    return world.render("front").astype(int)
+
+
+def test_a_splat_is_drawn_where_it_is_and_as_large_as_it_is():
+    world = scene()
+    at, size = np.array([0.45, 0.1, 0.3]), np.array([0.01, 0.03, 0.01])
+    seen = splat(world, at, size)
+    y, x = np.nonzero((seen[..., 0] > seen[..., 1] + 60) & (seen[..., 2] > seen[..., 1] + 60))
+    camera = world.data.camera("front")
+    turn, focal = camera.xmat.reshape(3, 3), 240 / np.tan(np.radians(world.model.camera("front").fovy[0]) / 2)
+
+    def pixel(p):
+        right, up, back = turn.T @ (p - camera.xpos)
+        return np.array([320 - focal * right / back, 240 + focal * up / back])
+
+    assert np.allclose([x.mean(), y.mean()], pixel(at), atol=1.5)
+    wide = np.linalg.norm(pixel(at + [0, 0.03, 0]) - pixel(at))
+    assert np.hypot(x.std(), y.std()) == pytest.approx(wide * 0.8, rel=0.35)
+
+
+def test_the_robot_hides_splats_and_splats_hide_the_robot():
+    world = scene()
+    bare = world.render("front").astype(int)
+    camera, link = world.data.camera("front").xpos, world.data.body("robot/link5").xpos
+    ahead = (link - camera) / np.linalg.norm(link - camera)
+    front, behind = (splat(world, link + d * ahead, [0.03] * 3) for d in (-0.3, 0.3))
+    pink = lambda seen: (np.abs(seen - bare).max(2) > 60).sum()  # noqa: E731
+    assert pink(front) > 4 * pink(behind)
+
+
+def test_the_robot_throws_a_shadow_on_a_scan():
+    world = scene()
+    x, y = np.meshgrid(np.arange(0.1, 0.8, 0.01), np.arange(-0.35, 0.35, 0.01))
+    floor = np.stack([x.ravel(), y.ravel(), np.full(x.size, 0.01)], 1)
+    seen = splat(world, floor, [0.008, 0.008, 0.001], (0.8, 0.8, 0.8, 1))
+    lit = np.abs(seen - 204).max(2) < 12
+    dark = np.abs(seen - 0.55 * 204).max(2) < 12
+    assert lit.sum() > 5000 and dark.sum() > 500
 
 
 def test_an_arm_does_its_task_in_a_scanned_room():

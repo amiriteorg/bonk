@@ -23,6 +23,7 @@ class DeskHand:
     def clear(self) -> None:
         self.pos, self.rot = np.zeros(3), np.eye(3)
         self.move, self.turn, self.grip, self.hold = np.zeros(3), np.zeros(3), 0.0, False
+        self.meant = False
         self._speed, self._spin = np.zeros(3), np.zeros(3)
         self._at, self._t, self._seq = -np.inf, None, 0
         self.yaw = 0.0  # which way the operator is looking, so that forward stays into the picture
@@ -35,6 +36,7 @@ class DeskHand:
             raise ValueError("move and turn have three numbers each")
         self.move, self.turn = move, turn
         self.grip = float(np.clip(float(message.get("grip", 0)), 0, 1))
+        self.meant = bool(message.get("meant"))  # the grip was just pressed, not left over
         self.hold = bool(message.get("hold"))
         self._at = time.monotonic()
 

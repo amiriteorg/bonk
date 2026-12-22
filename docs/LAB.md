@@ -124,15 +124,17 @@ ignores that folder. Datasets recorded before the Lab do not have it.
 ## In your own room
 
 `--room` takes a `.bonk` scan. The arm goes on a clear desk if there is one big enough, and
-otherwise on the floor with its own table. The scan is drawn from its splats and is solid where
-it was scanned. **Recordings made this way show your room**: think before sharing them.
+otherwise on the floor with its own table. The scan is drawn as real Gaussian splats, in the same
+picture as the robot: they hide each other, and the robot throws a shadow on the scan (the idea
+of [SplatSim](https://arxiv.org/abs/2409.10161)). It is solid where it was scanned. **Recordings made this way show your room**: think before sharing them.
 
-The things in the scan cannot be picked up; the task brings its own. The room is drawn as small
-flat patches, which look rougher than Bonk's own viewer. No real scan has been tried here yet,
-only the synthetic desk and room.
+The things in the scan cannot be picked up; the task brings its own. Besides the synthetic desk
+and room, it was tried on three public captures of real rooms. Robots did the cube task in a
+living room and on a kitchen table. The third, a cluttered counter, had no clear spot, and the
+Lab says so. No scan made with Bonk Scan has been tried yet.
 
 ## Checked by
 
-`python/tests/test_lab.py` (modes, keyboard, taking over, nudging, switching, scans, multiplying,
+`python/tests/test_lab.py` (modes, keyboard, taking over, nudging, switching, scans, splats, multiplying,
 your own arm), `test_sim.py` (robots and tasks; `BONK_TELEOP_ALL=1` runs all that work) and
 `test_lerobot_compat.py` (a policy trains, saves and runs). What is missing is in [GAPS](GAPS.md).

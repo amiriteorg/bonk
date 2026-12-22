@@ -1,7 +1,6 @@
 """Your own room as the background: reads a `.bonk` scan and finds a place in it for the arm.
 
-What you see is the scan's splats, drawn as small flat patches because MuJoCo has no splat
-renderer. What the arm bumps into is the scan's voxels, merged into boxes. The task's own
+What you see is the scan's splats (splats.py). What the arm bumps into is the scan's voxels, merged into boxes. The task's own
 objects are added on top; the things in the scan stay part of the room.
 """
 
@@ -19,8 +18,10 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from .splats import Splats
+
 TABLE_HEIGHT = 0.72
-SHOWN = 110_000  # patches: about 8 ms of drawing per 30 Hz frame. The rest are thinned out, far ones first.
+SHOWN = 400_000  # splats; sorting them takes a few milliseconds a picture
 UPRIGHT = np.array([[1.0, 0, 0], [0, 0, -1], [0, 1, 0]])  # Bonk is y up, robots are z up
 
 
@@ -163,36 +164,12 @@ class Room:
     # ---- adding it to a scene ----
 
     def furnish(self, spec: mujoco.MjSpec, spot: Spot, clear: tuple[np.ndarray, np.ndarray], reach: float) -> None:
-        """Draw the room, and make what is within `reach` of the arm solid, except inside the
-        box `clear`, which is where the arm works."""
+        """Make what is within `reach` of the arm solid, except inside the box `clear`, which is
+        where the arm works."""
         for low, high in self.boxes(spot, clear, reach):
             spec.worldbody.add_geom(
                 type=mujoco.mjtGeom.mjGEOM_BOX, pos=(low + high) / 2, size=(high - low) / 2, group=3, friction=[0.8, 0.005, 0.0001]
             )
-        vert, normal, colour = self.patches(spot, clear)
-        n = len(vert)
-        quad = np.arange(n)[:, None] * 4
-        # Every patch has one colour, looked up in a picture that holds all of them, 5 bits each.
-        levels = (np.arange(32) * 255 / 31).round().astype(np.uint8)
-        picture = np.stack(np.meshgrid(levels, levels, levels, indexing="ij"), -1).reshape(128, 256, 3)
-        index = (colour * 31).round().astype(int) @ [1024, 32, 1]
-        at = np.stack([(index % 256 + 0.5) / 256, (index // 256 + 0.5) / 128], -1)
-        spec.add_texture(
-            name="room", type=mujoco.mjtTexture.mjTEXTURE_2D, width=256, height=128, nchannel=3, data=picture.reshape(-1).tolist()
-        )
-        material = spec.add_material(name="room", emission=0.75, specular=0, shininess=0, rgba=[0.62, 0.62, 0.62, 1])
-        material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "room"
-        spec.add_mesh(
-            name="room",
-            uservert=vert.reshape(-1).astype(np.float32),
-            usernormal=np.repeat(normal, 4, 0).reshape(-1).astype(np.float32),
-            usertexcoord=np.repeat(at, 4, 0).reshape(-1).astype(np.float32),
-            userface=np.concatenate([quad + [0, 1, 2], quad + [0, 2, 3]]).reshape(-1).astype(np.int32),
-            inertia=mujoco.mjtMeshInertia.mjMESH_INERTIA_SHELL,
-        )
-        spec.worldbody.add_geom(
-            name="room", type=mujoco.mjtGeom.mjGEOM_MESH, meshname="room", material="room", contype=0, conaffinity=0, group=1
-        )
 
     def boxes(self, spot: Spot, clear: tuple[np.ndarray, np.ndarray], reach: float) -> list[tuple[np.ndarray, np.ndarray]]:
         """The solid parts near the arm, in its frame, as few boxes as is easy."""
@@ -217,22 +194,16 @@ class Room:
             out.append((ends.min(0), ends.max(0)))
         return out
 
-    def patches(self, spot: Spot, clear: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Each splat as a flat square: corners (n, 4, 3), normals and colours, in the arm's frame."""
+    def splats_for(self, spot: Spot, clear: tuple[np.ndarray, np.ndarray]) -> Splats:
+        """The room as it looks, in the arm's frame, without what was in the arm's way."""
         s = self.splats
-        pick = np.flatnonzero(s["alpha"] > 0.3)
-        grow = np.ones(len(pick))
-        if len(pick) > SHOWN:
-            away = np.linalg.norm(s["pos"][pick] @ UPRIGHT.T @ spot.rot.T + spot.pos, axis=1)
-            wanted = 1 / np.clip(away, 0.6, None) ** 2
-            low, high = 0.0, 1e3
-            for _ in range(40):  # the share to keep at each distance that adds up to SHOWN
-                k = (low + high) / 2
-                low, high = (k, high) if np.minimum(k * wanted, 1).sum() < SHOWN else (low, k)
-            share = np.minimum(k * wanted, 1)
-            keep = np.random.default_rng(0).random(len(pick)) < share
-            pick, grow = pick[keep], share[keep] ** -0.5
-        pos, size = s["pos"][pick] @ UPRIGHT.T, s["size"][pick]
+        turn = spot.rot @ UPRIGHT
+        pos = s["pos"] @ turn.T + spot.pos
+        pick = np.flatnonzero((s["alpha"] > 0.02) & ~_within(pos, *clear))
+        if len(pick) > SHOWN:  # keep those that cover the most of what the arm's cameras see
+            away = np.clip(np.linalg.norm(pos[pick], axis=1), 0.5, None)
+            covers = s["alpha"][pick] * np.sort(s["size"][pick], 1)[:, 1:].prod(1) / away**2
+            pick = pick[np.argpartition(-covers, SHOWN)[:SHOWN]]
         x, y, z, w = s["rot"][pick].T
         axes = np.stack(
             [
@@ -241,20 +212,10 @@ class Room:
                 2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y),
             ], -1,
         ).reshape(-1, 3, 3)  # fmt: skip
-        axes = np.einsum("ij,njk->nik", UPRIGHT, axes)
-        order = np.argsort(size, 1)
-        rows = np.arange(len(pick))
-        normal, u, v = (axes[rows, :, order[:, i]] for i in range(3))
-        # Faces look away from what they are the surface of, so walls vanish when seen from behind.
-        step = 2.5 * self.cell * normal
-        flip = self._solid(pos + step) & ~self._solid(pos - step)
-        normal = np.where(flip[:, None], -normal, normal)
-        v = np.cross(normal, u)
-        half = 1.35 * grow[:, None] * np.sort(size, 1)[:, 1:]
-        u, v = u * half[:, :1], v * half[:, 1:]
-        vert = np.stack([pos - u - v, pos + u - v, pos + u + v, pos - u + v], 1) @ spot.rot.T + spot.pos
-        keep = ~_within(vert.mean(1), *clear)
-        return vert[keep], (normal @ spot.rot.T)[keep], s["rgb"][pick][keep]
+        middle = (clear[0] + clear[1]) / 2 * [1, 1, 0.3]
+        radius = 0.75 * float(np.linalg.norm(clear[1] - clear[0]))
+        half = np.einsum("ij,njk->nik", turn, axes) * s["size"][pick][:, None, :]
+        return Splats(pos[pick], half @ half.transpose(0, 2, 1), np.column_stack([s["rgb"], s["alpha"]])[pick], (middle, radius))
 
 
 def _within(p: np.ndarray, low: np.ndarray, high: np.ndarray) -> np.ndarray:

@@ -84,8 +84,8 @@ Each step is useful by itself.
    `pull-scans.sh`. Keep the bundle ID `science.bonk.scan`, or the scans on the phone are lost.
    *Done when* scan → drive in that scan works without a cable.
 
-6. **Make it look real.** The scan's splats are now drawn as flat patches behind the robot,
-   which is recognisable but rough. Real splat rendering needs research; not promised.
+6. **Make it look real.** *Done:* the scan's splats are drawn in the robot's cameras, in the
+   recordings too, with the right things in front and the robot's shadow on them.
 
 ## Rules that carry over
 

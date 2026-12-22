@@ -89,9 +89,9 @@ CI or a recording proves it.
 | Isaac Lab | `Se3Phone` is tested for its output, not inside Isaac Lab. |
 | A policy trained on the data | One, in simulation, on the cube task: 50 of 50 ([LAB](LAB.md#from-one-demonstration-to-a-policy)). It does not try again after a missed grasp. No other task, and nothing recorded by a person, has been trained on. |
 | Robots and tasks that do not go together | 46 of the 136 pairs fail at least 1 of 4 layouts, mostly small arms ([grid](LAB.md#robots-and-tasks)). Some may work by hand; the page marks them. |
-| Lab, tried by people | **None yet.** Control modes were compared with a simulated operator. The keyboard was tested in a headless browser, a gamepad not at all. |
+| Lab, tried by people | **None yet.** Control modes were compared with a simulated operator. The keyboard and a simulated gamepad were tested in a headless browser, a real gamepad not at all. |
 | Assisted mode on a real robot | Uses the simulator's object positions. A camera would have to find them. |
-| Lab in a real scan | Only synthetic scans tried. Clutter, floaters and missing floor may leave no free spot. The scan's objects cannot be picked up. |
+| Lab in a real scan | None made with Bonk Scan has been tried, only synthetic ones and three public captures of real rooms (by hand, at a guessed scale). A cluttered room may have no free spot. The scan's objects cannot be picked up. At most 400,000 splats are drawn. |
 | Humanoid | The G1's arms only: no walking or balance, and two-finger grippers instead of its hands. |
 | Two phones, one for each hand | Not started. One phone drives one arm at a time, or both mirrored. |
 | Modes on the phone | The control mode is chosen on the computer. |

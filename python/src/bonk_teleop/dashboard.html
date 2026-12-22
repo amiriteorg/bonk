@@ -229,7 +229,7 @@
     const active = [...move, ...turn].some((v) => v) || gripTick > 0;
     if (!active && lab.source !== "desk") grip = lab.grip ?? grip;  // the phone or a policy moved it
     if (gripTick) gripTick--;
-    if (active || wasActive) send({ t: "hand", move, turn, grip, hold: active });
+    if (active || wasActive) send({ t: "hand", move, turn, grip, meant: gripTick > 0, hold: active });
     wasActive = active;
   }, 33);
 
