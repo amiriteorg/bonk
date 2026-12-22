@@ -106,20 +106,22 @@ checkpoint. It sees only the cameras and the joints.
 **Result:** one recording of the cube task became 150, and a policy trained on those for 46
 minutes on an Apple M5 Pro (`--steps 10000`). Layouts and nudges were new to it:
 
-| Succeeded | without `--push` | with `--push` |
-|---|---|---|
-| Left alone | 47 of 50 | 50 of 50 |
-| Nudged 0.6 cm off course for a second, just before the grasp | 12 of 12 | 12 of 12 |
-| Nudged 1.5 cm | 7 of 12 | 12 of 12 |
-| Nudged 3.5 cm | 0 of 12 | 2 of 12 |
+| Succeeded | plain | shoved | shoved, and missed grasps (`--push`) |
+|---|---|---|---|
+| Left alone | 47 of 50 | 50 of 50 | 50 of 50 |
+| Nudged 0.6 cm off course for a second, just before the grasp | 12 of 12 | 12 of 12 | 12 of 12 |
+| Nudged 1.5 cm | 7 of 12 | 12 of 12 | 12 of 12 |
+| Nudged 3.5 cm | 0 of 12 | 2 of 12 | 12 of 12 |
+| Started just after closing on nothing | not tried | 1 of 24 | 24 of 24 |
 
-`--push` shoves the arm now and then while it repeats your recording, but records the command that
-was right without the shove, so the policy learns to come back
-([DART](https://arxiv.org/abs/1703.09327)). This is one training run of each. Neither
-policy tries again after it has closed the gripper on nothing.
+A policy that has only seen things go right does not know what to do when they go wrong. So `--push`
+does two things while it repeats your recording. It shoves the arm now and then, but records the
+command that was right without the shove, so the policy learns to come back
+([DART](https://arxiv.org/abs/1703.09327)). And it starts one episode in three with the gripper
+closed on nothing beside the object, so the policy learns to try again. This is one training run of
+each. The last row starts the way those episodes do, on other layouts; the nudges were never trained on.
 
-Stacking two blocks, done the same way from one recording and with `--push`, worked on 50 of 50 new
-layouts.
+Stacking two blocks, from one recording and with the shoves only, worked on 50 of 50 new layouts.
 
 It needs a file of object positions that Bonk saves next to each recording, in `bonk/`. LeRobot
 ignores that folder. Datasets recorded before the Lab do not have it.

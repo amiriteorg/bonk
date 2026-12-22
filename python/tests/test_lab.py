@@ -14,9 +14,9 @@ from bonk_teleop.app import SimApp
 from bonk_teleop.demos import Demo, Replay, run
 from bonk_teleop.desk import DeskHand
 from bonk_teleop.link import PhoneLink
-from bonk_teleop.policies import Learned
+from bonk_teleop.policies import Learned, Taught
 from bonk_teleop.modes import MODES, Assist, Goal
-from bonk_teleop.multiply import multiply
+from bonk_teleop.multiply import missed, multiply
 from bonk_teleop.protocol import PoseSample
 from bonk_teleop.sim.fit import from_file
 from bonk_teleop.sim.robots import ROBOTS, fetch
@@ -348,6 +348,20 @@ def test_one_demonstration_works_on_new_layouts_and_other_arms(shown, task, robo
         world.reset()
         done += run(Replay(demo, world), world)
     assert done >= 9
+
+
+def test_a_missed_grasp_is_left_behind_and_recovered_from(shown):
+    demos, empty = Demo.all(shown / "cube"), 0
+    for seed in range(4):
+        world = scene(seed=seed)
+        missed(world, seed)
+        arm, cube = world.arms[0], world.data.body("cube").xpos
+        away = np.linalg.norm(world.commanded()[0][0][:2] - cube[:2])
+        empty += arm.grip == 1 and not arm.touching(world.data) and 0.02 < away < 0.12
+        policy = Taught(demos)
+        policy.begin(world)
+        assert run(policy.replay, world), seed
+    assert empty >= 3
 
 
 @pytest.mark.parametrize("push", [False, True])

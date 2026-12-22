@@ -14,6 +14,7 @@ from .demos import FPS, Demo, Trace, run, sidecar
 from .geometry import mat_to_quat
 from .policies import Taught
 from .recorder import DatasetWriter, Video
+from .teleop import Target
 
 
 def shoves(seed: int, frames: int, size: float):
@@ -35,6 +36,23 @@ def shoves(seed: int, frames: int, size: float):
     return push
 
 
+def missed(world, seed: int) -> None:
+    """Leave the first arm as if it had just closed on nothing, a little way from what it is for."""
+    parts = world.task.about.get(0, ())
+    if not parts or not parts[0][0]:
+        return
+    rng, size = np.random.default_rng((seed, 2)), world.robot.size
+    tools = world.commanded()
+    (pos, rot), rest = tools[0], [Target(p, r, 0.0, True) for p, r in tools[1:]]
+    way = rng.uniform(0, 2 * np.pi)
+    side = rng.uniform(0.05, 0.10) * size * np.array([np.cos(way), np.sin(way), 0])
+    there = world.data.body(parts[0][0]).xpos + side + [0, 0, rng.uniform(0.0, 0.08) * size]
+    for u, grip in [*((u, 0.0) for u in np.linspace(0, 1, 120)), *((1.0, g) for g in np.linspace(0, 1, 60))]:
+        world.step(Target(pos + u * (there - pos), rot, grip, True), *rest)
+    if world.arms[0].touching(world.data):  # it caught something after all
+        world.reset()
+
+
 class _Worker:
     """One process with its own simulator."""
 
@@ -53,6 +71,8 @@ class _Worker:
         world = self.world
         world.rng = np.random.default_rng(seed)
         world.reset()
+        if self.push and seed % 3 == 0:
+            missed(world, seed)
         taught = Taught(self.demos)
         taught.begin(world)
         start = world.save()
@@ -107,7 +127,7 @@ def _make(seed: int):
 
 
 def multiply(source: Path, target: Path, count: int = 50, robot: str | None = None, seed: int = 0, jobs: int = 0, push: bool = False) -> tuple[int, int]:
-    """`push` shoves the arm off course now and then. Returns how many episodes were made, and how many layouts were tried."""
+    """`push` shoves the arm off course now and then, and starts some episodes after a missed grasp. Returns how many episodes were made, and how many layouts were tried."""
     from .app import features
     from .sim.robots import ROBOTS
     from .sim.tasks import TASKS

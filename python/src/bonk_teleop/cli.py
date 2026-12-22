@@ -45,7 +45,7 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--robot", help="another robot than the one it was recorded with")
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--jobs", type=int, default=0, help="processes to use (default: half the processor cores)")
-    s.add_argument("--push", action="store_true", help="shove the arm now and then, so that a policy learns to recover")
+    s.add_argument("--push", action="store_true", help="shove the arm and start from missed grasps now and then, so that a policy learns to recover")
 
     s = sub.add_parser("train", help="train a policy on a dataset (needs LeRobot)")
     s.add_argument("dataset", type=Path)
