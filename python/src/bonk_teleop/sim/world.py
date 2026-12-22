@@ -4,9 +4,9 @@ import mujoco
 import numpy as np
 
 from ..geometry import look_at, mat_to_quat
-from ..teleop import Limits, Target
-from .ik import IK
-from .robots import Robot, load, to_unit
+from ..teleop import Target
+from .arm import Arm
+from .robots import Robot, mount
 from .tasks import Task
 
 SCENE = """
@@ -27,98 +27,86 @@ SCENE = """
     <light pos="0.3 -0.8 1.8" dir="0.1 0.4 -1" diffuse=".7 .7 .7" castshadow="true"/>
     <geom name="table" type="box" size="{tx} {ty} 0.02" pos="{cx} 0 -0.02" material="table" friction="0.8 0.005 0.0001"/>
     <camera name="front" pos="{eye}" quat="{quat}" fovy="36"/>
-    <site name="mount"/>
     {bodies}
   </worldbody>
 </mujoco>
 """
 
 
+SPREAD = 0.34  # of two arms, either side of the middle
+
+
 class World:
-    """A robot arm at a table with one task, driven by end-effector targets."""
+    """One arm, or two side by side, at a table with one task, driven by end-effector targets."""
 
     CONTROL_DT = 1 / 120
-    # Fingertips pressed into the table cannot open or close, so they stop just above it.
-    CLEARANCE = 0.002
 
-    def __init__(self, robot: Robot, task_type: type[Task], seed: int | None = None):
+    def __init__(self, robot: Robot, task_type: type[Task], seed: int | None = None, arms: int | None = None):
+        arms = arms or task_type.arms
         self.robot, self.task = robot, task_type(robot.center, robot.size)
         s, cx = robot.size, robot.center[0]
         # Beside and behind the arm: "away from me" on the phone is "into the picture".
         eye, look = np.array([cx - 0.62 * s, -0.95 * s, 0.68 * s]), np.array([cx + 0.02 * s, 0.03 * s, 0.05 * s])
+        if arms == 2:  # from behind, so that left is left
+            eye, look = np.array([cx - 1.15 * s, 0, 1.0 * s]), np.array([cx + 0.05 * s, 0, 0.05 * s])
         view = look_at(eye, look)
         self.forward = -view[:, 2] * [1, 1, 0]
         self.forward /= np.linalg.norm(self.forward)
         fmt = lambda v: " ".join(f"{x:.6f}" for x in v)  # noqa: E731
         spec = mujoco.MjSpec.from_string(
             SCENE.format(
-                cx=cx, tx=0.75 * s, ty=0.6 * s, eye=fmt(eye), quat=fmt(mat_to_quat(view)), bodies=self.task.bodies()
-            )
+                cx=cx, tx=0.75 * s, ty=(0.6 if arms == 1 else 0.85) * s, eye=fmt(eye), quat=fmt(mat_to_quat(view)),
+                bodies=self.task.bodies(),
+            )  # fmt: skip
         )
-        arm = load(robot)
-        for option in ("timestep", "iterations", "ls_iterations"):  # the scene's solver settings win
-            setattr(arm.option, option, getattr(spec.option, option))
-        spec.attach(arm, site=spec.site("mount"), prefix="robot/")
+        sides = {"robot/": 0.0} if arms == 1 else {"left/": SPREAD * s, "right/": -SPREAD * s}
+        for prefix, y in sides.items():
+            mount(spec, robot, (0, y, 0), prefix)
         self.model = m = spec.compile()
         self.data = mujoco.MjData(m)
         self.rng = np.random.default_rng(seed)
-
-        joints = [m.joint(f"robot/{j}").id for j in robot.joints]
-        self._qadr = m.jnt_qposadr[joints]
-        self._grip_qadr = m.joint(f"robot/{robot.grip_joint}").qposadr[0]
-        actuator_of = {m.actuator_trnid[i, 0]: i for i in range(m.nu) if m.actuator_trntype[i] == 0}
-        self._act = [actuator_of[j] for j in joints]
-        self._grip_act = m.actuator(f"robot/{robot.grip_actuator}").id
-        self._tool = m.site("robot/tool").id
-        self._fingers = {m.body(f"robot/{b}").id for b in robot.finger_bodies}
-        self._table = m.geom("table").id
-        self._finger_geoms = [i for i in range(m.ngeom) if m.geom_bodyid[i] in self._fingers and m.geom_contype[i]]
-        self._finger_qadr = [m.jnt_qposadr[j] for j in range(m.njnt) if m.jnt_bodyid[j] in self._fingers]
-        self._finger_qadr = [a for a in self._finger_qadr if a not in self._qadr]  # the SO-101's wrist carries a jaw
-        self._robot_bodies = {i for i in range(m.nbody) if m.body(i).name.startswith("robot/")}
-        self.ik = IK(m, self._tool, joints, robot.home, robot.rot_weight, robot.joint_speed)
-        self.grip = 0.0
+        self.arms = [Arm(robot, m, prefix, np.array([0, y, 0])) for prefix, y in sides.items()]
+        for arm in self.arms:
+            arm.limits.low[1], arm.limits.high[1] = -0.42 * s, 0.42 * s
         self.substeps = max(1, round(self.CONTROL_DT / m.opt.timestep))
-        self.limits = Limits(
-            low=np.array([cx - 0.3 * s, -0.42 * s, 0.008]), high=np.array([cx + 0.28 * s, 0.42 * s, 0.55 * s]), speed=1.0 * s
-        )
         self._renderer: mujoco.Renderer | None = None
         self.reset()
 
+    # The first arm, which is the only one in most scenes.
+    ik = property(lambda self: self.arms[0].ik)
+    limits = property(lambda self: self.arms[0].limits)
+
     # ---- control ----
 
-    def reset(self) -> tuple[np.ndarray, np.ndarray]:
-        """Randomise the task, park the arm, and return the tool pose."""
+    def reset(self) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Randomise the task, park the arms, and return each tool's pose."""
         m, d = self.model, self.data
         mujoco.mj_resetData(m, d)
-        self.ik.q, self.grip = self.ik.home.copy(), 0.0
-        d.qpos[self._qadr] = self.ik.q
-        for j in range(m.njnt):  # both fingers of a parallel gripper start open
-            if m.jnt_bodyid[j] in self._fingers and m.jnt_type[j] == mujoco.mjtJoint.mjJNT_SLIDE:
-                d.qpos[m.jnt_qposadr[j]] = self.robot.grip_qpos[0]
-        d.qpos[self._grip_qadr] = self.robot.grip_qpos[0]
+        for arm in self.arms:
+            arm.reset(d)
         self.task.reset(m, d, self.rng)
-        self._command()
         for _ in range(int(0.6 / m.opt.timestep)):  # let everything settle
             mujoco.mj_step(m, d)
-        return self.ik.forward()
+        return self.commanded()
 
-    def _command(self) -> None:
-        self.data.ctrl[self._act] = self.ik.q
-        lo, hi = self.robot.grip_ctrl
-        self.data.ctrl[self._grip_act] = lo + self.grip * (hi - lo)
+    def commanded(self) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Where each tool is being told to be."""
+        return [arm.ik.forward() for arm in self.arms]
 
-    def _clearance(self) -> float:
-        """How far the fingertips would be above their lowest allowed height, up to 5 cm."""
-        near = (mujoco.mj_geomDistance(self.model, self.ik.data, g, self._table, 0.05, None) for g in self._finger_geoms)
-        return min(near) - self.CLEARANCE
+    def step(self, *targets: Target) -> None:
+        """Advance CONTROL_DT seconds, each arm towards its target."""
+        for arm, target in zip(self.arms, targets, strict=True):
+            arm.follow(target, self.data, self.CONTROL_DT)
+        self.advance()
 
-    def step(self, target: Target) -> None:
-        """Advance CONTROL_DT seconds towards the target."""
-        self.ik.data.qpos[self._finger_qadr] = self.data.qpos[self._finger_qadr]  # a jaw can swing down
-        self.ik.solve_above(target.pos, target.rot, self.CONTROL_DT, self._clearance)
-        self.grip = target.grip
-        self._command()
+    def play(self, action: np.ndarray) -> None:
+        """Advance CONTROL_DT seconds with joint commands, in the units of `action()`."""
+        for arm, a in zip(self.arms, np.split(np.asarray(action, float), len(self.arms))):
+            arm.ik.q, arm.grip = np.clip(a[:-1], arm.ik.low, arm.ik.high), float(np.clip(a[-1], 0, 1))
+            arm.command(self.data)
+        self.advance()
+
+    def advance(self) -> None:
         for _ in range(self.substeps):
             mujoco.mj_step(self.model, self.data)
 
@@ -126,32 +114,19 @@ class World:
 
     @property
     def names(self) -> list[str]:
-        return [*(f"{j}.pos" for j in self.robot.joints), "gripper.pos"]
+        side = [""] if len(self.arms) == 1 else ["left_", "right_"]
+        return [f"{p}{j}.pos" for p in side for j in (*self.robot.joints, "gripper")]
 
     def state(self) -> np.ndarray:
-        """Measured joints in radians, then the gripper as 0 open .. 1 closed."""
-        grip = to_unit(self.data.qpos[self._grip_qadr], self.robot.grip_qpos)
-        return np.append(self.data.qpos[self._qadr], grip).astype(np.float32)
+        """Each arm's measured joints in radians, then its gripper as 0 open .. 1 closed."""
+        return np.concatenate([arm.state(self.data) for arm in self.arms]).astype(np.float32)
 
     def action(self) -> np.ndarray:
-        """Commanded joints and gripper, in the same units as `state`."""
-        return np.append(self.ik.q, self.grip).astype(np.float32)
-
-    def tool_pose(self) -> tuple[np.ndarray, np.ndarray]:
-        d = self.data
-        return d.site_xpos[self._tool].copy(), d.site_xmat[self._tool].reshape(3, 3).copy()
+        """Commanded joints and grippers, in the same units as `state`."""
+        return np.concatenate([arm.action() for arm in self.arms]).astype(np.float32)
 
     def touching(self) -> bool:
-        """A finger is in contact with something that is not the robot or the table."""
-        m, d = self.model, self.data
-        table = self._table
-        for a, b in d.contact.geom[: d.ncon]:
-            if a == table or b == table:
-                continue
-            ba, bb = (m.geom_bodyid[g] if g >= 0 else -1 for g in (a, b))
-            if (ba in self._fingers) != (bb in self._fingers) and not {ba, bb} <= self._robot_bodies:
-                return True
-        return False
+        return any(arm.touching(self.data) for arm in self.arms)
 
     def progress(self) -> float:
         return self.task.progress(self.model, self.data)
@@ -160,8 +135,13 @@ class World:
         """480x640 RGB. Call from one thread only."""
         if self._renderer is None:
             self._renderer = mujoco.Renderer(self.model, 480, 640)
-        self._renderer.update_scene(self.data, camera="robot/wrist" if camera == "wrist" else camera)
+        self._renderer.update_scene(self.data, camera=self._camera(camera))
         return self._renderer.render()
+
+    def _camera(self, name: str) -> str:
+        if name == "wrist":
+            return self.arms[0].prefix + "wrist"
+        return name.replace("_wrist", "/wrist")
 
     def close(self) -> None:
         if self._renderer is not None:

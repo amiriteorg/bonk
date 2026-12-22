@@ -9,16 +9,8 @@ import numpy as np
 
 from .filters import PoseFilter
 from .geometry import mat_to_rotvec, quat_to_mat, rotvec_to_mat
+from .modes import Mode, Target
 from .protocol import PoseSample
-
-
-@dataclass
-class Target:
-    pos: np.ndarray  # robot base frame, metres
-    rot: np.ndarray  # 3x3
-    grip: float  # 0 open, 1 closed
-    active: bool  # True while the operator is driving
-    reason: str = ""  # why not, when inactive
 
 
 @dataclass
@@ -56,13 +48,16 @@ class TeleopMapper:
     STALE_S = 0.15
     JUMP_M_S = 5.0  # faster than a hand moves: a tracking relocalisation
 
-    def __init__(self, forward=(1.0, 0.0, 0.0), scale: float = 1.0, limits: Limits | None = None):
+    def __init__(self, forward=(1.0, 0.0, 0.0), scale: float = 1.0, limits: Limits | None = None, mode: Mode | None = None):
         f = np.array([forward[0], forward[1], 0.0], float)
         self._robot_axes = self._axes(f / np.linalg.norm(f), np.array([0.0, 0.0, 1.0]))
         self.scale = scale
+        self.mirror = False  # left for right, so one hand can drive two arms
+        self.use(mode or Mode())
         self.limits = limits or Limits()
         self.filter = PoseFilter()
         self._align: np.ndarray | None = None  # phone world -> robot base
+        self.source, self._aligns = "phone", {}
         self._anchor = None
         self._last: PoseSample | None = None
         self._last_t = None
@@ -98,6 +93,23 @@ class TeleopMapper:
             return t, p, r
         k = ahead / (t - t0)
         return t + ahead, p + k * (p - p0), rotvec_to_mat(k * mat_to_rotvec(r @ r0.T)) @ r
+
+    def use(self, mode: Mode) -> None:
+        """Change control mode. The arm stays where it is; a hold in progress starts afresh."""
+        self.mode = mode
+        self.mode.operator = self._robot_axes
+        self._anchor = None
+
+    def listen_to(self, source: str) -> None:
+        """Take poses from another device. Each has its own idea of where forward is, and its own
+        gripper value, which is ignored until it agrees with where the gripper is."""
+        if source == self.source:
+            return
+        self._aligns[self.source] = self._align
+        self.source, self._align = source, self._aligns.get(source)
+        self._anchor = self._last = None
+        self._recent.clear()
+        self._grip_synced = self.target is None
 
     def align(self) -> None:
         """Take a new "forward" at the next clutch press."""
@@ -146,13 +158,19 @@ class TeleopMapper:
                 self._align = self._robot_axes @ phone_axes.T
             self.filter.reset()
             p, r = self.filter(sample.t, sample.pos, rot)
-            self._anchor = (p.copy(), r.copy(), self.target.pos.copy(), self.target.rot.copy())
+            self._anchor = (p.copy(), r.copy())
+            self.mode.begin(self.target.pos.copy(), self.target.rot.copy(), self._align @ r)
 
         p, r = self.filter(*self._bridge(min(age, self.BRIDGE_S)))
-        p0, r0, target_p0, target_r0 = self._anchor
+        p0, r0 = self._anchor
         a = self._align
-        want_p = np.clip(target_p0 + self.scale * a @ (p - p0), self.limits.low, self.limits.high)
-        want_r = a @ (r @ r0.T) @ a.T @ target_r0
+        moved, turned = self.scale * a @ (p - p0), a @ (r @ r0.T) @ a.T
+        if self.mirror:
+            right = self._robot_axes[:, 2]
+            flip = np.eye(3) - 2 * np.outer(right, right)
+            moved, turned = flip @ moved, flip @ turned @ flip
+        want_p, want_r = self.mode.want(moved, turned, self.target, dt)
+        want_p = np.clip(want_p, self.limits.low, self.limits.high)
 
         dp = want_p - self.target.pos
         dist = np.linalg.norm(dp)

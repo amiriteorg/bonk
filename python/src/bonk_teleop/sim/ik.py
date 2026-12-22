@@ -21,6 +21,8 @@ class IK:
         self.dadr = model.jnt_dofadr[joints]
         margin = 0.02
         self.low, self.high = model.jnt_range[joints, 0] + margin, model.jnt_range[joints, 1] - margin
+        endless = ~model.jnt_limited[joints].astype(bool)
+        self.low[endless], self.high[endless] = -np.inf, np.inf
         self.home, self.rot_weight, self.speed = np.array(home, float), rot_weight, speed
         self.q = self.home.copy()
 

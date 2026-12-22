@@ -12,6 +12,7 @@ import numpy as np
 
 from .fake_phone import Hand
 from .geometry import mat_to_quat, mat_to_rotvec, rotvec_to_mat
+from .sim.tasks import square_to
 from .sim.world import World
 from .teleop import TeleopMapper, phone_forward
 
@@ -26,17 +27,15 @@ class Waypoint:
     seconds: float
 
 
-def yaw(a: float) -> np.ndarray:
-    return rotvec_to_mat(a * Z)
+def _body(world: World, name: str) -> tuple[np.ndarray, np.ndarray]:
+    b = world.data.body(name)
+    return b.xpos.copy(), b.xmat.reshape(3, 3).copy()
 
 
 def plan_cube(world: World, rot: np.ndarray) -> list[Waypoint]:
     s = world.robot.size
-    cube, tray = world.data.body("cube"), world.data.body("tray").xpos.copy()
-    c = cube.xpos.copy()
-    m = cube.xmat.reshape(3, 3)
-    a = math.atan2(m[1, 0], m[0, 0])
-    r = yaw((a + math.pi / 4) % (math.pi / 2) - math.pi / 4) @ rot
+    (c, m), (tray, _) = _body(world, "cube"), _body(world, "tray")
+    r = square_to(m, rot)
     up = c + [0, 0, 0.12 * s]
     over = tray + [0, 0, 0.14 * s]
     return [
@@ -96,14 +95,135 @@ def plan_towel(world: World, rot: np.ndarray) -> list[Waypoint]:
     ]
 
 
-PLANS = {"cube": plan_cube, "pour": plan_pour, "towel": plan_towel}
+def plan_stack(world: World, rot: np.ndarray) -> list[Waypoint]:
+    s, half = world.robot.size, world.task.half
+    (red, m), (green, g) = _body(world, "red"), _body(world, "green")
+    r, over = square_to(m, rot), green + [0, 0, 2.15 * half + 0.003]
+    r2 = square_to(g, r)
+    lift = [0, 0, 0.12 * s]
+    return [
+        Waypoint(red + lift, r, 0, 1.2),
+        Waypoint(red, r, 0, 1.0),
+        Waypoint(red, r, 1, 0.6),
+        Waypoint(red + lift, r, 1, 0.8),
+        Waypoint(over + lift, r2, 1, 1.4),
+        Waypoint(over, r2, 1, 1.4),
+        Waypoint(over, r2, 1, 0.4),
+        Waypoint(over, r2, 0, 0.6),
+        Waypoint(over + lift, r2, 0, 0.8),
+    ]
+
+
+def plan_insert(world: World, rot: np.ndarray) -> list[Waypoint]:
+    s, long = world.robot.size, world.task.long
+    (peg, m), (hole, h) = _body(world, "peg"), _body(world, "socket")
+    r = square_to(m, rot)
+    r2 = square_to(h, r)
+    grab = peg + [0, 0, 0.6 * long]
+    lift = [0, 0, 1.3 * long + 0.03 * s]
+    over = hole + [0, 0, 1.6 * long]
+    return [
+        Waypoint(grab + lift, r, 0, 1.2),
+        Waypoint(grab, r, 0, 1.0),
+        Waypoint(grab, r, 1, 0.6),
+        Waypoint(grab + lift, r, 1, 1.0),
+        Waypoint(over + lift, r2, 1, 1.6),
+        Waypoint(over + lift, r2, 1, 0.5),
+        Waypoint(over + [0, 0, 0.05 * long], r2, 1, 2.0),
+        Waypoint(over + [0, 0, 0.05 * long], r2, 0, 0.6),
+        Waypoint(over + lift, r2, 0, 0.8),
+    ]
+
+
+def plan_drawer(world: World, rot: np.ndarray) -> list[Waypoint]:
+    s = world.robot.size
+    goal = world.task.goals(world.data, rot, False)[0]
+    pull = np.array([-0.135 * s, 0, 0])
+    return [
+        Waypoint(goal.pos + [0, 0, 0.12 * s], goal.rot, 0, 1.8),
+        Waypoint(goal.pos, goal.rot, 0, 1.0),
+        Waypoint(goal.pos, goal.rot, 1, 0.6),
+        Waypoint(goal.pos + pull, goal.rot, 1, 1.6),
+        Waypoint(goal.pos + pull, goal.rot, 0, 0.5),
+        Waypoint(goal.pos + pull + [0, 0, 0.1 * s], goal.rot, 0, 0.7),
+    ]
+
+
+def _across_y(rot: np.ndarray) -> np.ndarray:
+    """`rot` turned a quarter so that the fingers close along x, on something lying along y."""
+    return square_to(np.eye(3), rotvec_to_mat(math.pi / 2 * Z) @ rot)
+
+
+def plan_handover(world: World, left: np.ndarray, right: np.ndarray) -> tuple[list[Waypoint], list[Waypoint]]:
+    s = world.robot.size
+    (stick, m), (tray, _) = _body(world, "stick"), _body(world, "tray")
+    half = max(0.1 * s, 0.06)
+    lean = rotvec_to_mat(math.atan2(-m[0, 1], m[1, 1]) * Z)
+    along, r, l = lean @ [0, 1, 0], lean @ _across_y(right), _across_y(left)
+    grab = stick - 0.55 * half * along
+    meet = np.array([world.robot.center[0], 0, 0.2 * s])
+    give, take = meet - [0, 0.55 * half, 0], meet + [0, 0.55 * half, 0]
+    r2, up, put = _across_y(right), np.array([0, 0, 0.12 * s]), tray + [0, 0.55 * half, 0.025 * s + 0.004]
+    a = [  # left
+        Waypoint(take + up, l, 0, 4.2),
+        Waypoint(take + up, l, 0, 1.2),
+        Waypoint(take, l, 0, 1.0),
+        Waypoint(take, l, 1, 0.6),
+        Waypoint(take, l, 1, 1.4),
+        Waypoint(put + up, l, 1, 1.4),
+        Waypoint(put, l, 1, 0.8),
+        Waypoint(put, l, 0, 0.5),
+        Waypoint(put + up, l, 0, 0.7),
+    ]
+    b = [  # right
+        Waypoint(grab + up, r, 0, 1.6),
+        Waypoint(grab, r, 0, 0.9),
+        Waypoint(grab, r, 1, 0.6),
+        Waypoint(grab + up, r, 1, 0.8),
+        Waypoint(give, r2, 1, 1.4),
+        Waypoint(give, r2, 1, 2.0),
+        Waypoint(give, r2, 0, 0.5),
+        Waypoint(give - [0, 0.12 * s, -0.08 * s], r2, 0, 0.8),
+    ]
+    return a, b
+
+
+def plan_lift(world: World, left: np.ndarray, right: np.ndarray) -> tuple[list[Waypoint], ...]:
+    s, out = world.robot.size, []
+    for i, rot in enumerate((left, right)):
+        ear, m = _body(world, f"ear{i}")
+        r = square_to(m, rot)
+        up = np.array([0, 0, 0.13 * s])
+        out.append(
+            [
+                Waypoint(ear + 0.8 * up, r, 0, 1.4),
+                Waypoint(ear, r, 0, 1.0),
+                Waypoint(ear, r, 1, 0.7),
+                Waypoint(ear + up, r, 1, 1.6),
+                Waypoint(ear + up, r, 1, 0.5),
+            ]
+        )
+    return tuple(out)
+
+
+PLANS = {
+    "cube": plan_cube, "stack": plan_stack, "insert": plan_insert, "drawer": plan_drawer, "pour": plan_pour,
+    "towel": plan_towel, "handover": plan_handover, "lift": plan_lift,
+}  # fmt: skip
+
+
+def plan(world: World) -> list[list[Waypoint]]:
+    """What each arm's tool should do, from where the scene is now."""
+    rots = [r for _, r in world.commanded()]
+    out = PLANS[world.task.name](world, *rots)
+    return [out] if len(rots) == 1 else list(out)
 
 
 class Operator:
-    """Turns tool waypoints into the hand motion that produces them."""
+    """Turns one arm's tool waypoints into the hand motion that produces them."""
 
-    def __init__(self, world: World, scale: float = 1.0, phone_yaw: float = 0.7):
-        self.world, self.scale = world, scale
+    def __init__(self, world: World, scale: float = 1.0, phone_yaw: float = 0.7, arm: int = 0):
+        self.world, self.scale, self.arm = world, scale, arm
         # Held at 45 degrees, in a phone world whose heading has nothing to do with the robot's.
         c = math.cos(math.pi / 4)
         tilt = np.array([[1, 0, 0], [0, c, c], [0, -c, c]])
@@ -118,9 +238,9 @@ class Operator:
 
     def begin(self, clock_now: float) -> float:
         """Plan from the current scene; returns the duration."""
-        p, r = self.world.ik.forward()
+        p, r = self.world.commanded()[self.arm]
         self.p0, self.r0 = p, r
-        self.path = [Waypoint(p, r, 0, 0.0), *PLANS[self.world.task.name](self.world, r)]
+        self.path = [Waypoint(p, r, 0, 0.0), *plan(self.world)[self.arm]]
         self.start_t = clock_now
         return sum(w.seconds for w in self.path)
 
