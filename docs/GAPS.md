@@ -94,7 +94,7 @@ CI or a recording proves it.
 | Rolling | No rolling resistance; a small fixed spin damping stands in. |
 | Air | No drag. |
 | Same numbers everywhere | Compared on 2026-12-22: Apple silicon, Intel (under Rosetta), and the engines of Chrome (Node) and Safari (JavaScriptCore) give the same bits. Not in CI; no real Intel or AMD chip, Windows or Linux. |
-| iPhone app | The app builds with the panel in it and Safari's engine runs the Lab, but the panel was never opened on a phone. The iOS 26.1 simulator has no WebGPU, so it cannot stand in. |
+| iPhone app | In the iOS 26.1 simulator the panel opens, runs 350 trials and saves them. That was the real panel in a test copy of the app without the 3D view, because the simulator has no WebGPU. Never used on a phone: how long a run takes there, and how it copes with a big scan, are unknown. |
 | Browser | Robots are the built-in ones; own URDF needs the command line. A trial cannot be watched in 3D; `bonk lab trace` writes its path as CSV. |
 | Learning from a sharp measurement | Few trials fit, so it takes many. The report says how many are left. |
 

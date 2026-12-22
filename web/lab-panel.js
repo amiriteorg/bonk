@@ -85,7 +85,11 @@ class Run {
   }
 }
 
-function save(text, type, name) {
+async function save(text, type, name) {
+  if (window.webkit?.messageHandlers?.bonk) {
+    // Inside Bonk Scan a download link does nothing: hand it to the app (Files + share sheet).
+    return (await import('./scan.js')).saveNative(text, name);
+  }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type }));
   a.download = name;
@@ -172,8 +176,9 @@ export function labPanel(scene) {
   };
   $('labTrials').onchange = write;
   $('labRun').onclick = go;
-  $('labSaveJson').onclick = () => save(last.text, 'application/json', 'experiment.json');
-  $('labSaveCsv').onclick = () => save(last.csv, 'text/csv', 'trials.csv');
+  const failed = (e) => status(e.message ?? String(e), true);
+  $('labSaveJson').onclick = () => save(last.text, 'application/json', 'experiment.json').catch(failed);
+  $('labSaveCsv').onclick = () => save(last.csv, 'text/csv', 'trials.csv').catch(failed);
   /** The scene changed: what was asked was about the old one. */
   return {
     refresh: () => {
