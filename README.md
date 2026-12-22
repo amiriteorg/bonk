@@ -47,6 +47,11 @@ its own origin, so a scan you open there can't be sent anywhere.
      Python.
    - On the phone, switch to **AR**: the simulation is drawn over the
      camera, registered to the real room.
+4. **Drive.** [Bonk Teleop](docs/TELEOP.md) turns your phone into the
+   controller for a simulated robot arm, and saves what you do as a LeRobot
+   training dataset.
+   - The arm stands at its own table for now, not in your scan. Joining the
+     two is next in the [plan](docs/CONSOLIDATION.md).
 
 ## What works today
 
@@ -95,6 +100,13 @@ in [docs/GAPS.md](docs/GAPS.md).
 - **Speed:** 6.7× real time headless with three robots, 9 objects and
   2 cloths.
 - Tests: `tests::robots`, `bench pipeline`, `python/examples/rover_explore.py`.
+
+**Teleop** (simulated arms; not yet run on a real phone)
+- **A scripted phone completes three tasks** with a Panda arm: cube in tray,
+  pouring beans, folding a towel. Tests: `python/tests/test_sim.py`.
+- **LeRobot reads and batches the recordings.** Tests: `test_lerobot_compat.py`.
+- **The iPhone app's own connection code** drives and records in the
+  simulator. Tests: `apps/ios-teleop/test.sh`.
 
 **Foundations** (Phases 0–1)
 - **Formats:** SPZ v2–v4, PLY, PlayCanvas `.voxel.json`, and the `.bonk`
@@ -178,9 +190,11 @@ bonk bench pipeline | physics | tunnel | mass | voxelize
 | `crates/bonk-cli` | the `bonk` tool, including `sim` |
 | `web/` | WebGPU renderer (WGSL), scan module, robot controller sandbox |
 | `apps/ios` | **Bonk Scan**: ARKit LiDAR capture, AR viewer, Vision identification |
+| `apps/ios-teleop`, `apps/android` | **[Bonk Teleop](docs/TELEOP.md)**: drive a robot arm with your phone |
 | `robots/` | built-in robots as URDF |
-| `python/` | `bonk_sim.py` client and examples |
-| `docs/` | [ADRs](docs/adr), [BENCH](docs/BENCH.md), [GAPS](docs/GAPS.md), retros ([0](docs/PHASE-0.md), [1](docs/PHASE-1.md), [2–3](docs/PHASE-2-3.md)) |
+| `python/` | `bonk_sim.py` client and examples; `bonk-teleop`: arm simulator, LeRobot recorder, ROS 2 and Isaac Lab adapters |
+| `protocol/` | what the Teleop phone and computer say to each other |
+| `docs/` | [ADRs](docs/adr), [consolidation plan](docs/CONSOLIDATION.md), [BENCH](docs/BENCH.md), [GAPS](docs/GAPS.md), retros ([0](docs/PHASE-0.md), [1](docs/PHASE-1.md), [2–3](docs/PHASE-2-3.md)) |
 
 ## Deploy
 

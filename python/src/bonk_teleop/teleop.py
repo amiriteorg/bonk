@@ -1,0 +1,133 @@
+"""Phone pose -> end-effector target. Pure maths and state, no I/O and no robot."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .filters import PoseFilter
+from .geometry import mat_to_rotvec, quat_to_mat, rotvec_to_mat
+from .protocol import PoseSample
+
+
+@dataclass
+class Target:
+    pos: np.ndarray  # robot base frame, metres
+    rot: np.ndarray  # 3x3
+    grip: float  # 0 open, 1 closed
+    active: bool  # True while the operator is driving
+    reason: str = ""  # why not, when inactive
+
+
+@dataclass
+class Limits:
+    low: np.ndarray = field(default_factory=lambda: np.full(3, -np.inf))
+    high: np.ndarray = field(default_factory=lambda: np.full(3, np.inf))
+    speed: float = 1.0  # m/s
+    turn_rate: float = 4.0  # rad/s
+
+
+def phone_forward(rot: np.ndarray) -> np.ndarray:
+    """Horizontal direction the operator faces, for a phone held anywhere between upright
+    and flat: the top edge and the back camera swap roles as it tilts, so use their sum."""
+    f = rot[:, 1] - rot[:, 2]
+    f = np.array([f[0], 0.0, f[2]])
+    n = np.linalg.norm(f)
+    return np.array([0.0, 0.0, -1.0]) if n < 0.2 else f / n
+
+
+class TeleopMapper:
+    """Hold-to-move mapping.
+
+    Pressing the clutch anchors the phone pose to the current target; the target then follows
+    the phone's motion since that press. The phone sends absolute poses and the difference is
+    taken here, so a lost packet costs one frame of latency and never accumulates as drift.
+
+    The target freezes when the clutch opens, packets stop, or tracking degrades, and every
+    resume re-anchors. That is the property that keeps a real arm safe: it never jumps.
+    """
+
+    STALE_S = 0.15
+    JUMP_M_S = 5.0  # faster than a hand moves: a tracking relocalisation
+
+    def __init__(self, forward=(1.0, 0.0, 0.0), scale: float = 1.0, limits: Limits | None = None):
+        f = np.array([forward[0], forward[1], 0.0], float)
+        self._robot_axes = self._axes(f / np.linalg.norm(f), np.array([0.0, 0.0, 1.0]))
+        self.scale = scale
+        self.limits = limits or Limits()
+        self.filter = PoseFilter()
+        self._align: np.ndarray | None = None  # phone world -> robot base
+        self._anchor = None
+        self._last: PoseSample | None = None
+        self._last_t = None
+        self.target: Target | None = None
+
+    @staticmethod
+    def _axes(forward: np.ndarray, up: np.ndarray) -> np.ndarray:
+        return np.column_stack([forward, up, np.cross(forward, up)])
+
+    def reset(self, pos: np.ndarray, rot: np.ndarray, grip: float = 0.0) -> None:
+        """Set the pose the next clutch press starts from (call at start and after a scene reset)."""
+        self.target = Target(np.array(pos, float), np.array(rot, float), grip, False, "released")
+        self._anchor = None
+
+    def align(self) -> None:
+        """Take a new "forward" at the next clutch press."""
+        self._align = None
+        self._anchor = None
+
+    def step(self, sample: PoseSample | None, age: float, now: float) -> Target:
+        """`age` is seconds since `sample` arrived; `now` is any monotonic clock."""
+        if self.target is None:
+            raise RuntimeError("call reset() with the robot's pose first")
+        dt = 0.0 if self._last_t is None else min(max(now - self._last_t, 0.0), 0.1)
+        self._last_t = now
+
+        reason = ""
+        if sample is None:
+            reason = "no phone"
+        elif age > self.STALE_S:
+            reason = "signal lost"
+        elif not sample.clutch:
+            reason = "released"
+        elif not sample.tracking:
+            reason = "tracking lost"
+        if reason:
+            self._anchor = None
+            # Still honour the gripper while the arm is parked, unless the link is down.
+            grip = sample.grip if reason in ("released", "tracking lost") else self.target.grip
+            self.target = Target(self.target.pos, self.target.rot, grip, False, reason)
+            self._last = sample
+            return self.target
+
+        rot = quat_to_mat(np.roll(sample.quat, 1))
+        prev, self._last = self._last, sample
+        if self._anchor is not None and prev is not None and sample.t > prev.t:
+            if np.linalg.norm(sample.pos - prev.pos) / (sample.t - prev.t) > self.JUMP_M_S:
+                self._anchor = None
+
+        if self._anchor is None:
+            if self._align is None:
+                phone_axes = self._axes(phone_forward(rot), np.array([0.0, 1.0, 0.0]))
+                self._align = self._robot_axes @ phone_axes.T
+            self.filter.reset()
+            p, r = self.filter(sample.t, sample.pos, rot)
+            self._anchor = (p.copy(), r.copy(), self.target.pos.copy(), self.target.rot.copy())
+
+        p, r = self.filter(sample.t, sample.pos, rot)
+        p0, r0, target_p0, target_r0 = self._anchor
+        a = self._align
+        want_p = np.clip(target_p0 + self.scale * a @ (p - p0), self.limits.low, self.limits.high)
+        want_r = a @ (r @ r0.T) @ a.T @ target_r0
+
+        dp = want_p - self.target.pos
+        dist = np.linalg.norm(dp)
+        if dist > self.limits.speed * dt:
+            dp *= self.limits.speed * dt / dist
+        dr = mat_to_rotvec(want_r @ self.target.rot.T)
+        angle = np.linalg.norm(dr)
+        if angle > self.limits.turn_rate * dt:
+            dr *= self.limits.turn_rate * dt / angle
+        self.target = Target(self.target.pos + dp, rotvec_to_mat(dr) @ self.target.rot, sample.grip, True)
+        return self.target
