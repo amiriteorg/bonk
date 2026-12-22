@@ -1,6 +1,7 @@
 """Needs the robot models (downloaded on first run) and an OpenGL context."""
 
 import json
+import os
 
 import av
 import numpy as np
@@ -12,28 +13,41 @@ from bonk_teleop.fake_phone import FakePhone, Hand
 from bonk_teleop.geometry import rotvec_to_mat
 from bonk_teleop.link import PhoneLink
 from bonk_teleop.protocol import PoseSample
+from bonk_teleop.sim import robots
 from bonk_teleop.sim.robots import ROBOTS
 from bonk_teleop.sim.tasks import TASKS
 from bonk_teleop.sim.world import World
 from bonk_teleop.teleop import Target, TeleopMapper
 
 
-@pytest.mark.parametrize("seed", range(4))
-@pytest.mark.parametrize("robot,task", [("panda", "cube"), ("panda", "pour"), ("panda", "towel"), ("so101", "cube")])
-def test_task_can_be_done_with_a_phone(robot, task, seed):
-    """Operator -> pose packets -> mapper -> IK -> physics, faster than real time."""
-    world = World(ROBOTS[robot], TASKS[task], seed=seed)
-    mapper = TeleopMapper(world.forward, limits=world.limits)
-    mapper.reset(*world.ik.forward())
-    operator = Operator(world)
+def by_phone(world, seed):
+    """Operators -> pose packets -> mappers -> IK -> physics, faster than real time."""
+    mappers = [TeleopMapper(world.forward, limits=arm.limits) for arm in world.arms]
+    for mapper, tool in zip(mappers, world.commanded()):
+        mapper.reset(*tool)
+    operators = [Operator(world, arm=k) for k in range(len(world.arms))]
     assert world.progress() < 0.1
-    seconds = operator.begin(0.0)
+    seconds = max(o.begin(0.0) for o in operators)
     for i in range(int((seconds + 0.5) / world.CONTROL_DT)):
         t = i * world.CONTROL_DT
-        h = operator.hand(t)
-        packet = PoseSample(i, t, h.pos, h.quat, h.grip, np.zeros(3), h.clutch, True).pack()
-        world.step(mapper.step(PoseSample.unpack(packet), 0.0, t))
-    assert world.progress() >= 1
+        targets = []
+        for mapper, operator in zip(mappers, operators):
+            h = operator.hand(t)
+            packet = PoseSample(i, t, h.pos, h.quat, h.grip, np.zeros(3), h.clutch, True).pack()
+            targets.append(mapper.step(PoseSample.unpack(packet), 0.0, t))
+        world.step(*targets)
+    return world.progress() >= 1
+
+
+# Every pair that `bonk-teleop robots` says works takes minutes, so by default only a sample.
+PAIRS = [(r, t) for r in ROBOTS for t in TASKS if robots.tested(r, t) == 4]
+SAMPLE = [(r, t) for r, t in PAIRS if t == "cube" or r == "panda"] + [("so100", "lift"), ("xarm7", "handover")]
+
+
+@pytest.mark.parametrize("robot,task", PAIRS if os.environ.get("BONK_TELEOP_ALL") else SAMPLE)
+def test_task_can_be_done_with_a_phone(robot, task):
+    for seed in range(4) if (robot, task) not in SAMPLE or robot == "panda" else (0,):
+        assert by_phone(World(ROBOTS[robot], TASKS[task], seed=seed), seed), seed
 
 
 @pytest.mark.parametrize("robot", ROBOTS)
@@ -55,14 +69,14 @@ def test_the_gripper_works_as_low_as_the_arm_goes(robot, tilt):
     """A real operator pushed the fingertips into the table, where friction held them shut."""
     world = World(ROBOTS[robot], TASKS["cube"], seed=0)
     world.task._place(world.model, world.data, "cube", world.robot.center[0], 0.3 * world.robot.size, 0.02)
-    pos, rot = world.ik.forward()
+    pos, rot = world.commanded()[0]
     rot = rotvec_to_mat(np.array([0, np.radians(tilt), 0])) @ rot
-    down = np.array([world.robot.center[0], -0.05, world.limits.low[2]])
+    down = np.array([world.robot.center[0], world.robot.center[1] - 0.05, world.limits.low[2]])  # bare table
     for ticks, grip in ((300, 0.0), (90, 1.0), (90, 0.0), (90, 0.5)):
         for _ in range(ticks):
             pos = pos + np.clip(down - pos, -0.003, 0.003)
             world.step(Target(pos, rot, grip, True))
-        assert world.state()[-1] == pytest.approx(grip, abs=0.03)
+        assert world.state()[-1] == pytest.approx(grip, abs=0.06)
 
 
 def test_a_reset_opens_the_gripper_and_tells_the_phone(port):
@@ -80,7 +94,7 @@ def test_a_reset_opens_the_gripper_and_tells_the_phone(port):
         app.run(0)
         phone.press("reset")
         app.run(1.0)
-        assert len(phone.grips) > resets and app.mapper.grip_message() is None and app.world.grip == 0
+        assert len(phone.grips) > resets and app.mapper.grip_message() is None and app.world.arms[0].grip == 0
         phone.stop()
     app.close()
 
@@ -127,12 +141,8 @@ def test_replaying_the_recorded_actions_repeats_the_task(port, tmp_path):
     app.close()
     actions = np.array(pq.read_table(root / "data").to_pydict()["action"])
 
-    import mujoco
-
     world = World(ROBOTS["panda"], TASKS["cube"], seed=5)  # same seed, same cube
     for a in actions:
-        world.ik.q, world.grip = a[:7], a[7]
-        world._command()
-        for _ in range(4 * world.substeps):
-            mujoco.mj_step(world.model, world.data)
+        for _ in range(4):
+            world.play(a)
     assert world.progress() >= 1

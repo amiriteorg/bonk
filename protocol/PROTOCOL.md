@@ -76,6 +76,10 @@ few milliseconds and never adds drift.
 
 Ignore unknown messages and fields.
 
+The dashboard sends the same button messages, and the [Lab](../docs/LAB.md)'s own (control
+mode, robot, keyboard movement), over a WebSocket that only pages on the computer itself can
+open. Those are not part of this protocol: they change with the page.
+
 ## Camera frames
 
 Sent only if the answer's config says `camera: true`. WebRTC does not deliver

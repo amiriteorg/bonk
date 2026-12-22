@@ -16,7 +16,7 @@ import socket
 import statistics
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from importlib.resources import files
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -29,6 +29,7 @@ from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamError, MediaStreamTrack
 from av import VideoFrame
 from PIL import Image
+from yarl import URL
 
 from .filters import ClockSync
 from .protocol import VIDEO_H, VIDEO_W, STRIP_H, PoseSample, pairing_uri, read_timecode, sign
@@ -82,7 +83,7 @@ class _ViewTrack(MediaStreamTrack):
             self._start = loop.time()
         self._n = max(self._n + 1, int((loop.time() - self._start) * self._fps))
         await asyncio.sleep(max(0.0, self._start + self._n / self._fps - loop.time()))
-        view = self._link._view
+        view = self._link._views.get("phone")
         if view is None:
             view = np.zeros((720, 480, 3), np.uint8)
         frame = VideoFrame.from_ndarray(view, format="rgb24")
@@ -111,13 +112,17 @@ class PhoneLink:
         self._awake_at = self._blocked_until = 0.0  # see _watch_self
         self._frames: deque[tuple[float, np.ndarray]] = deque(maxlen=60)
         self.unreadable_frames = 0
-        self._view: np.ndarray | None = None
+        self.lab: dict = {}  # shown on the dashboard only
+        self.catalog: dict = {}  # what can be chosen there
+        self._views: dict[str, np.ndarray] = {}
+        self._watchers: Counter[str] = Counter()
         self._pc: RTCPeerConnection | None = None
         self._ctrl = None
         self._nonces: deque[str] = deque(maxlen=1000)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._offer_lock = asyncio.Lock()
+        self._sockets: set[web.WebSocketResponse] = set()
 
     # ---- used by robot code, from any thread ----
 
@@ -144,15 +149,23 @@ class PhoneLink:
             except Empty:
                 return out
 
+    def press(self, command: dict) -> None:
+        """As if the phone or the dashboard had sent it."""
+        self._commands.put(command)
+
     def send(self, message: dict) -> None:
         if message.get("t") == "state":
             self.status = message
         if self._loop:
             self._loop.call_soon_threadsafe(self._send, json.dumps(message))
 
-    def show(self, rgb: np.ndarray) -> None:
-        """Set the picture on the phone and dashboard (HxWx3 uint8, even sides). Not copied."""
-        self._view = rgb
+    def show(self, rgb: np.ndarray, view: str = "phone") -> None:
+        """Set the picture on the phone, or "lab" on the dashboard (HxWx3 uint8, even sides). Not copied."""
+        self._views[view] = rgb
+
+    def wants(self, view: str) -> bool:
+        """Is anyone looking? Drawing takes longer than physics."""
+        return self._watchers[view] > 0 or (view == "phone" and self.connected)
 
     def camera_frame(self, at: float) -> tuple[float, np.ndarray] | None:
         """Phone camera frame captured nearest to host time `at` (time.monotonic())."""
@@ -223,6 +236,9 @@ class PhoneLink:
                 web.get("/state", self._state),
                 web.get("/qr.svg", self._qr),
                 web.get("/view.mjpg", self._mjpeg),
+                web.get("/lab.mjpg", self._mjpeg),
+                web.get("/lab", self._lab),
+                web.get("/hand", self._hand),
                 web.post("/command", self._command),
             ]
         )
@@ -237,6 +253,8 @@ class PhoneLink:
         ready.put(None)
         tasks = [asyncio.create_task(self._ping()), asyncio.create_task(self._watch_self())]
         await self._stopping.wait()
+        for open_ in list(self._sockets):
+            await open_.close()
         for task in tasks:
             task.cancel()
         self._log_stalls()
@@ -402,7 +420,7 @@ class PhoneLink:
 
     async def _state(self, request: web.Request) -> web.Response:
         self._local(request)
-        return web.json_response({**self.stats(), "state": self.status, "uri": self.uri})
+        return web.json_response({**self.stats(), "state": self.status, "lab": self.lab, "uri": self.uri})
 
     async def _qr(self, request: web.Request) -> web.Response:
         self._local(request)
@@ -414,16 +432,50 @@ class PhoneLink:
         self._local(request)
         if request.content_type != "application/json":  # forces a CORS preflight on other origins
             raise web.HTTPUnsupportedMediaType
-        self._commands.put(await request.json())
+        if not isinstance(command := await request.json(), dict):
+            raise web.HTTPBadRequest
+        self._commands.put(command)
         return web.json_response({})
+
+    async def _lab(self, request: web.Request) -> web.Response:
+        self._local(request)
+        return web.json_response(self.catalog)
+
+    async def _hand(self, request: web.Request) -> web.WebSocketResponse:
+        """Keyboard and gamepad. Browsers let any page open a socket to localhost, so ask where
+        this one comes from."""
+        self._local(request)
+        if URL(request.headers.get("Origin", "")).authority != request.host:
+            raise web.HTTPForbidden(text="Only the dashboard may drive.")
+        socket_ = web.WebSocketResponse(max_msg_size=4096, heartbeat=10)
+        await socket_.prepare(request)
+        self._sockets.add(socket_)
+        try:
+            async for message in socket_:
+                try:
+                    if isinstance(command := json.loads(message.data), dict):
+                        self._commands.put(command)
+                except (ValueError, TypeError):
+                    log.warning("dropped a message from the dashboard")
+        finally:
+            self._sockets.discard(socket_)
+        return socket_
 
     async def _mjpeg(self, request: web.Request) -> web.StreamResponse:
         self._local(request)
+        name = "lab" if request.path == "/lab.mjpg" else "phone"
+        self._watchers[name] += 1
+        try:
+            return await self._stream(request, name)
+        finally:
+            self._watchers[name] -= 1
+
+    async def _stream(self, request: web.Request, name: str) -> web.StreamResponse:
         response = web.StreamResponse(headers={"Content-Type": "multipart/x-mixed-replace; boundary=f"})
         await response.prepare(request)
         last = None
         while not self._stopping.is_set():
-            view = self._view
+            view = self._views.get(name)
             if view is not None and view is not last:
                 last, out = view, io.BytesIO()
                 Image.fromarray(view).save(out, "JPEG", quality=80)
@@ -431,5 +483,5 @@ class PhoneLink:
                     await response.write(b"--f\r\nContent-Type: image/jpeg\r\n\r\n" + out.getvalue() + b"\r\n")
                 except ConnectionError:
                     break
-            await asyncio.sleep(1 / 20)
+            await asyncio.sleep(1 / 60 if name == "lab" else 1 / 20)
         return response

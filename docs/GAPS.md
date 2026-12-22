@@ -85,9 +85,16 @@ CI or a recording proves it.
 | First run on a real Android phone | **Open.** ARCore tracking, camera video, QR scanning and haptics are unmeasured. |
 | Android app | Builds, and its wire format and gripper logic pass unit tests. **Never started**, not even in an emulator. |
 | A person completing a task | The cube, twice, on a real iPhone; once it slipped, once it took a second grasp. Pouring and folding have only been done by a scripted phone. "Pour coffee in five minutes" is a goal, not a measurement. |
-| A policy trained on the data | LeRobot reads and batches the dataset. Nothing has been trained on it. |
 | Real robots | None driven. The ROS 2 node publishes correct topics on Jazzy; MoveIt Servo has not been connected to it. |
 | Isaac Lab | `Se3Phone` is tested for its output, not inside Isaac Lab. |
-| SO-101 pouring and towel folding | The scenes load. The scripted operator fails the towel (0 of 4) and has no pour. |
+| A policy trained on the data | Three, in simulation: the cube, the stack and a mug from a synthetic scan, 50, 49 and 50 of 50 ([LAB](LAB.md#from-one-demonstration-to-a-policy)). The mug policy recovers from a 3.5 cm nudge only half the time. The one demonstration came from a script; nothing recorded by a person has been trained on. |
+| Robots and tasks that do not go together | 46 of the 136 pairs fail at least 1 of 4 layouts, mostly small arms ([grid](LAB.md#robots-and-tasks)). Some may work by hand; the page marks them. |
+| Lab, tried by people | **None yet.** Control modes were compared with a simulated operator. The keyboard and a simulated gamepad were tested in a headless browser, a real gamepad not at all. |
+| Assisted mode on a real robot | Uses the simulator's object positions. A camera would have to find them. |
+| Lab in a real scan | None made with Bonk Scan has been tried, only synthetic ones and three public captures of real rooms (by hand, at a guessed scale). A cluttered room may have no free spot. At most 400,000 splats are drawn. |
+| Things picked up from a scan | Only synthetic scans tried. On real ones most "objects" are still segmentation scraps, so the list will have odd entries. Rigid only: socks and towels are left out. Hollows are filled, so nothing can be poured from a scanned mug, or held by its rim. The solid shape was never compared with a real object's. The spot where the thing was scanned shows as a hole. |
+| Humanoid | The G1's arms only: no walking or balance, and two-finger grippers instead of its hands. |
+| Two phones, one for each hand | Not started. One phone drives one arm at a time, or both mirrored. |
+| Modes on the phone | The control mode is chosen on the computer. |
 | Store releases | None. Both apps must be built from source. |
-| Tests in CI | Host only. The iOS, Android and ROS 2 checks are run by hand. |
+| Tests in CI | The computer side and ROS 2. The iOS and Android checks are run by hand. |

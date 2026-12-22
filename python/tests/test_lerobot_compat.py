@@ -85,3 +85,17 @@ def test_lerobot_can_keep_recording(dataset, tmp_path):
     ds.save_episode()
     ds.finalize()
     assert LeRobotDataset("local/test", root=root).num_episodes == 4
+
+
+def test_a_policy_trains_saves_and_runs(dataset, tmp_path):
+    """Two steps, to show that the parts fit. docs/LAB.md has the results of a real training."""
+    from bonk_teleop.learn import load, train
+
+    root, _ = dataset
+    train(root, tmp_path / "policy", steps=2, batch=4)
+    act, reset = load(tmp_path / "policy")
+    reset()
+    action = act(np.array([1.0, 2.0]), {"observation.images.front": np.zeros((480, 640, 3), np.uint8)})
+    assert action.shape == (2,) and np.isfinite(action).all()
+    with pytest.raises(ValueError, match="also wants"):
+        act(np.zeros(2), {})

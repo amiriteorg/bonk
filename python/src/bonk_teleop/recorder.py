@@ -12,6 +12,7 @@ import logging
 import shutil
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -66,7 +67,7 @@ def _merge(a: dict, b: dict) -> dict:
     return out | {q: a[q] * (1 - w) + b[q] * w for q in QUANTILES}
 
 
-class _Video:
+class Video:
     """One camera of one episode."""
 
     def __init__(self, path: Path, height: int, width: int, fps: int):
@@ -101,10 +102,24 @@ class _Video:
 
 
 @dataclass
+class _Finished:
+    """A video another process has written."""
+
+    path: Path
+    stats: dict[str, np.ndarray]
+
+    def finish(self) -> dict[str, np.ndarray]:
+        return self.stats
+
+    def abort(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+
+@dataclass
 class _Episode:
     task: str
     rows: dict[str, list] = field(default_factory=dict)
-    videos: dict[str, _Video] = field(default_factory=dict)
+    videos: dict[str, Video | _Finished] = field(default_factory=dict)
     n: int = 0
 
 
@@ -170,11 +185,20 @@ class DatasetWriter:
                 raise ValueError(f"{key} has shape {np.shape(value)}, expected {shape}")
             if key in self.video_keys:
                 if key not in ep.videos:
-                    ep.videos[key] = _Video(self._tmp / f"{key}.mp4", shape[0], shape[1], self.fps)
+                    ep.videos[key] = Video(self._tmp / f"{key}.mp4", shape[0], shape[1], self.fps)
                 ep.videos[key].add(value)
             else:
                 ep.rows.setdefault(key, []).append(np.asarray(value, np.float32))
         ep.n += 1
+
+    def adopt(self, task: str, rows: dict[str, list], videos: dict[str, tuple[Path, dict]]) -> int:
+        """Save an episode made elsewhere: `rows` as `add` would keep them, videos as (file, statistics)."""
+        self.discard()
+        if rows.keys() | videos.keys() != self.features.keys():
+            raise ValueError(f"these features differ from the dataset: {(rows.keys() | videos.keys()) ^ self.features.keys()}")
+        n = len(rows["action"])
+        self._episode = _Episode(task, rows, {k: _Finished(*v) for k, v in videos.items()}, n)
+        return self.save()
 
     def discard(self) -> None:
         if self._episode:
@@ -299,9 +323,10 @@ class Recorder:
         self.frames += 1
         self._put("add", frame, at)
 
-    def save(self) -> None:
+    def save(self, then: Callable[[int], None] | None = None) -> None:
+        """`then` is called with the episode's index once it is on disk, on the recorder's thread."""
         self.recording = False
-        self._put("save")
+        self._put("save", then)
 
     def discard(self) -> None:
         self.recording = False
@@ -334,7 +359,10 @@ class Recorder:
                         frame |= self._camera_at(at)
                     self.writer.add(frame)
                 elif op == "save":
-                    self.saved.put(self.writer.save())
+                    index = self.writer.save()
+                    if args[0]:
+                        args[0](index)
+                    self.saved.put(index)
                 elif op == "discard":
                     self.writer.discard()
             except Exception as error:

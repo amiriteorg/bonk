@@ -8,6 +8,9 @@
 
 ## Your own robot
 
+To drive a **simulated** arm of your own, give its MJCF file to the
+[Lab](../docs/LAB.md): `bonk-teleop lab --robot arm.xml`. For a real one:
+
 ```python
 import time
 import numpy as np
@@ -33,7 +36,8 @@ with PhoneLink() as link:                         # QR code at http://localhost:
 ## Tests
 
 ```sh
-uv run pytest                                                             # about a minute
+uv run pytest                                                             # a few minutes
+BONK_TELEOP_ALL=1 uv run pytest tests/test_sim.py                         # every robot and task
 uv run --with 'lerobot[dataset]==0.7.1' pytest tests/test_lerobot_compat.py  # large download
 tests/ros2.sh                                                             # needs Docker
 ```

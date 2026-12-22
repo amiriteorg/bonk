@@ -50,8 +50,11 @@ its own origin, so a scan you open there can't be sent anywhere.
 4. **Drive.** [Bonk Teleop](docs/TELEOP.md) turns your phone into the
    controller for a simulated robot arm, and saves what you do as a LeRobot
    training dataset.
-   - The arm stands at its own table for now, not in your scan. Joining the
-     two is next in the [plan](docs/CONSOLIDATION.md).
+   - [Bonk Lab](docs/LAB.md) has 17 robots, 8 tasks and 6 ways to drive, with a
+     phone, keyboard or gamepad, on a bare table or in your own scan, where the
+     arm can pick up the things you scanned.
+   - Show a task once, and it is repeated on new layouts, multiplied into a
+     dataset, and used to train a policy you can take over from.
 
 ## What works today
 
@@ -102,8 +105,11 @@ in [docs/GAPS.md](docs/GAPS.md).
 - Tests: `tests::robots`, `bench pipeline`, `python/examples/rover_explore.py`.
 
 **Teleop** (simulated arms; driven once from a real iPhone, never from Android)
-- **A scripted phone completes three tasks** with a Panda arm: cube in tray,
-  pouring beans, folding a towel. Tests: `python/tests/test_sim.py`.
+- **[Bonk Lab](docs/LAB.md):** a scripted phone completes 90 of the 136 pairs of
+  17 robots and 8 tasks in all of 4 random layouts, from an SO-101 to a Unitree
+  G1's two arms. Tests: `python/tests/test_sim.py` with `BONK_TELEOP_ALL=1`.
+- **Six ways to drive**, taking over from a policy, driving in a scan, picking up
+  the things in it, and multiplying one demonstration. Tests: `python/tests/test_lab.py`.
 - **LeRobot reads and batches the recordings.** Tests: `test_lerobot_compat.py`.
 - **The iPhone app's own connection code** drives and records in the
   simulator. Tests: `apps/ios-teleop/test.sh`.
