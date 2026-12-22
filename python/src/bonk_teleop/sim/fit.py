@@ -79,7 +79,7 @@ def fit(robot: Robot) -> Robot:
     options = []
     for turn in (turns, turns + 2):  # some arms are folded up in their keyframe, and look backwards
         try:
-            options.append(_place(replace(robot, yaw=round(-(turn % 4) * math.pi / 2, 5), size=size), far, seed))
+            options.append(_place(replace(robot, yaw=round(-(turn % 4) * math.pi / 2, 5), size=size, opens=round(min(width, 0.085), 3)), far, seed))
         except ValueError:
             pass
     if not options:

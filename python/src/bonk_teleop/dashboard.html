@@ -132,7 +132,8 @@
     }
     for (const b of box.children) b.setAttribute("aria-pressed", String(b.dataset.name === now));
   }
-  const MARK = (n) => n === undefined ? "" : n >= 3 ? "" : n > 0 ? "  (tricky)" : "  (may be out of reach)";
+  const misfit = (robot, task) => ((catalog.misfits || {})[robot] || []).includes(task);
+  const MARK = (n, bad) => bad ? "  (this gripper cannot hold it)" : n === undefined ? "" : n >= 3 ? "" : n > 0 ? "  (tricky)" : "  (may be out of reach)";
   function fill(select, list, now, label) {
     const key = JSON.stringify(list.map(label));
     if (select.dataset.key !== key) {
@@ -154,12 +155,12 @@
     $("task").textContent = s.task || "Bonk Lab";
     if (catalog) {
       const tested = catalog.tested[lab.robot] || {};
-      fill($("robot"), catalog.robots, lab.robot, (r) => `${r.title}, ${r.joints} joints${MARK((catalog.tested[r.name] || {})[lab.task])}`);
-      fill($("job"), catalog.tasks, lab.task, (t) => t.prompt + (t.arms > 1 ? ", two arms" : "") + MARK(tested[t.name]));
+      fill($("robot"), catalog.robots, lab.robot, (r) => `${r.title}, ${r.joints} joints${MARK((catalog.tested[r.name] || {})[lab.task], misfit(r.name, lab.task))}`);
+      fill($("job"), catalog.tasks, lab.task, (t) => t.prompt + (t.arms > 1 ? ", two arms" : "") + MARK(tested[t.name], misfit(lab.robot, t.name)));
       choices($("modes"), catalog.modes.map((m) => [m.name, m.title]), lab.mode, (name) => send({ t: "mode", name }));
       $("about").textContent = (catalog.modes.find((m) => m.name === lab.mode) || {}).about || "";
       const n = tested[lab.task];
-      $("fit").textContent = lab.building ? `Building ${lab.building}...` : (catalog.room ? `In your scan "${catalog.room}". ` : "") + (n === undefined ? "Not tried with this robot yet." : `A script does this in ${n} of 4 tries with this robot.`);
+      $("fit").textContent = lab.building ? `Building ${lab.building}...` : (catalog.room ? `In your scan "${catalog.room}". ` : "") + (n === undefined ? "Not tried with this robot yet." : `A script does this in ${n} of 4 tries with this robot.`) + (lab.remark ? ` ${lab.remark}` : "");
     }
     $("setup").hidden = !lab.can_change;
     $("robot").disabled = $("job").disabled = Boolean(lab.building || s.recording);

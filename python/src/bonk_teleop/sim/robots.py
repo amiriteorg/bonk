@@ -35,6 +35,7 @@ class Robot:
     joints: tuple[str, ...]
     grip_actuator: str
     grip_ctrl: tuple[float, float]  # actuator command at open, closed
+    opens: float = 0.08  # metres between the fingertips
     gripper: str = ""  # a gripper from GRIPPERS to put on an arm that has none...
     gripper_site: str = ""  # ...at this site
     joint_speed: float = 2.5  # rad/s

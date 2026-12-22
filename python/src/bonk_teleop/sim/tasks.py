@@ -28,9 +28,24 @@ def _cup(name: str, radius: float, height: float, rgba: str, mass: float, wall: 
     )
 
 
+def tray(x: float, y: float, half: float, h: float) -> str:
+    walls = "".join(
+        f'<geom type="box" size="{a} {b} {h}" pos="{dx} {dy} {h}" rgba=".25 .35 .55 1"/>'
+        for a, b, dx, dy in (
+            (half, 0.004, 0, half), (half, 0.004, 0, -half), (0.004, half, half, 0), (0.004, half, -half, 0),
+        )  # fmt: skip
+    )
+    return (
+        f'<body name="tray" pos="{x} {y} 0"><geom type="box" size="{half} {half} 0.002" '
+        f'pos="0 0 0.002" rgba=".3 .42 .65 1"/>{walls}</body>'
+    )
+
+
 class Task:
     name: str
     prompt: str  # stored in the dataset as the language instruction
+    remark = ""  # something to know about this task with this robot
+    needs_room = False  # is it about something in a scan?
 
     def __init__(self, center: tuple[float, float], size: float):
         self.cx, self.cy, self.s = *center, size
@@ -39,8 +54,15 @@ class Task:
 
     arms = 1
 
+    @classmethod
+    def for_robot(cls, robot) -> Task:
+        return cls(robot.center, robot.size)
+
     def bodies(self) -> str:
         raise NotImplementedError
+
+    def finish(self, spec: mujoco.MjSpec) -> None:
+        """Add what is easier to add to a scene than to write in MJCF."""
 
     def reset(self, model: mujoco.MjModel, data: mujoco.MjData, rng: np.random.Generator) -> None:
         raise NotImplementedError
@@ -74,19 +96,8 @@ class PickCube(Task):
     about = {0: (("cube", 90), ("tray", 0))}
 
     def bodies(self) -> str:
-        s, h = self.s, 0.02 * self.s
-        half = self.tray
-        walls = "".join(
-            f'<geom type="box" size="{a} {b} {h}" pos="{x} {y} {h}" rgba=".25 .35 .55 1"/>'
-            for a, b, x, y in (
-                (half, 0.004, 0, half), (half, 0.004, 0, -half), (0.004, half, half, 0), (0.004, half, -half, 0),
-            )  # fmt: skip
-        )
-        return (
-            f'<body name="tray" pos="{self.cx} {self.cy + 0.12 * s + self.tray} 0"><geom type="box" size="{half} {half} 0.002" '
-            f'pos="0 0 0.002" rgba=".3 .42 .65 1"/>{walls}</body>'
-            + _cube("cube", self.half, ".85 .16 .12 1")
-        )
+        s = self.s
+        return tray(self.cx, self.cy + 0.12 * s + self.tray, self.tray, 0.02 * s) + _cube("cube", self.half, ".85 .16 .12 1")
 
     def reset(self, model, data, rng) -> None:
         x, y = self.cx + rng.uniform(-0.08, 0.08) * self.s, self.cy + rng.uniform(-0.18, 0.02) * self.s

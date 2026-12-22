@@ -183,11 +183,12 @@ def load(folder: Path) -> tuple[Callable, Callable]:
     return act, policy.reset
 
 
-def evaluate(folder: Path, robot: str | None, task: str | None, episodes: int, seed: int) -> int:
+def evaluate(folder: Path, robot: str | None, task: str | None, episodes: int, seed: int, room: Path | None = None) -> int:
     """How many of `episodes` fresh layouts end in success. `folder` is a policy or a dataset."""
     from .app import cameras
     from .policies import Learned, Taught
     from .sim.robots import find
+    from .sim.room import enter
     from .sim.tasks import TASKS
     from .sim.world import World
 
@@ -202,9 +203,10 @@ def evaluate(folder: Path, robot: str | None, task: str | None, episodes: int, s
         policy = Taught(demos)
         robot, task = robot or demos[0].robot, task or demos[0].task
         seconds = 2.5 * max(map(len, demos)) / FPS
+    scan = enter(room)
     if task not in TASKS:
-        raise ValueError(f"No task called {task!r}. There are: {', '.join(TASKS)}")
-    world = World(find(robot), TASKS[task])
+        raise ValueError(f"No task called {task!r}. There are: {', '.join(TASKS)}. If it is about something in a scan, add --room.")
+    world = World(find(robot), TASKS[task], room=scan)
     views, done = cameras(world), 0
     for k in range(episodes):
         world.rng = np.random.default_rng(seed + k)

@@ -50,6 +50,24 @@ def plan_cube(world: World, rot: np.ndarray) -> list[Waypoint]:
     ]
 
 
+def plan_thing(world: World, rot: np.ndarray) -> list[Waypoint]:
+    s, task = world.robot.size, world.task
+    grip, tray = task.hold(world.data, rot), world.data.body("tray").xpos
+    lift = [0, 0, max(0.12 * s, 0.05 * s + 0.6 * task.small.height)]
+    # The tray is as wide any way, so the wrist can turn back to where it is comfortable.
+    put = tray + [0, 0, task.small.height / 2 + task.up + 0.012] + task.beside * rot[:, 1] * [1, 1, 0]
+    return [
+        Waypoint(grip.pos + lift, grip.rot, 0, 1.2),
+        Waypoint(grip.pos, grip.rot, 0, 1.0),
+        Waypoint(grip.pos, grip.rot, 1, 0.8),
+        Waypoint(grip.pos + lift, grip.rot, 1, 1.0),
+        Waypoint(put + lift, rot, 1, 1.4),
+        Waypoint(put, rot, 1, 0.9),
+        Waypoint(put, rot, 0, 0.5),
+        Waypoint(put + lift, rot, 0, 0.7),
+    ]
+
+
 def plan_pour(world: World, _rot: np.ndarray) -> list[Waypoint]:
     s = world.robot.size
     cup, bowl = world.data.body("cup").xpos.copy(), world.data.body("bowl").xpos.copy()
@@ -215,7 +233,7 @@ PLANS = {
 def plan(world: World) -> list[list[Waypoint]]:
     """What each arm's tool should do, from where the scene is now."""
     rots = [r for _, r in world.commanded()]
-    out = PLANS[world.task.name](world, *rots)
+    out = PLANS.get(world.task.name, plan_thing)(world, *rots)
     return [out] if len(rots) == 1 else list(out)
 
 

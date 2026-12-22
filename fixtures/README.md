@@ -9,6 +9,7 @@ Small, synthetic, committed on purpose. **No real scans ever go in this repo**
 | `desk.voxel.json` + `.bin` | PlayCanvas sparse voxel octree at 2 cm (engine frame) | `splat-transform desk.ply --voxel-size 0.02 desk.voxel.json` |
 | `desk.gravity.json` | Gravity vector in the capture frame (`source: synthetic`) | `bonk fixture` |
 | `desk.objects.json` | Object table (world frame): desk, keyboard, mug, books, monitor | `bonk fixture` |
+| `room.bonk` | A synthetic phone scan of a messy room, its objects told apart, for the Lab's tests | `bonk scan-fixture --clutter -o room.bonkcap`, then `bonk fuse room.bonkcap --cell 0.012 -o fixtures/room.bonk` |
 | `desk.bonk` | The same desk as a bundle, for the [Lab](../docs/LAB.md)'s tests | `bonk import fixtures/desk.spz --gravity fixtures/desk.gravity.json -o fixtures/desk.bonk` |
 
 `crates/bonk-scene/tests/interop.rs` checks that the upstream SPZ decodes to

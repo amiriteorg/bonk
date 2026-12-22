@@ -91,7 +91,8 @@ CI or a recording proves it.
 | Robots and tasks that do not go together | 46 of the 136 pairs fail at least 1 of 4 layouts, mostly small arms ([grid](LAB.md#robots-and-tasks)). Some may work by hand; the page marks them. |
 | Lab, tried by people | **None yet.** Control modes were compared with a simulated operator. The keyboard and a simulated gamepad were tested in a headless browser, a real gamepad not at all. |
 | Assisted mode on a real robot | Uses the simulator's object positions. A camera would have to find them. |
-| Lab in a real scan | None made with Bonk Scan has been tried, only synthetic ones and three public captures of real rooms (by hand, at a guessed scale). A cluttered room may have no free spot. The scan's objects cannot be picked up. At most 400,000 splats are drawn. |
+| Lab in a real scan | None made with Bonk Scan has been tried, only synthetic ones and three public captures of real rooms (by hand, at a guessed scale). A cluttered room may have no free spot. At most 400,000 splats are drawn. |
+| Things picked up from a scan | Only synthetic scans tried. On real ones most "objects" are still segmentation scraps, so the list will have odd entries. Rigid only: socks and towels are left out. Hollows are filled, so nothing can be poured from a scanned mug, or held by its rim. The solid shape was never compared with a real object's. The spot where the thing was scanned shows as a hole. |
 | Humanoid | The G1's arms only: no walking or balance, and two-finger grippers instead of its hands. |
 | Two phones, one for each hand | Not started. One phone drives one arm at a time, or both mirrored. |
 | Modes on the phone | The control mode is chosen on the computer. |

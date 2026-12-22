@@ -1,27 +1,35 @@
 """Your own room as the background: reads a `.bonk` scan and finds a place in it for the arm.
 
-What you see is the scan's splats (splats.py). What the arm bumps into is the scan's voxels, merged into boxes. The task's own
-objects are added on top; the things in the scan stay part of the room.
+What you see is the scan's splats (splats.py). What the arm bumps into is the scan's voxels, merged
+into boxes. The task's own objects are added on top. The things in the scan stay part of the room,
+except the one the task is about (things.py).
 """
 
 from __future__ import annotations
 
+import colorsys
 import gzip
 import hashlib
 import json
 import math
+import re
 import struct
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import mujoco
 import numpy as np
 
+from .robots import ROBOTS
 from .splats import Splats
+from .tasks import TASKS, Task
+from .things import PickThing, Thing, fit
 
 TABLE_HEIGHT = 0.72
 SHOWN = 400_000  # splats; sorting them takes a few milliseconds a picture
+MOST = 24
+FURNITURE = 0.5  # metres; nothing this long is picked up with one hand
 UPRIGHT = np.array([[1.0, 0, 0], [0, 0, -1], [0, 1, 0]])  # Bonk is y up, robots are z up
 
 
@@ -35,8 +43,9 @@ class Spot:
 
 
 class Room:
-    def __init__(self, name: str, sha: str, occupied: np.ndarray, origin: np.ndarray, cell: float, splats: dict):
-        self.name, self.sha, self.occupied, self.origin, self.cell, self.splats = name, sha, occupied, origin, cell, splats
+    def __init__(self, name: str, sha: str, occupied: np.ndarray, origin: np.ndarray, cell: float, splats: dict, objects: list[dict] = ()):
+        """`splats["object"]` says which of `objects` each one belongs to, 0 for none."""
+        self.name, self.sha, self.occupied, self.origin, self.cell, self.splats, self.objects = name, sha, occupied, origin, cell, splats, objects
 
     @classmethod
     def load(cls, path: Path) -> Room:
@@ -69,7 +78,64 @@ class Room:
         occupied = grid.transpose(2, 0, 1)[:, ::-1, :]  # (x, y, z) -> (x, -z, y)
         origin = np.array([x0, -(z0 + nz * cell), y0])
         splats = read_splats(gzip.decompress(chunk(manifest["splats"], "spz-v3")))
-        return cls(Path(path).stem, hashlib.sha256(data).hexdigest(), occupied, origin, cell, splats)
+        objects = manifest.get("objects") or []
+        if ids := manifest.get("object_ids"):
+            splats["object"] = np.frombuffer(zlib.decompress(chunk(ids, "u16le-deflate"), -15), "<u2")
+        else:
+            splats["object"], objects = np.zeros(len(splats["pos"]), np.uint16), []
+        return cls(Path(path).stem, hashlib.sha256(data).hexdigest(), occupied, origin, cell, splats, objects)
+
+    # ---- the things in it ----
+
+    def things(self) -> list[Thing]:
+        """What could be picked up, if it is not too large: not furniture, and not cloth, which has
+        no shape of its own."""
+        out = []
+        for o in self.objects:
+            pick = (self.splats["object"] == o["id"]) & (self.splats["alpha"] > 0.1)
+            if not o["movable"] or pick.sum() < 40 or re.search("fabric|cloth|sock|towel|shirt|blanket", o["label"], re.I):
+                continue
+            p = self.splats["pos"][pick] @ UPRIGHT.T
+            low, high = np.percentile(p, 2, axis=0), np.percentile(p, 98, axis=0)
+            corner = np.array([*(low + high)[:2] / 2, low[2]])
+            mass = o.get("mass_override_kg") or (o.get("mass_kg") or {}).get("mean") or 0.2
+            label = o["label"]
+            if label in ("object", "unknown", ""):  # nobody has said what it is
+                label = f"{colour(np.median(self.splats['rgb'][pick], 0))} object"
+            thing = Thing.seen(o["id"], label, float(mass), corner, np.maximum(p - corner, [-np.inf, -np.inf, 0]))
+            if thing.long < FURNITURE:
+                out.append(thing)
+        return out
+
+    def tasks(self) -> dict[str, type[Task]]:
+        """One for each thing that some robot can pick up, by name; those that can be picked up at
+        their real size come first. Real scans have many scraps in them, so not more than `MOST`."""
+        size = {t.id: max((f[0].scale for r in ROBOTS.values() if (f := fit(t, r))), default=0) for t in self.things()}
+        things = sorted((t for t in self.things() if size[t.id]), key=lambda t: -size[t.id])[:MOST]
+        labels = [t.label for t in things]
+        out = {}
+        for thing in things:
+            label = thing.label if labels.count(thing.label) == 1 else f"{thing.label} {thing.id}"
+            name = _slug(f"{self.name} {label}") if _slug(label) else _slug(f"{self.name} {thing.id}")
+            out[name] = type("Pick", (PickThing,), {"name": name, "prompt": f"Put the {label} in the tray", "thing": replace(thing, label=label)})
+        return out
+
+    def without(self, thing: Thing) -> Room:
+        """The room once it has been picked up."""
+        o = next(o for o in self.objects if o["id"] == thing.id)
+        occupied, n = self.occupied.copy(), np.array(self.occupied.shape)
+        if o.get("voxels"):
+            k = np.array(o["voxels"])
+            k = np.column_stack([k[:, 0], n[1] - 1 - k[:, 2], k[:, 1]])
+            k = k[((k >= 0) & (k < n)).all(1)]
+        else:
+            low, high = (np.array(o["bounds"][e]) for e in ("min", "max"))
+            low, high = np.array([low[0], -high[2], low[1]]), np.array([high[0], -low[2], high[1]])
+            k = np.argwhere(occupied)
+            at = self.origin + (k + 0.5) * self.cell
+            k = k[((at > low) & (at < high)).all(1)]
+        occupied[tuple(k.T)] = False
+        return Room(self.name, self.sha, occupied, self.origin, self.cell, self.splats, self.objects)
 
     # ---- finding a place ----
 
@@ -194,17 +260,49 @@ class Room:
             out.append((ends.min(0), ends.max(0)))
         return out
 
-    def splats_for(self, spot: Spot, clear: tuple[np.ndarray, np.ndarray]) -> Splats:
-        """The room as it looks, in the arm's frame, without what was in the arm's way."""
+    def splats_for(self, spot: Spot, clear: tuple[np.ndarray, np.ndarray], thing: Thing | None = None) -> Splats:
+        """The room as it looks, in the arm's frame, without what was in the arm's way. After those
+        come the splats of `thing`, in its own frame and at its own scale."""
         s = self.splats
         turn = spot.rot @ UPRIGHT
         pos = s["pos"] @ turn.T + spot.pos
-        pick = np.flatnonzero((s["alpha"] > 0.02) & ~_within(pos, *clear))
+        mine = s["object"] == thing.id if thing else np.zeros(len(pos), bool)
+        gone = mine | self._smear(mine) if thing else mine
+        pick = np.flatnonzero((s["alpha"] > 0.02) & ~_within(pos, *clear) & ~gone)
         if len(pick) > SHOWN:  # keep those that cover the most of what the arm's cameras see
             away = np.clip(np.linalg.norm(pos[pick], axis=1), 0.5, None)
             covers = s["alpha"][pick] * np.sort(s["size"][pick], 1)[:, 1:].prod(1) / away**2
             pick = pick[np.argpartition(-covers, SHOWN)[:SHOWN]]
-        x, y, z, w = s["rot"][pick].T
+        middle = (clear[0] + clear[1]) / 2 * [1, 1, 0.3]
+        radius = 0.75 * float(np.linalg.norm(clear[1] - clear[0]))
+        parts = [(pos[pick], self._spread(pick, turn), pick)]
+        if thing:
+            own = np.flatnonzero(mine & (s["alpha"] > 0.02))
+            parts.append(((s["pos"][own] @ UPRIGHT.T - thing.corner) * thing.scale, self._spread(own, UPRIGHT) * thing.scale**2, own))
+        at, spread, which = (np.concatenate(x) for x in zip(*parts))
+        return Splats(at, spread, np.column_stack([s["rgb"], s["alpha"]])[which], (middle, radius), len(pick))
+
+    def _smear(self, mine: np.ndarray) -> np.ndarray:
+        """Splats that belong to nothing, but are right beside those of a thing, and are above what it
+        stands on or have its colour: its blurred edge, which would stay behind."""
+        s = self.splats
+        p = s["pos"] @ UPRIGHT.T
+        low = p[mine].min(0) - 0.04
+        k = np.floor((p - low) / 0.02).astype(int)
+        size = k[mine].max(0) + 3
+        inside = ((k >= 0) & (k < size)).all(1)
+        near = np.zeros(size, bool)
+        near[tuple(k[mine].T)] = True
+        for axis in range(3):  # and the cells around those
+            near = near | np.roll(near, 1, axis) | np.roll(near, -1, axis)
+        out = np.zeros(len(p), bool)
+        out[inside] = near[tuple(k[inside].T)]
+        own = np.abs(s["rgb"] - np.median(s["rgb"][mine], 0)).max(1) < 0.3
+        return out & (s["object"] == 0) & (own | (p[:, 2] > np.percentile(p[mine, 2], 2) + 0.012))
+
+    def _spread(self, pick: np.ndarray, turn: np.ndarray) -> np.ndarray:
+        """The covariance of these splats, turned."""
+        x, y, z, w = self.splats["rot"][pick].T
         axes = np.stack(
             [
                 1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
@@ -212,14 +310,38 @@ class Room:
                 2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y),
             ], -1,
         ).reshape(-1, 3, 3)  # fmt: skip
-        middle = (clear[0] + clear[1]) / 2 * [1, 1, 0.3]
-        radius = 0.75 * float(np.linalg.norm(clear[1] - clear[0]))
-        half = np.einsum("ij,njk->nik", turn, axes) * s["size"][pick][:, None, :]
-        return Splats(pos[pick], half @ half.transpose(0, 2, 1), np.column_stack([s["rgb"], s["alpha"]])[pick], (middle, radius))
+        half = np.einsum("ij,njk->nik", turn, axes) * self.splats["size"][pick][:, None, :]
+        return half @ half.transpose(0, 2, 1)
+
+
+def _slug(text: str) -> str:
+    return re.sub("[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+def enter(path: Path | None) -> Room | None:
+    """Load a scan, and add what can be done with the things in it to the tasks."""
+    if path is None:
+        return None
+    room = Room.load(path)
+    TASKS.update(room.tasks())
+    return room
 
 
 def _within(p: np.ndarray, low: np.ndarray, high: np.ndarray) -> np.ndarray:
     return ((p > low) & (p < high)).all(1)
+
+
+def colour(rgb: np.ndarray) -> str:
+    """What people would call it."""
+    hue, saturation, value = colorsys.rgb_to_hsv(*(float(c) for c in rgb))
+    if value < 0.18:
+        return "black"
+    if saturation < 0.18:
+        return "white" if value > 0.75 else "grey"
+    if 15 < hue * 360 < 50 and value < 0.65:
+        return "brown"
+    names = ((15, "red"), (42, "orange"), (68, "yellow"), (165, "green"), (255, "blue"), (290, "purple"), (340, "pink"), (361, "red"))
+    return next(name for end, name in names if hue * 360 < end)
 
 
 def read_splats(raw: bytes) -> dict[str, np.ndarray]:

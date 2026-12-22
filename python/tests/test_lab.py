@@ -15,20 +15,22 @@ from bonk_teleop.app import SimApp
 from bonk_teleop.demos import Demo, Replay, run
 from bonk_teleop.desk import DeskHand
 from bonk_teleop.link import PhoneLink
-from bonk_teleop.policies import Learned, Taught
+from bonk_teleop.policies import Learned, Script, Taught
 from bonk_teleop.modes import MODES, Assist, Goal
 from bonk_teleop.multiply import missed, multiply
 from bonk_teleop.protocol import PoseSample
 from bonk_teleop.sim.fit import from_file
 from bonk_teleop.sim.robots import ROBOTS, fetch
-from bonk_teleop.sim.room import Room
+from bonk_teleop.sim.room import Room, colour, enter
 from bonk_teleop.sim.splats import Splats
 from bonk_teleop.sim.tasks import TASKS
+from bonk_teleop.sim.things import Thing, fit
 from bonk_teleop.sim.world import World
 from bonk_teleop.teleop import TeleopMapper
 from human import attempt
 
 SCAN = Path(__file__).parents[2] / "fixtures/desk.bonk"
+THINGS = Path(__file__).parents[2] / "fixtures/room.bonk"  # its objects told apart
 IDENTITY = np.array([0, 0, 0, 1.0])
 
 
@@ -480,9 +482,42 @@ def test_recordings_of_your_own_arm_are_multiplied(shown, tmp_path, monkeypatch)
     assert multiply(source, tmp_path / "many", 2, robot=str(mine), jobs=2)[0] == 2
 
 
+@pytest.mark.parametrize("robot", ["so101", "g1"])
+def test_one_recording_works_on_robots_of_other_sizes(shown, robot):
+    demo = Demo.all(shown / "cube")[0]
+    world = scene(robot)
+    for seed in range(4):
+        world.rng = np.random.default_rng(seed)
+        world.reset()
+        assert run(Replay(demo, world), world), seed
+
+
 def test_nothing_is_left_behind_when_nothing_worked(shown, tmp_path):
-    assert multiply(shown / "cube", tmp_path / "many", 1, robot="so101", jobs=4)[0] == 0
+    source = tmp_path / "source"
+    shutil.copytree(shown / "cube", source)
+    for path in (source / "bonk").iterdir():
+        columns = dict(np.load(path))
+        columns["grip"] = np.zeros_like(columns["grip"])  # it never closes
+        np.savez_compressed(path, **columns)
+    assert multiply(source, tmp_path / "many", 1, jobs=4)[0] == 0
     assert not list((tmp_path / "many").iterdir())
+
+
+def test_recordings_are_multiplied_in_the_room_they_were_made_in(tmp_path, lab):
+    task = next(n for n in enter(THINGS).tasks() if "red" in n)
+    room = Room.load(THINGS)
+    one = lab(scene("panda", task, seed=1, room=room), dataset=tmp_path / "one")
+    one.go(0.2, {"t": "record"}, {"t": "policy", "name": "script"})
+    one.go(one.app.policy.seconds + 0.5)
+    one.go(0.5, {"t": "save"})
+    one.app.close()
+    assert multiply(tmp_path / "one", tmp_path / "many", 2, jobs=2, room=THINGS)[0] == 2
+    with np.load(tmp_path / "many/bonk/episode_000000.npz") as f:
+        assert json.loads(str(f["about"]))["room"] == room.sha
+    TASKS.pop(task)
+    with pytest.raises(ValueError, match="--room"):
+        multiply(tmp_path / "one", tmp_path / "more", 1)
+    enter(THINGS)
 
 
 # ---- scans ----
@@ -585,6 +620,140 @@ def test_a_damaged_or_foreign_scan_is_refused(tmp_path):
     (tmp_path / "b.bonk").write_bytes(b"hello, this is not a scan")
     with pytest.raises(ValueError, match="not a Bonk scan"):
         Room.load(tmp_path / "b.bonk")
+
+
+# ---- things in a scan ----
+
+
+@pytest.fixture(scope="module")
+def room():
+    return enter(THINGS)
+
+
+def scripted(world, before=None):
+    policy = Script()
+    policy.begin(world)
+    for i in range(int((policy.seconds + 0.5) / world.CONTROL_DT)):
+        if before:
+            before(i * world.CONTROL_DT)
+        policy.step(world)
+    return world.progress() >= 1
+
+
+def test_the_things_in_a_scan_are_tasks_but_furniture_and_cloth_are_not(room):
+    tasks = {t.prompt: t for t in room.tasks().values()}
+    assert {"Put the red object in the tray", "Put the ball in the tray"} <= tasks.keys()  # a mug nobody has named, and a ball
+    assert not any("fabric" in p for p in tasks) and all(t.thing.long < 0.5 and t.name in TASKS for t in tasks.values())
+    assert len(room.objects) == 10 and len(tasks) == 4  # two socks, a keyboard, a monitor and two scraps of wall are not
+
+
+@pytest.mark.parametrize("robot,thing", [("panda", "red-object"), ("panda", "ball"), ("panda", "white-object-10"), ("so101", "red-object"), ("g1", "ball"), ("ur5e", "red-object")])
+def test_a_scanned_thing_can_be_picked_up(room, robot, thing):
+    world = scene(robot, f"room-{thing}", room=room)
+    for seed in range(2):
+        world.rng = np.random.default_rng(seed)
+        world.reset()
+        assert scripted(world), seed
+
+
+def test_a_scanned_thing_can_be_picked_up_by_hand(room):
+    """With help, too: the way to hold it is one of the goals."""
+    for mode in ("follow", "assist"):
+        assert attempt(scene(task="room-red-object", room=room), mode, misjudge=0.01)[0]
+
+
+def test_a_thing_is_drawn_where_it_is_and_no_longer_where_it_was(room):
+    world = scene(task="room-red-object", room=room)
+    thing, splats = world.task.small, world.splats
+    own = splats.pos[splats.fixed :]
+    assert len(own) == (room.splats["object"] == thing.id).sum() and splats.fixed + len(own) <= len(room.splats["pos"])
+    assert room.without(thing).occupied.sum() < room.occupied.sum()
+    camera = world.data.camera("front")
+
+    def red():
+        """Where it is seen, and where it should be, in pixels."""
+        seen = world.render("front").astype(int)
+        y, x = np.nonzero(seen[..., 0] > 2.2 * seen[..., 1:].max(2) + 20)
+        right, up, back = camera.xmat.reshape(3, 3).T @ (world.data.body("thing").xpos - camera.xpos)
+        focal = 240 / np.tan(np.radians(world.model.camera("front").fovy[0]) / 2)
+        return np.array([x.mean(), y.mean()]), np.array([320 - focal * right / back, 240 + focal * up / back])
+
+    first, should = red()
+    assert np.linalg.norm(first - should) < 12
+    world.task._place(world.model, world.data, "thing", 0.42, 0.05, 0.25, 2.0)
+    mujoco.mj_forward(world.model, world.data)
+    second, should = red()
+    assert np.linalg.norm(second - should) < 12 and np.linalg.norm(second - first) > 60
+
+
+def test_a_carried_thing_is_blended_in_the_right_order(room):
+    """Sorting it by itself and slipping it in gives the same order as sorting everything."""
+    world = scene(task="room-ball", room=room)
+    world.render("front")
+    splats, order = world.splats, None
+    view, slopes = splats._orders[-1][:2]
+    order = splats._order(view, slopes)[::4] // 4
+    at = splats.pos.copy()
+    at[splats.fixed :] = at[splats.fixed :] @ splats._carried[:3, :3].T + splats._carried[:3, 3]
+    z = -(at @ view[:3, :3].T + view[:3, 3])[order, 2]
+    assert (order >= splats.fixed).sum() > 100 and (np.diff(z) < 1e-3 * z[1:]).all()
+
+
+def ring(radius, height, seen=360):
+    """A can, of which the lower half was only seen from some sides."""
+    a, z = np.meshgrid(np.radians(np.arange(0, 360, 5)), np.linspace(0, height, 40))
+    keep = (z > height / 2) | (a <= np.radians(seen))
+    return np.stack([radius * np.cos(a[keep]), radius * np.sin(a[keep]), z[keep]], 1)
+
+
+def test_a_thing_is_gripped_across_its_narrow_side_and_made_smaller_only_if_it_must_be():
+    panda = ROBOTS["panda"]
+    can = Thing.seen(1, "can", 0.3, np.zeros(3), ring(0.03, 0.1))
+    small, at, _, wide = fit(can, panda)
+    assert small.scale == 1 and wide == pytest.approx(0.06, abs=0.003) and np.abs(at[:2]).max() < 0.003 and 0.04 < at[2] < 0.07
+    box = Thing.seen(2, "box", 0.3, np.zeros(3), ring(0.03, 0.05) * [1, 2.2, 1])
+    small, _, angle, _ = fit(box, panda)
+    assert small.scale == 1 and np.degrees(angle) == pytest.approx(0, abs=8)
+    big, _, _, wide = fit(Thing.seen(3, "tin", 1.0, np.zeros(3), ring(0.06, 0.1)), panda)
+    assert 0.4 < big.scale < 0.6 and wide <= 0.8 * panda.opens and big.mass == pytest.approx(big.scale**3)
+    assert fit(Thing.seen(4, "panel", 1.0, np.zeros(3), ring(0.03, 0.3) * [1, 0.1, 1]), panda) is None
+
+
+def test_a_side_that_was_not_seen_is_filled_in():
+    half = Thing.seen(1, "can", 0.3, np.zeros(3), ring(0.03, 0.1, seen=90))
+    assert np.ptp(half.slices[0][2], 0).min() > 0.04
+
+
+def test_colours_have_names():
+    names = {(0.8, 0.1, 0.1): "red", (0.9, 0.9, 0.88): "white", (0.05, 0.05, 0.05): "black", (0.45, 0.28, 0.15): "brown", (0.1, 0.2, 0.8): "blue"}
+    assert {rgb: colour(rgb) for rgb in names} == names
+
+
+def test_a_thing_needs_its_scan(room):
+    with pytest.raises(ValueError, match="--room"):
+        scene(task="room-ball")
+    with pytest.raises(ValueError, match="pick up"):
+        scene("so101", "room-ball", room=room)
+
+
+@pytest.mark.parametrize("robot", ROBOTS)
+def test_every_tool_points_out_of_its_gripper(robot):
+    """z is out, and the fingers close along y. First person relies on it, and so does every grip that is not square."""
+    arm = scene(robot).arms[0]
+    m, d = arm.model, arm.ik.data
+    rot = arm.ik.forward()[1]
+    assert rot[2, 2] < -0.9
+    d.qpos[arm.gripper_qadr] = arm.model.qpos0[arm.gripper_qadr]
+    tips = []
+    for unit in (0.0, 1.0):
+        lo, hi = arm.robot.grip_qpos
+        d.qpos[arm.grip_qadr] = lo + unit * (hi - lo)
+        mujoco.mj_kinematics(m, d)
+        body = m.jnt_bodyid[[j for j in range(m.njnt) if m.jnt_qposadr[j] == arm.grip_qadr][0]]
+        geoms = [g for g in arm.finger_geoms if m.geom_bodyid[g] == body] or [g for g in range(m.ngeom) if m.geom_bodyid[g] == body]
+        tips.append(np.mean([d.geom_xpos[g] for g in geoms], 0))
+    moved = np.abs(rot.T @ (tips[1] - tips[0]))
+    assert moved[1] > moved[0]
 
 
 # ---- your own arm ----

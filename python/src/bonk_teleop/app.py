@@ -373,6 +373,7 @@ class SimApp:
             "can_change": self.dataset is None or self.library is not None,
             "folder": str(self.dataset) if self.dataset else "",
             "trained": bool(self.trained),
+            "remark": self.world.task.remark,
         }
         state = (
             self.recording, self.episodes, target.active, target.reason, self.note, round(progress, 2),

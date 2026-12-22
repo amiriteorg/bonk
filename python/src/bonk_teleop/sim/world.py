@@ -48,9 +48,14 @@ class World:
 
     def __init__(self, robot: Robot, task_type: type[Task], seed: int | None = None, arms: int | None = None, room: Room | None = None):
         arms = arms or task_type.arms
+        thing = getattr(task_type, "thing", None)
+        if thing:
+            if room is None:
+                raise ValueError(f"{task_type.prompt!r} needs the scan it is in: add --room")
+            room = room.without(thing)
         if arms == 2:
             robot = replace(robot, center=(robot.center[0], 0.0))
-        self.robot, self.task = robot, task_type(robot.center, robot.size)
+        self.robot, self.task = robot, task_type.for_robot(robot)
         s, cx = robot.size, robot.center[0]
         # Beside and behind the arm: "away from me" on the phone is "into the picture".
         eye, look = np.array([cx - 0.62 * s, -0.95 * s, 0.68 * s]), np.array([cx + 0.02 * s, 0.03 * s, 0.05 * s])
@@ -92,7 +97,8 @@ class World:
                 spec.geom("table").group = 3  # it is level with the scanned one, which is what you see
             clear = np.array([back, -ty, 0.004]), np.array([front, ty, 0.8 * s])
             room.furnish(spec, spot, clear, 1.3 * (front - back))
-        self.splats = room.splats_for(spot, clear) if room else None
+        self.task.finish(spec)
+        self.splats = room.splats_for(spot, clear, self.task.small if thing else None) if room else None
         self.model = m = spec.compile()
         self.data = mujoco.MjData(m)
         self.rng = np.random.default_rng(seed)
@@ -191,7 +197,7 @@ class World:
             self._renderer = mujoco.Renderer(self.model, 480, 640)
         self._renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = not self.room_sha or camera == "front"
         self._renderer.update_scene(self.data, camera=self._camera(camera))
-        return self.splats.render(self._renderer, self.model, self.data) if self.splats else self._renderer.render()
+        return self._picture(self._renderer)
 
     def orbit(self, azimuth: float, elevation: float, distance: float, markers=()) -> np.ndarray:
         """720x960 RGB from a camera the viewer can turn. `markers` are (position, radius, rgba)
@@ -209,7 +215,14 @@ class World:
                 size, turn = np.array([radius, 0, 0]), np.eye(3).ravel()
                 mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_SPHERE, size, np.asarray(pos, float), turn, np.array(rgba, np.float32))
                 scene.ngeom += 1
-        return self.splats.render(self._wide, self.model, self.data) if self.splats else self._wide.render()
+        return self._picture(self._wide)
+
+    def _picture(self, renderer: mujoco.Renderer) -> np.ndarray:
+        if not self.splats:
+            return renderer.render()
+        if hasattr(self.task, "pose"):
+            self.splats.carry(*self.task.pose(self.data))
+        return self.splats.render(renderer, self.model, self.data)
 
     def _camera(self, name: str) -> str:
         if name == "front":

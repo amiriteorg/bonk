@@ -9,7 +9,7 @@ simulated on your computer. Drive with your phone, or with a keyboard or gamepad
 cd python
 uv run bonk-teleop lab                                  # opens the page
 uv run bonk-teleop lab --robot g1 --task lift           # start with the humanoid
-uv run bonk-teleop lab --room ~/bonk-scans/desk.bonk    # in a room you scanned
+uv run bonk-teleop lab --room ~/bonk-scans/desk.bonk    # in a room you scanned, with the things in it
 uv run bonk-teleop lab --robot path/to/my_arm.xml       # your own arm
 ```
 
@@ -98,7 +98,8 @@ object it is about, and keeps the result only if the task succeeds in simulation
 ([MimicGen](https://arxiv.org/abs/2310.17596)). `--robot ur5e` replays it on another arm. From one
 Panda recording, 20 of 20 new layouts worked for each of the cube, stack, insert, drawer, pour,
 handover and lift tasks, and 20 of 20 on a UR5e (cube), a Gen3 (stack) and an xArm7 (insert). It
-does **not** carry over to the much smaller SO-101 (0 of 20).
+also carries over to robots of other sizes: 20 of 20 for the cube on the SO-101, SO-100, Piper,
+reBot and G1.
 
 `train` is LeRobot's [ACT](https://arxiv.org/abs/2304.13705), and saves an ordinary LeRobot
 checkpoint. It sees only the cameras and the joints.
@@ -137,13 +138,47 @@ otherwise on the floor with its own table. The scan is drawn as real Gaussian sp
 picture as the robot: they hide each other, and the robot throws a shadow on the scan (the idea
 of [SplatSim](https://arxiv.org/abs/2409.10161)). It is solid where it was scanned. **Recordings made this way show your room**: think before sharing them.
 
-The things in the scan cannot be picked up; the task brings its own. Besides the synthetic desk
-and room, it was tried on three public captures of real rooms. Robots did the cube task in a
-living room and on a kitchen table. The third, a cluttered counter, had no clear spot, and the
-Lab says so. No scan made with Bonk Scan has been tried yet.
+Besides the synthetic desk and room, it was tried on three public captures of real rooms. Robots
+did the cube task in a living room and on a kitchen table. The third, a cluttered counter, had no
+clear spot, and the Lab says so. No scan made with Bonk Scan has been tried yet.
+
+### Pick up your own things
+
+![A Unitree G1 putting a mug from the scan in a tray; behind it, the gap on the desk where the mug was scanned](lab-thing.jpg)
+
+Bonk tells the things in a scan apart from the furniture ([ADR-0006](adr/0006-objects.md)). With
+`--room`, each of them is a task: "Put the mug in the tray". It is set on the table in front of the
+robot, a little differently each time, and is gone from where you scanned it.
+
+- **It looks** as it was scanned: its own splats, which move and turn with it.
+- **It is solid** where the scan saw it: a stack of slices, each as wide as the thing is at that
+  height. Hollows, like the inside of a mug, are filled. What the scan did not see is guessed.
+- **It weighs** what Bonk estimated from its size and material, or what you said with
+  `bonk override`. The grip is across the narrowest part that fits.
+- **Too wide for the gripper?** Then it is drawn smaller, down to 35%, and the page says so. A Panda
+  opens 8 cm, so this is common. **A recording of a shrunken mug is not a recording of your mug.**
+- **It is called** what you or your phone named it, or else by its colour, "the red object".
+
+```sh
+uv run bonk-teleop lab --room ../fixtures/room.bonk --task room-red-object
+uv run bonk-teleop multiply ~/bonk-lab/panda-room-red-object ~/mugs --room ../fixtures/room.bonk --push
+```
+
+`multiply` and `eval` take `--room` as well, so the pictures a policy learns from show the room.
+
+That synthetic room has four things to pick up. In 56 of the 68 pairs of robot and thing the gripper
+is large enough; there the script does the task on 4 of 4 layouts in 53. The ARX L5's bare fingertips
+slip off the mug (0 of 4), and the SO-100 and G1 each miss one layout of one thing. One Panda
+recording of the mug worked on 20 of 20 layouts on each of the SO-101, SO-100, UR5e, reBot and G1.
+
+The idea of multiplying one demonstration with scanned objects is from
+[Real2Render2Real](https://arxiv.org/abs/2505.09601), which has no physics; here the grasp has to
+hold. Left out: cloth (socks, towels), anything over half a metre, flat things under 1.5 cm, and
+thin scraps that would not stand up. At most 24 things are listed, those that fit at their real
+size first.
 
 ## Checked by
 
-`python/tests/test_lab.py` (modes, keyboard, taking over, nudging, switching, scans, splats, multiplying,
-your own arm), `test_sim.py` (robots and tasks; `BONK_TELEOP_ALL=1` runs all that work) and
+`python/tests/test_lab.py` (modes, keyboard, taking over, nudging, switching, scans, splats, things in
+a scan, multiplying, your own arm), `test_sim.py` (robots and tasks; `BONK_TELEOP_ALL=1` runs all that work) and
 `test_lerobot_compat.py` (a policy trains, saves and runs). What is missing is in [GAPS](GAPS.md).

@@ -19,8 +19,8 @@ def _parser() -> argparse.ArgumentParser:
     ):
         s = sub.add_parser(name, help=text)
         s.add_argument("--robot", default="panda", help="a name from `bonk-teleop robots`, or your own arm's MJCF file")
-        s.add_argument("--task", default="cube", help="a name from `bonk-teleop robots`")
-        s.add_argument("--room", type=Path, metavar="FILE.bonk", help="put the table in a room scanned with Bonk")
+        s.add_argument("--task", default="cube", help="a name from `bonk-teleop robots`, or with --room a thing in it")
+        s.add_argument("--room", type=Path, metavar="FILE.bonk", help="put the table in a room scanned with Bonk, and pick up the things in it")
         s.add_argument("--seed", type=int, help="make the object placement repeatable")
         s.add_argument("--port", type=int, default=8765)
         s.add_argument("--phone-camera", action="store_true", help="also record the phone's own camera")
@@ -43,6 +43,7 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("target", type=Path, help="where to put the new one")
     s.add_argument("--count", type=int, default=50, help="how many episodes to make (default 50)")
     s.add_argument("--robot", help="another robot than the one it was recorded with, or your own arm's .xml file")
+    s.add_argument("--room", type=Path, metavar="FILE.bonk", help="the scan it was recorded in, or another")
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--jobs", type=int, default=0, help="processes to use (default: half the processor cores)")
     s.add_argument("--push", action="store_true", help="shove the arm and start from missed grasps now and then, so that a policy learns to recover")
@@ -55,6 +56,7 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("policy", type=Path, help="a folder from `train`, or a dataset to replay (`Your demonstrations`)")
     s.add_argument("--robot", help="default: what it was made with")
     s.add_argument("--task")
+    s.add_argument("--room", type=Path, metavar="FILE.bonk", help="the scan it was trained in")
     s.add_argument("--episodes", type=int, default=50)
     s.add_argument("--seed", type=int, default=10_000, help="of the first layout; training used others")
     return p
@@ -70,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "multiply":
             from .multiply import multiply
 
-            made, tried = multiply(args.source, args.target, args.count, args.robot, args.seed, args.jobs, args.push)
+            made, tried = multiply(args.source, args.target, args.count, args.robot, args.seed, args.jobs, args.push, args.room)
             print(f"{made} episodes in {args.target}. {made} of {tried} replays did the task; the rest were thrown away.")
             return 0 if made else 1
         if args.command == "train":
@@ -81,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "eval":
             from .learn import evaluate
 
-            done = evaluate(args.policy, args.robot, args.task, args.episodes, args.seed)
+            done = evaluate(args.policy, args.robot, args.task, args.episodes, args.seed, args.room)
             print(f"{done} of {args.episodes} succeeded")
             return 0
         return _drive(args)
@@ -109,24 +111,22 @@ def _drive(args) -> int:
     from .app import SimApp
     from .link import PhoneLink, load_key
     from .sim.robots import ROBOTS, find, tested
+    from .sim.room import enter
     from .sim.tasks import TASKS
+    from .sim.things import fit
     from .sim.world import World
 
     demo, lab = args.command == "demo", args.command == "lab"
     if args.robot.endswith(".xml"):
         print("Working out how your arm moves...", flush=True)
     args.robot = find(args.robot).name
+    room = enter(args.room)
     if args.task not in TASKS:
         raise ValueError(f"No task called {args.task!r}. There are: {', '.join(TASKS)}")
     if not demo and args.policy and not (args.policy / "config.json").exists():
         raise ValueError(f"{args.policy} is not a trained policy")
     if demo and tested(args.robot, args.task) == 0:
         raise ValueError(f"The scripted operator cannot do {args.task!r} with this arm. See `bonk-teleop robots`.")
-    room = None
-    if args.room:
-        from .sim.room import Room
-
-        room = Room.load(args.room)
 
     link = PhoneLink(
         port=args.port,
@@ -143,6 +143,7 @@ def _drive(args) -> int:
         "robots": [{"name": r.name, "title": r.title, "joints": len(r.joints)} for r in ROBOTS.values()],
         "tasks": [{"name": t.name, "prompt": t.prompt, "arms": t.arms} for t in TASKS.values()],
         "tested": {r: {t: n for t in TASKS if (n := tested(r, t)) is not None} for r in ROBOTS},
+        "misfits": {r.name: [t.name for t in TASKS.values() if t.needs_room and not fit(t.thing, r)] for r in ROBOTS.values()},
         "modes": modes(),
         "room": room.name if room else "",
     }

@@ -56,13 +56,15 @@ def missed(world, seed: int) -> None:
 class _Worker:
     """One process with its own simulator."""
 
-    def __init__(self, source: Path, robot, tmp: Path, push: bool):
+    def __init__(self, source: Path, robot, tmp: Path, push: bool, room: Path | None):
         from .app import cameras
+        from .sim.room import enter
         from .sim.tasks import TASKS
         from .sim.world import World
 
+        scan = enter(room)
         self.demos, self.tmp, self.push = Demo.all(source), tmp, push
-        self.world = World(robot, TASKS[self.demos[0].task])
+        self.world = World(robot, TASKS[self.demos[0].task], room=scan)
         self.cameras = cameras(self.world)
 
     def make(self, seed: int):
@@ -125,10 +127,11 @@ def _make(seed: int):
     return _worker.make(seed)
 
 
-def multiply(source: Path, target: Path, count: int = 50, robot: str | None = None, seed: int = 0, jobs: int = 0, push: bool = False) -> tuple[int, int]:
+def multiply(source: Path, target: Path, count: int = 50, robot: str | None = None, seed: int = 0, jobs: int = 0, push: bool = False, room: Path | None = None) -> tuple[int, int]:
     """`push` shoves the arm off course now and then, and starts some episodes after a missed grasp. Returns how many episodes were made, and how many layouts were tried."""
     from .app import features
     from .sim.robots import find
+    from .sim.room import enter
     from .sim.tasks import TASKS
     from .sim.world import World
 
@@ -137,8 +140,11 @@ def multiply(source: Path, target: Path, count: int = 50, robot: str | None = No
         raise ValueError(f"{source} has no recordings that say where things were (bonk/episode_*.npz)")
     if len({d.task for d in demos}) > 1:
         raise ValueError("these recordings are of different tasks")
+    scan, task = enter(room), demos[0].task
+    if task not in TASKS:
+        raise ValueError(f"{task!r} is about something in a scan. Add --room and its .bonk file.")
     arm = find(robot or demos[0].robot)
-    world = World(arm, TASKS[demos[0].task])
+    world = World(arm, TASKS[task], room=scan)
     writer = DatasetWriter(target, FPS, features(world, False), world.robot.name)
     target.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(dir=target))
@@ -146,7 +152,7 @@ def multiply(source: Path, target: Path, count: int = 50, robot: str | None = No
     jobs = jobs or max(1, (os.cpu_count() or 2) // 2)
     try:
         # "spawn", because a graphics context does not survive a fork.
-        with mp.get_context("spawn").Pool(jobs, _start, (source, arm, tmp, push)) as pool:
+        with mp.get_context("spawn").Pool(jobs, _start, (source, arm, tmp, push, room)) as pool:
             for result in pool.imap(_make, range(seed, seed + limit)):  # in order, so a seed always gives the same dataset
                 tried += 1
                 if result:
