@@ -174,8 +174,8 @@ recording of the mug worked on 20 of 20 layouts on each of the SO-101, SO-100, U
 **From one recording of the scanned mug to a policy**, in the same way as for the cube (150 episodes
 with `--push`, 10,000 steps, one training run): 50 of 50 new layouts, and 23 of 24 after a missed
 grasp. Nudged 0.6 or 1.5 cm just before the grasp it did 12 of 12 each, but at 3.5 cm only 6 of 12,
-where the cube policy did 12 and 10 of 12. A mug that is 80% as wide as the gripper opens forgives
-less.
+where the cube policy did 12 and 10 of 12. Probably because the mug fills
+80% of the gripper's opening, which leaves less room for error.
 
 The idea of multiplying one demonstration with scanned objects is from
 [Real2Render2Real](https://arxiv.org/abs/2505.09601), which has no physics; here the grasp has to
