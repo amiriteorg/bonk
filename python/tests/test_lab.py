@@ -1,0 +1,409 @@
+"""The Lab: control modes, keyboard, policies and taking over, switching, scans, multiplying."""
+
+import asyncio
+import json
+import time
+from pathlib import Path
+
+import aiohttp
+import mujoco
+import numpy as np
+import pyarrow.parquet as pq
+import pytest
+from bonk_teleop.app import SimApp
+from bonk_teleop.demos import Demo, Replay, run
+from bonk_teleop.desk import DeskHand
+from bonk_teleop.link import PhoneLink
+from bonk_teleop.modes import MODES, Assist, Goal
+from bonk_teleop.multiply import multiply
+from bonk_teleop.protocol import PoseSample
+from bonk_teleop.sim.fit import from_file
+from bonk_teleop.sim.robots import ROBOTS, fetch
+from bonk_teleop.sim.room import Room
+from bonk_teleop.sim.tasks import TASKS
+from bonk_teleop.sim.world import World
+from bonk_teleop.teleop import TeleopMapper
+from human import attempt
+
+SCAN = Path(__file__).parents[2] / "fixtures/desk.bonk"
+IDENTITY = np.array([0, 0, 0, 1.0])
+
+
+def scene(robot="panda", task="cube", seed=0, **kw):
+    return World(ROBOTS[robot], TASKS[task], seed=seed, **kw)
+
+
+class Lab:
+    """The app without a browser: commands go in as if from the page."""
+
+    def __init__(self, port, world, **kw):
+        self.link = PhoneLink(port=port, key=bytes(16), host_ip="127.0.0.1")
+        self.app = SimApp(self.link, world, **kw)
+
+    def go(self, seconds, *commands):
+        for command in commands:
+            self.link.press(command)
+        self.app.run(seconds)
+
+    def hold(self, seconds, **hand):
+        for _ in range(round(seconds * 30)):
+            self.go(1 / 30, {"t": "hand", "hold": True, **hand})
+        self.link.press({"t": "hand"})
+
+    def at(self, arm=0):
+        return self.app.world.commanded()[arm][0]
+
+
+@pytest.fixture
+def lab(port):
+    made = []
+
+    def make(world, **kw):
+        made.append(Lab(port, world, **kw))
+        return made[-1]
+
+    yield make
+    for one in made:
+        one.app.close()
+
+
+# ---- control modes ----
+
+
+@pytest.mark.parametrize("task", ["cube", "stack", "insert"])
+@pytest.mark.parametrize("mode", MODES)
+def test_every_mode_can_do_the_tasks(mode, task):
+    """An operator with a shaky hand, who sees everything 0.2 s late and 15 mm off."""
+    for seed in range(2):
+        assert attempt(scene(task=task, seed=seed), mode, misjudge=0.015, seed=seed)[0]
+
+
+def test_assistance_makes_up_for_misjudgement():
+    """30 mm off is a miss by hand. See docs/LAB.md for more of these."""
+    done = {m: sum(attempt(scene(seed=s), m, misjudge=0.03, seed=s)[0] for s in range(5)) for m in ("follow", "assist")}
+    assert done["follow"] <= 2 and done["assist"] >= 4
+
+
+def drive(mode, path, start=(0.0, 0.0, 0.2)):
+    """Feed a hand's path (metres, robot frame: forward is x) to a mode at 120 Hz."""
+    mapper = TeleopMapper(mode=mode)
+    mapper.reset(np.array(start), np.diag([1.0, -1, -1]))
+    out = []
+    for i, p in enumerate(path):
+        phone = np.array([-p[1], p[2], -p[0]])
+        out.append(mapper.step(PoseSample(i, i / 120, phone, IDENTITY, 0, np.zeros(3), True, True), 0, i / 120).pos)
+    return np.array(out)
+
+
+def test_assistance_only_moves_with_the_hand_and_a_firm_pull_wins():
+    goal = Goal("cube", np.array([0.1, 0.0, 0.05]))
+    still = drive(Assist(lambda: [goal]), np.zeros((240, 3)))
+    assert np.abs(still - still[0]).max() < 1e-6
+    there = np.linspace([0, 0, 0], [0.09, 0.015, -0.15], 180)
+    near = drive(Assist(lambda: [goal]), there)[-1]
+    assert np.linalg.norm(near - goal.pos) < 0.5 * np.linalg.norm(np.array([0, 0, 0.2]) + there[-1] - goal.pos)
+    away = np.concatenate([there, np.linspace(there[-1], there[-1] + [0, 0.2, 0], 120)])
+    assert drive(Assist(lambda: [goal]), away)[-1][1] > 0.1
+
+
+def test_assistance_picks_the_goal_the_hand_heads_for():
+    goals = [Goal("left", np.array([0.2, 0.1, 0.2])), Goal("right", np.array([0.2, -0.1, 0.2]))]
+    for goal in goals:
+        mode = Assist(lambda: goals)
+        drive(mode, np.linspace([0, 0, 0], 0.7 * (goal.pos - [0, 0, 0.2]), 120))
+        assert mode.guess == goal.name and mode.belief[goal.name] > 0.8
+
+
+def test_changing_mode_while_driving_does_not_move_the_arm():
+    mapper = TeleopMapper()
+    mapper.reset(np.zeros(3), np.eye(3))
+    names = [*MODES, *MODES]
+    for i in range(120 * len(names)):
+        if i % 120 == 0:
+            mapper.use(MODES[names[i // 120]]())
+        p = np.array([0.1 * np.sin(i / 40), 0.05 * np.sin(i / 25), 0.0])
+        before = mapper.target.pos
+        after = mapper.step(PoseSample(i, i / 120, p, IDENTITY, 0, np.zeros(3), True, True), 0, i / 120).pos
+        assert np.linalg.norm(after - before) < 0.006
+
+
+# ---- keyboard ----
+
+
+def test_keys_move_the_way_the_viewer_looks_and_stop_when_the_page_goes_quiet():
+    desk = DeskHand()
+    desk.hear({"move": [0, 0, 1], "hold": True})
+    for i in range(24):
+        desk.sample(i / 120)
+    assert desk.pos[2] < -0.02 and abs(desk.pos[0]) < 1e-9
+    desk.clear()
+    desk.yaw = np.pi / 2
+    desk.hear({"move": [0, 0, 1], "hold": True})
+    for i in range(24):
+        desk.sample(i / 120)
+    assert desk.pos[0] < -0.02 and abs(desk.pos[2]) < 1e-9
+    time.sleep(DeskHand.SILENT_S + 0.05)
+    assert not desk.holding and not desk.sample(1.0).clutch
+
+
+def test_another_device_takes_over_without_a_jump_or_opening_the_gripper():
+    mapper = TeleopMapper()
+    mapper.reset(np.zeros(3), np.eye(3))
+    give = lambda i, p, grip: mapper.step(PoseSample(i, i / 60, np.array(p), IDENTITY, grip, np.zeros(3), True, True), 0, i / 60)  # noqa: E731
+    for i in range(30):
+        give(i, [0, 0, -0.001 * i], 1.0)
+    before = mapper.target
+    assert before.grip == 1
+    mapper.listen_to("desk")
+    after = give(30, [5.0, 5.0, 5.0], 0.0)
+    assert np.allclose(after.pos, before.pos) and after.grip == 1  # until it agrees once
+    give(31, [5.0, 5.0, 5.0], 1.0)
+    assert give(32, [5.0, 5.0, 5.0], 0.0).grip == 0
+
+
+def test_only_the_dashboard_may_open_the_socket(port):
+    with PhoneLink(port=port, key=bytes(16), host_ip="127.0.0.1") as link:
+
+        async def talk(origin):
+            async with aiohttp.ClientSession() as session:
+                headers = {"Origin": origin} if origin else {}
+                async with session.ws_connect(f"http://127.0.0.1:{port}/hand", headers=headers) as ws:
+                    for text in ("nonsense", "[1]", json.dumps({"t": "hand"})):
+                        await ws.send_str(text)
+                    await asyncio.sleep(0.2)
+
+        for origin in ("http://evil.example", None, f"http://127.0.0.1:{port + 1}"):
+            with pytest.raises(aiohttp.WSServerHandshakeError):
+                asyncio.run(talk(origin))
+        asyncio.run(talk(f"http://127.0.0.1:{port}"))
+        assert link.commands() == [{"t": "hand"}]
+
+
+# ---- the app ----
+
+
+def test_one_hand_drives_two_arms_in_mirror(lab):
+    one = lab(scene("xarm7", "lift"))
+    one.go(0.1, {"t": "arm", "name": "both"})
+    left, right = one.at(0), one.at(1)
+    one.hold(0.6, move=[1, 0.5, 0])
+    a, b = one.at(0) - left, one.at(1) - right
+    assert abs(a[1]) > 0.04 and np.allclose(a, b * [1, -1, 1], atol=0.004)
+    one.go(0.5, {"t": "arm", "name": "right"})
+    left = one.at(0)
+    one.hold(0.4, move=[0, 1, 0])
+    assert np.allclose(one.at(0), left, atol=1e-3)
+
+
+def test_taking_over_from_a_policy_and_handing_back(lab, tmp_path):
+    one = lab(scene(), dataset=tmp_path / "d")
+    one.go(1.0, {"t": "record"}, {"t": "policy", "name": "script"})
+    assert one.link.lab["pilot"] == "policy"
+    before = one.at()
+    one.hold(0.6, move=[0, 1, 0])  # up, which the plan was not doing
+    assert one.link.lab["pilot"] == "you" and one.at()[2] - before[2] > 0.05
+    # It waits before carrying on, then makes a new plan from where the arm was left.
+    held = one.at()
+    one.go(0.4)
+    assert np.allclose(one.at(), held, atol=0.02)
+    one.go(9)
+    assert one.link.lab["pilot"] == "policy" and one.app.world.progress() >= 1
+    one.go(1.0, {"t": "save"})
+    one.app.close()
+    clutch = np.array(pq.read_table(tmp_path / "d/data").to_pydict()["teleop.clutch"])
+    assert 12 <= clutch.sum() <= 24 and clutch[:25].sum() == 0  # the frames a person drove, and only those
+
+
+def test_nudging_a_policy_adds_to_what_it_does(lab):
+    one, other = lab(scene()), scene()
+    from bonk_teleop.policies import Script
+
+    alone = Script()
+    alone.begin(other)
+    one.go(0, {"t": "policy", "name": "script"}, {"t": "nudge", "on": True})
+    one.hold(0.4, move=[0, 1, 0])
+    for _ in range(round(one.app.policy.t * 120)):
+        alone.step(other)
+    up = one.at() - other.commanded()[0][0]
+    assert 0.03 < up[2] < 0.1 and np.abs(up[:2]).max() < 0.02  # raised, and still following the plan
+    one.go(9)
+    assert one.app.world.progress() >= 1
+
+
+def test_a_task_shown_once_is_repeated_on_a_new_layout(lab, tmp_path):
+    one = lab(scene(seed=3), dataset=tmp_path / "d")
+    one.go(0.1, {"t": "policy", "name": "taught"})
+    assert one.app.policy is None and "once first" in one.app.note
+    one.go(8.5, {"t": "record"}, {"t": "policy", "name": "script"})
+    one.go(1.5, {"t": "save"})
+    cube = one.app.world.data.body("cube").xpos.copy()
+    one.go(9, {"t": "policy", "name": "taught"}, {"t": "reset"})
+    assert one.app.episodes == 1 and one.app.world.progress() >= 1
+    assert np.linalg.norm(cube - one.app.world.data.body("cube").xpos) > 0.02
+
+
+def test_switching_robot_and_task_while_running(lab, tmp_path):
+    one = lab(scene(), dataset=tmp_path / "panda-cube", library=tmp_path)
+    one.hold(0.3, move=[0, 1, 0])
+    one.go(0.05, {"t": "setup", "robot": "xarm7", "task": "handover"})
+    deadline = time.monotonic() + 30
+    while one.app.world.robot.name != "xarm7" and time.monotonic() < deadline:
+        before = one.app.sim_time
+        one.go(0.1)
+        assert one.app.sim_time > before  # it does not stop meanwhile
+    assert one.app.world.task.name == "handover" and len(one.app.mappers) == 2
+    one.go(0.5, {"t": "record"})
+    one.go(0.8, {"t": "save"})
+    info = json.loads((tmp_path / "xarm7-handover/meta/info.json").read_text())
+    assert info["total_episodes"] == 1 and info["features"]["action"]["shape"] == [16]
+    assert {"observation.images.left_wrist", "observation.images.right_wrist"} <= info["features"].keys()
+    assert not (tmp_path / "panda-cube").exists()  # nothing was recorded there
+
+
+def test_nonsense_commands_are_ignored(lab):
+    one = lab(scene())
+    nonsense = [
+        {}, {"t": None}, {"t": "mode"}, {"t": "mode", "name": "../x"}, {"t": "setup", "robot": "/etc", "task": "cube"},
+        {"t": "hand", "move": "x"}, {"t": "hand", "move": [1]}, {"t": "hand", "move": [float("nan")] * 3, "hold": True},
+        {"t": "scale", "value": "big"}, {"t": "scale", "value": float("nan")}, {"t": "view", "turn": {}}, {"t": "arm", "name": 3}, {"t": "policy"},
+        {"t": "view", "elevation": float("nan")}, {"t": "policy", "name": "learned"}, {"t": "save"},
+    ]  # fmt: skip
+    at = one.at()
+    one.go(0.4, *nonsense)
+    assert np.isfinite(one.app.scale) and np.isfinite(list(one.app.view.values())).all()
+    assert np.allclose(one.at(), at, atol=1e-3) and one.app.world.robot.name == "panda"
+
+
+def test_the_lab_view_is_only_drawn_for_someone(lab):
+    one = lab(scene())
+    one.go(0.2)
+    assert not one.link._views
+    one.link._watchers["lab"] += 1
+    one.go(0.2)
+    assert one.link._views["lab"].shape == (720, 960, 3) and "phone" not in one.link._views
+
+
+# ---- demonstrations ----
+
+
+@pytest.fixture(scope="module")
+def shown(tmp_path_factory):
+    """One recorded episode each of a few tasks."""
+    from bonk_teleop.demo import perform
+
+    root = tmp_path_factory.mktemp("shown")
+    for i, (robot, task) in enumerate([("panda", "cube"), ("panda", "stack"), ("panda", "handover")]):
+        link = PhoneLink(port=18765 + i, key=bytes(16), host_ip="127.0.0.1")
+        app = SimApp(link, scene(robot, task, seed=1), root / task)
+        with link:
+            results, phone = perform(app, 1)
+            assert results == [True]
+            if phone:
+                phone.stop()
+        app.close()
+    return root
+
+
+@pytest.mark.parametrize("task,robot", [("cube", "panda"), ("stack", "panda"), ("handover", "panda"), ("cube", "ur5e"), ("stack", "gen3")])
+def test_one_demonstration_works_on_new_layouts_and_other_arms(shown, task, robot):
+    demo = Demo.all(shown / task)[0]
+    world = scene(robot, task, seed=50)
+    done = 0
+    for _ in range(10):
+        world.reset()
+        done += run(Replay(demo, world), world)
+    assert done >= 9
+
+
+def test_multiplying_makes_a_dataset_that_does_the_task(shown, tmp_path):
+    assert multiply(shown / "cube", tmp_path / "many", 3, seed=7, jobs=2) == (3, 3)
+    info = json.loads((tmp_path / "many/meta/info.json").read_text())
+    rows = pq.read_table(tmp_path / "many/data").to_pydict()
+    assert info["total_episodes"] == 3 and info["total_frames"] == len(rows["action"])
+    assert info["features"].keys() == json.loads((shown / "cube/meta/info.json").read_text())["features"].keys()
+    actions, episode = np.array(rows["action"]), np.array(rows["episode_index"])
+    for e in range(3):  # the recorded actions, on the same layout, do it again
+        world = scene()
+        world.rng = np.random.default_rng(7 + e)
+        world.reset()
+        for a in actions[episode == e]:
+            for _ in range(4):
+                world.play(a)
+        assert world.progress() >= 1
+    assert len(Demo.all(tmp_path / "many")) == 3
+    with pytest.raises(ValueError, match="where things were"):
+        multiply(tmp_path, tmp_path / "x", 1)
+
+
+# ---- scans ----
+
+
+def test_an_arm_does_its_task_in_a_scanned_room():
+    room = Room.load(SCAN)
+    assert room.occupied.sum() == 31400 and len(room.splats["pos"]) == 77005
+    world = scene("so101", room=room)
+    assert world.room_sha == room.sha
+    assert attempt(world)[0]
+    seen = world.render("front")
+    assert np.abs(seen.astype(int) - scene("so101").render("front")).mean() > 10
+
+
+def test_nothing_in_the_scan_is_where_the_arm_works():
+    world = scene("so101", room=Room.load(SCAN))
+    m, d = world.model, world.data
+    mujoco.mj_forward(m, d)
+    boxes = [g for g in range(m.ngeom) if m.geom_group[g] == 3 and m.geom_bodyid[g] == 0 and m.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX and not m.geom(g).name]
+    assert len(boxes) > 50
+    table = m.geom("table").id
+    for g in boxes:
+        low, high = m.geom_pos[g] - m.geom_size[g], m.geom_pos[g] + m.geom_size[g]
+        inside = np.minimum(high, m.geom_pos[table] + [*m.geom_size[table][:2], 0.4]) - np.maximum(low, m.geom_pos[table] - [*m.geom_size[table][:2], -0.03])
+        assert not (inside > 0.021).all()
+
+
+def flat_desk(height, size=(1.6, 1.4)):
+    """A bare desk on a floor, 2 cm voxels."""
+    solid = np.zeros((200, 200, 100), bool)
+    solid[:, :, :2] = True
+    a, b = (int(s / 0.02) for s in size)
+    solid[60 : 60 + a, 50 : 50 + b, int(height / 0.02) - 2 : int(height / 0.02)] = True
+    splats = {"pos": np.zeros((1, 3)), "alpha": np.ones(1), "rgb": np.ones((1, 3)), "size": np.full((1, 3), 0.01), "rot": np.array([[0, 0, 0, 1.0]])}
+    return Room("made up", "0" * 64, solid, np.array([-2.0, -2, 0]), 0.02, splats)
+
+
+def test_a_clear_desk_is_used_and_otherwise_the_floor():
+    room = flat_desk(0.76)
+    spot = room.place((-0.1, 0.4), 0.27, 0.5, np.array([-0.1, -0.5, 0.4]), np.array([0.3, 0, 0]))
+    assert not spot.stand and spot.pos[2] == pytest.approx(-0.76, abs=0.021)
+    spot = room.place((-0.2, 0.9), 0.85, 0.5, np.array([-0.1, -0.5, 0.4]), np.array([0.3, 0, 0]))
+    assert spot.stand
+    room.occupied[:, :, 30:] = True
+    with pytest.raises(ValueError, match="No (free|clear)"):
+        room.place((-0.2, 0.9), 0.75, 0.8, np.zeros(3), np.ones(3))
+
+
+def test_a_damaged_or_foreign_scan_is_refused(tmp_path):
+    data = bytearray(SCAN.read_bytes())
+    data[-10] ^= 1
+    (tmp_path / "a.bonk").write_bytes(data)
+    with pytest.raises(ValueError, match="damaged"):
+        Room.load(tmp_path / "a.bonk")
+    (tmp_path / "b.bonk").write_bytes(b"hello, this is not a scan")
+    with pytest.raises(ValueError, match="not a Bonk scan"):
+        Room.load(tmp_path / "b.bonk")
+
+
+# ---- your own arm ----
+
+
+@pytest.mark.parametrize("name", ["panda", "so100", "wx250s"])
+def test_an_arm_is_understood_from_its_file_alone(name):
+    known = ROBOTS[name]
+    robot = from_file(fetch(known.folder) / known.xml)
+    assert np.sign(np.diff(robot.grip_ctrl)) == np.sign(np.diff(known.grip_ctrl))
+    assert attempt(World(robot, TASKS["cube"], seed=0))[0]
+
+
+def test_a_file_without_a_gripper_is_explained():
+    with pytest.raises(ValueError, match="gripper"):
+        from_file(fetch("universal_robots_ur5e") / "ur5e.xml")

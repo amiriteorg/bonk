@@ -1,8 +1,9 @@
 """Things that can drive instead of you: a script, a demonstration, or a trained network.
 
-While one is running, taking hold of the arm takes over at once and letting go hands it back
-(HG-DAgger, Kelly et al., 2019). In a recording, `teleop.clutch` is 1 on the frames you drove, so
-the corrections can be trained on.
+While one is running, taking hold of the arm either takes over at once (HG-DAgger, Kelly et al.,
+2019) or nudges: your movement is added to what the policy does (as in BlenDAgger and SAPS, both
+2026). Letting go hands it back. In a recording, `teleop.clutch` is 1 on the frames you took
+part in, so the corrections can be trained on.
 """
 
 from __future__ import annotations
@@ -28,9 +29,32 @@ class Policy:
     def observe(self, state: np.ndarray, images: dict[str, np.ndarray]) -> None:
         """At 30 Hz, for policies that look."""
 
+    def targets(self, world) -> list[Target]:
+        """Where each gripper should go next. Call once per control step."""
+        raise NotImplementedError
+
     def step(self, world) -> None:
         """Drive `world` for one control step."""
-        raise NotImplementedError
+        world.step(*self.targets(world))
+
+
+class Nudge:
+    """A hand's movement, added to a policy's. It fades, because a policy that looks sees what you
+    did and carries on from there; without fading, it would count twice."""
+
+    FADE_S = 1.0
+
+    def __init__(self):
+        self.pos, self.rot, self._last = np.zeros(3), np.eye(3), None
+
+    def add(self, hand: Target | None, policy: Target, dt: float) -> Target:
+        if hand is not None and self._last is not None:
+            self.pos = self.pos + hand.pos - self._last.pos
+            self.rot = hand.rot @ self._last.rot.T @ self.rot
+        self._last = hand
+        fade = math.exp(-dt / self.FADE_S)
+        self.pos, self.rot = fade * self.pos, rotvec_to_mat(fade * mat_to_rotvec(self.rot))
+        return Target(policy.pos + self.pos, self.rot @ policy.rot, policy.grip, True)
 
 
 class _Timed(Policy):
@@ -42,11 +66,11 @@ class _Timed(Policy):
     def target(self, t: float) -> list[Target]:
         raise NotImplementedError
 
-    def step(self, world) -> None:
+    def targets(self, world) -> list[Target]:
         self.t += world.CONTROL_DT
         if self.t > self.seconds + self.PATIENCE and world.progress() < 1:
             self.begin(world)
-        world.step(*self.target(min(self.t, self.seconds)))
+        return self.target(min(self.t, self.seconds))
 
 
 class Script(_Timed):
@@ -131,7 +155,14 @@ class Learned(Policy):
     def observe(self, state, images) -> None:
         self._from, self._to, self._k = self._to, self._act(state, images), 0
 
-    def step(self, world) -> None:
+    def _action(self, world) -> np.ndarray:
         n = round(1 / FPS / world.CONTROL_DT)
         self._k = min(self._k + 1, n)
-        world.play(self._from + self._k / n * (self._to - self._from))
+        return self._from + self._k / n * (self._to - self._from)
+
+    def targets(self, world) -> list[Target]:
+        parts = np.split(self._action(world), len(world.arms))
+        return [Target(*arm.ik.forward(a[:-1]), float(np.clip(a[-1], 0, 1)), True) for arm, a in zip(world.arms, parts)]
+
+    def step(self, world) -> None:
+        world.play(self._action(world))

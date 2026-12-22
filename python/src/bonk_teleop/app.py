@@ -16,7 +16,7 @@ from .desk import DeskHand
 from .geometry import mat_to_quat
 from .link import PhoneLink
 from .modes import MODES, Assist, FirstPerson, Mode, Refused
-from .policies import Learned, Policy, Script, Taught
+from .policies import Learned, Nudge, Policy, Script, Taught
 from .protocol import VIDEO_H, VIDEO_W, PoseSample
 from .recorder import DatasetWriter, Recorder, image, vector
 from .sim.robots import ROBOTS
@@ -78,6 +78,7 @@ class SimApp:
         self.desk, self.source = DeskHand(), "phone"
         self.mode, self.arm = "follow", "left"
         self.policy: Policy | None = None
+        self.nudge = False  # does taking hold add to what a policy does, or replace it?
         self.trained: Path | None = None  # a folder with a trained policy
         self.recorder: Recorder | None = None
         self.episodes = 0
@@ -105,6 +106,7 @@ class SimApp:
         self.view["azimuth"] = float(np.degrees(np.arctan2(world.forward[1], world.forward[0])))
         self._front = self.view["azimuth"]
         self.policy, self._driving, self._let_go_at = None, False, -np.inf
+        self._nudges = [Nudge() for _ in world.arms]
         self._trace: Trace | None = None
         self.use(self.mode)
         self._start_over(world.commanded())
@@ -176,8 +178,8 @@ class SimApp:
         if isinstance(new, Exception):
             self.note = f"That did not work: {new}"
             return
-        self._close_recorder()
-        self.world.close()
+        self.close()
+        self.recorder = None
         self.episodes, self.note, self._best, self._touching = 0, "", 0.0, False
         self._enter(new, self._folder(new))
         if self.dataset and (self.dataset / "meta/info.json").exists():
@@ -223,11 +225,12 @@ class SimApp:
                 self.source = source
                 self.use(self.mode)
             self._driving, self._let_go_at = True, now
-        elif self._driving and now - self._let_go_at > self.HAND_BACK_S:
+        elif self._driving and now - self._let_go_at > (0 if self.nudge else self.HAND_BACK_S):
             self._driving = False
-            if self.policy:
+            if self.policy and not self.nudge:
                 self.policy.begin(self.world)
-        if self.policy and not self._driving:
+        nudged = any(np.linalg.norm(n.pos) > 1e-3 for n in self._nudges)
+        if self.policy and not self._driving and not (self.nudge and nudged):
             self.policy.step(self.world)
             self._start_over(self.world.commanded())
             return
@@ -242,6 +245,10 @@ class SimApp:
             mapper.listen_to(self.source if mine else "nobody")
             mapper.mirror = mine and self.arm == "both" and k == 1
             targets.append(mapper.step(sample if mine else None, age, now))
+        if self.policy and self.nudge:
+            hands = [t if t.active else None for t in targets]
+            plans = self.policy.targets(self.world)
+            targets = [n.add(h, p, World.CONTROL_DT) for n, h, p in zip(self._nudges, hands, plans)]
         self.world.step(*targets)
 
     def _start_over(self, tools: list[tuple[np.ndarray, np.ndarray]]) -> None:
@@ -249,22 +256,17 @@ class SimApp:
             mapper.reset(*tool, arm.grip, sync_grip=True)
 
     def close(self) -> None:
-        self._close_recorder()
-        self.world.close()
-
-    def _close_recorder(self) -> None:
         if self.recorder:
             self.recorder.close()
             self._count_saved()
-            if not self.recorder.error:
-                self.recorder = None
+        self.world.close()
 
     # ---- 30 Hz ----
 
     def _tick(self) -> None:
         world, now = self.world, time.monotonic()
         self._flush()
-        policy = self.policy if self.policy and not self._driving else None
+        policy = self.policy if self.policy and (self.nudge or not self._driving) else None
         if self.recording or self.link.wants("phone") or (policy and policy.cameras):
             views = {key: world.render(camera) for key, camera in cameras(world).items()}
             pictures = list(views.values())
@@ -348,6 +350,7 @@ class SimApp:
             "source": self.source,
             "grip": round(target.grip, 2),
             "policy": self.policy.name if self.policy else "",
+            "nudge": self.nudge,
             "pilot": "you" if self._driving or not self.policy else "policy",
             "help": round(float(assist.help), 2) if isinstance(assist, Assist) and target.active else 0,
             "guess": assist.guess if isinstance(assist, Assist) and target.active else "",
@@ -412,16 +415,20 @@ class SimApp:
         elif kind == "mode":
             self.use(command["name"])
         elif kind == "scale":
-            self.scale = float(np.clip(float(command["value"]), 0.1, 3.0))
+            self.scale = _number(command["value"], 0.1, 3.0)
             self.use(self.mode)
         elif kind == "arm" and command["name"] in (*SIDES, "both"):
             self.arm = command["name"]
         elif kind == "view":
-            self.view["azimuth"] += float(np.nan_to_num(float(command.get("turn", 0)))) % 360
-            for k, (low, high) in {"elevation": (-89.0, 5.0), "distance": (0.4, 6.0)}.items():
-                self.view[k] = float(np.clip(np.nan_to_num(float(command.get(k, self.view[k]))), low, high))
+            self.view |= {
+                "azimuth": self.view["azimuth"] + _number(command.get("turn", 0), -360, 360),
+                "elevation": _number(command.get("elevation", self.view["elevation"]), -89, 5),
+                "distance": _number(command.get("distance", self.view["distance"]), 0.4, 6),
+            }
         elif kind == "setup" and (self.library or not self.dataset):
             self._change(command["robot"], command["task"])
+        elif kind == "nudge":
+            self.nudge = bool(command["on"])
         elif kind == "policy":
             self.policy = self._policy(command["name"])
             if self.policy:
@@ -443,8 +450,15 @@ class SimApp:
         self._start_over(self.world.reset())
         self._last_state_at = 0.0  # tell the phone at once
         self.note, self._best, self._touching = "", 0.0, False
+        self._nudges = [Nudge() for _ in self.mappers]
         if self.policy:
             self.policy.begin(self.world)
+
+
+def _number(value, low: float, high: float) -> float:
+    if not np.isfinite(value := float(value)):
+        raise ValueError("not a number")
+    return min(max(value, low), high)
 
 
 def _write_trace(path: Path, arrays: dict[str, np.ndarray]) -> None:

@@ -108,7 +108,8 @@ class Guide(Mode):
         biggest = int(np.argmax(np.abs(d)))
         if self.axis is None:
             if abs(d[biggest]) > 0.01:
-                self.axis = biggest
+                self.axis, self.corner = biggest, moved.copy()
+                d = np.zeros(3)
         elif biggest != self.axis and abs(d[biggest]) > 0.02 + 0.5 * abs(d[self.axis]):
             # Turn a corner: what was done along the old axis stays, sideways wobble is forgotten.
             self.p0 = self.p0 + d[self.axis] * np.eye(3)[self.axis]
@@ -153,8 +154,11 @@ class Goal:
 
 class Assist(Mode):
     """Shared autonomy: works out which goal the hand is heading for, and as it becomes sure,
-    steers the last part. It only ever moves when the hand does, so letting it help cannot
-    surprise you, and pulling away wins."""
+    steers the last part. You set the pace: it only bends the path your hand is taking, so
+    letting it help cannot surprise you, and a firm pull away wins.
+
+    Straight above a goal it is sure of there is a detent: small sideways movements are taken for
+    misjudgement and absorbed. Moving away faster than SLIP for BREAK metres gets out of it."""
 
     name, title = "assist", "Assisted"
     about = "Guesses what you are reaching for and helps you line up. It only moves when you do."
@@ -162,6 +166,7 @@ class Assist(Mode):
     FORGET = 0.12  # metres of motion after which old evidence has faded
     RANGE = 0.22  # metres from the goal at which help begins
     MOST = 0.85  # share of the remaining error it may take out
+    DETENT, SLIP, BREAK = 0.035, 0.06, 0.03  # metres, m/s, metres
 
     def __init__(self, goals: Callable[[], list[Goal]] = list):
         self.goals = goals
@@ -174,12 +179,31 @@ class Assist(Mode):
         self.moved, self.turned = np.zeros(3), np.eye(3)
         self.p, self.r = pos, rot
         self.score: dict[str, float] = {}
+        self.caught, self.pull = "", 0.0
+
+    def _absorb(self, step: np.ndarray, goals: list[Goal], dt: float) -> np.ndarray:
+        """The hand's step, less what the detent holds back."""
+        goal = next((g for g in goals if g.name == self.caught), None)
+        if goal is None:
+            self.caught, self.pull = "", 0.0
+            return step
+        to = (goal.pos - self.p) * [1, 1, 0]
+        side = step * [1, 1, 0]
+        n = np.linalg.norm(to)
+        away = side if n < 0.002 else min(side @ to, 0.0) / n**2 * to
+        self.pull = max(self.pull + np.linalg.norm(away) - self.SLIP * dt, 0.0)
+        if self.pull > self.BREAK:
+            self.score[self.caught] = -10.0  # not this one, then
+            self.caught, self.pull = "", 0.0
+            return step
+        return step - away
 
     def want(self, moved, turned, now, dt):
         step, turn = moved - self.moved, mat_to_rotvec(turned @ self.turned.T)
         self.moved, self.turned = moved, turned
-        length = float(np.linalg.norm(step))
         goals = self.goals()
+        step = self._absorb(step, goals, dt)
+        length = float(np.linalg.norm(step))
         fade = np.exp(-length / self.FORGET)
         score = {}
         for g in goals:
@@ -203,10 +227,13 @@ class Assist(Mode):
             away = max(float(np.linalg.norm(to)) - goal.near, 0.0)
             self.help = self.MOST * np.clip((sure - 0.5) / 0.4, 0, 1) * np.clip(1.5 * (1 - away / self.RANGE), 0, 1)
             self.guess = goal.name if self.help > 0.05 else ""
+            if self.help > 0.3 and goal.near < np.linalg.norm(to[:2]) < self.DETENT:
+                self.caught = goal.name
             effort = length + np.linalg.norm(turn) * 0.05
-            if away > 0 and step @ to >= -0.2 * length * np.linalg.norm(to):  # not while pulling away
-                share = min(self.help * effort / max(away, 0.02), 1.0)
-                self.p = self.p + share * to
+            if length > 0 and away > 0 and step @ to >= -0.2 * length * np.linalg.norm(to):  # not while pulling away
+                # Steer only. Moving along with the hand as well would carry it past the goal.
+                aside = to - (to @ step) / length**2 * step
+                self.p = self.p + min(self.help * effort / max(np.linalg.norm(aside), 0.02), 1.0) * aside
             if goal.rot is not None:
                 share = min(self.help * effort / 0.05, 1.0) * self.help
                 self.r = rotvec_to_mat(share * mat_to_rotvec(goal.rot @ self.r.T)) @ self.r

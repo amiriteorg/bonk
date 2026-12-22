@@ -26,20 +26,23 @@ class IK:
         self.home, self.rot_weight, self.speed = np.array(home, float), rot_weight, speed
         self.q = self.home.copy()
 
-    def forward(self) -> tuple[np.ndarray, np.ndarray]:
-        self.data.qpos[self.qadr] = self.q
+    def forward(self, q: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        self.data.qpos[self.qadr] = self.q if q is None else q
         mujoco.mj_kinematics(self.model, self.data)
         mujoco.mj_comPos(self.model, self.data)
         return self.data.site_xpos[self.site].copy(), self.data.site_xmat[self.site].reshape(3, 3).copy()
 
     def solve_above(self, pos: np.ndarray, rot: np.ndarray, dt: float, clearance: Callable[[], float]) -> np.ndarray:
-        """`solve`, then again a little higher if that leaves `clearance()` below zero."""
-        start = self.q.copy()
-        self.solve(pos, rot, dt)
-        self.forward()
-        if (gap := clearance()) < 0:
-            self.q = start
-            self.solve(pos - [0, 0, gap], rot, dt)
+        """`solve`, then again a little higher while that leaves `clearance()` below zero. An arm
+        at the end of its reach gives up some height for attitude, so once is not always enough."""
+        start, lift = self.q.copy(), 0.0
+        for _ in range(4):
+            self.q = start.copy()
+            self.solve(pos + [0, 0, lift], rot, dt)
+            self.forward()
+            if (gap := clearance()) >= -1e-4:
+                break
+            lift -= 1.5 * gap if lift else gap
         return self.q
 
     def solve(self, pos: np.ndarray, rot: np.ndarray, dt: float, iterations: int = 4) -> np.ndarray:

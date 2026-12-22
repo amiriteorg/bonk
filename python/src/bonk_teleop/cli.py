@@ -46,7 +46,7 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--jobs", type=int, default=0, help="processes to use (default: half the processor cores)")
 
-    s = sub.add_parser("train", help="train a policy on a dataset (needs the `learn` extra)")
+    s = sub.add_parser("train", help="train a policy on a dataset (needs LeRobot)")
     s.add_argument("dataset", type=Path)
     s.add_argument("output", type=Path)
     s.add_argument("--steps", type=int, default=20_000)

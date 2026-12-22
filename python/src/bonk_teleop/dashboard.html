@@ -72,6 +72,7 @@
   <section>
     <h2>Let something else drive</h2>
     <div class="grid" id="policies"></div>
+    <div class="grid" id="sharing" style="margin-top:6px" hidden></div>
     <p id="policyabout">Take hold at any time to take over. Let go and it carries on.</p>
   </section>
   <section>
@@ -145,7 +146,7 @@
   $("scale").oninput = (e) => { $("scaletext").textContent = Number(e.target.value).toFixed(2); };
   $("scale").onchange = (e) => { send({ t: "scale", value: Number(e.target.value) }); e.target.blur(); };
 
-  const POLICY = { "": "Take hold at any time to take over. Let go and it carries on.", script: "Knows where everything is and follows a written plan. Take hold to take over.", taught: "Bends your best-matching recording to fit the scene as it is now. Record the task once first.", learned: "A trained network that sees only the cameras and joints. Take hold to correct it, and record that to train it further." };
+  const POLICY = { "": "Take hold at any time to take over. Let go and it carries on.", script: "Knows where everything is and follows a written plan.", taught: "Bends your best-matching recording to fit the scene as it is now. Record the task once first.", learned: "A trained network that sees only the cameras and joints. Correct it while recording, and train it further on that." };
 
   // ---- what is going on ----
   function show() {
@@ -165,10 +166,12 @@
     $("arms").hidden = lab.arms !== 2;
     choices($("armpick"), [["left", "Left arm"], ["right", "Right arm"], ["both", "Both, mirrored"]], lab.arm, (name) => send({ t: "arm", name }));
     choices($("policies"), [["", "Only me"], ["script", "Script"], ["taught", "My recordings"], ...(lab.trained ? [["learned", "Trained policy"]] : [])], lab.policy, (name) => send({ t: "policy", name }));
-    $("policyabout").textContent = POLICY[lab.policy] || POLICY[""];
+    $("policyabout").textContent = (POLICY[lab.policy] || POLICY[""]) + (lab.policy && lab.nudge ? " Your movement is added to its own while you hold." : "");
+    $("sharing").hidden = !lab.policy;
+    choices($("sharing"), [["over", "Hold: take over"], ["nudge", "Hold: nudge it"]], lab.nudge ? "nudge" : "over", (name) => send({ t: "nudge", on: name === "nudge" }));
     if (document.activeElement !== $("scale") && lab.scale) { $("scale").value = lab.scale; $("scaletext").textContent = lab.scale.toFixed(2); }
     const parked = { "signal lost": "Signal lost", "tracking lost": "Tracking lost" }[s.reason] || "Parked";
-    $("arm").textContent = lab.pilot === "policy" ? "Driving itself" : s.active ? (lab.policy ? "You took over" : "Following you") : parked;
+    $("arm").textContent = lab.pilot === "policy" ? "Driving itself" : s.active ? (lab.policy ? (lab.nudge ? "Driving itself, with you" : "You took over") : "Following you") : parked;
     $("arm").className = "chip" + (s.active || lab.pilot === "policy" ? " on" : "");
     $("rec").textContent = s.recording ? `Recording, ${s.seconds} s` : "";
     $("guess").textContent = lab.guess ? `Helping you to the ${lab.guess}` : "";
