@@ -184,9 +184,11 @@ class World:
         return self.task.progress(self.model, self.data)
 
     def render(self, camera: str) -> np.ndarray:
-        """480x640 RGB. Call from one thread only."""
+        """480x640 RGB. Call from one thread only. In a scan, which has its own shadows, the wrist
+        views go without: they take half the drawing time."""
         if self._renderer is None:
             self._renderer = mujoco.Renderer(self.model, 480, 640)
+        self._renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = not self.room_sha or camera == "front"
         self._renderer.update_scene(self.data, camera=self._camera(camera))
         return self._renderer.render()
 

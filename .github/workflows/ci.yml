@@ -87,6 +87,13 @@ jobs:
       - run: pipx install uv
       - run: uv run pytest
 
+  ros2:
+    # The ROS 2 node, installed the way the README says, on Jazzy.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python/tests/ros2.sh
+
   deploy:
     # Publishes web/ to https://bonk.science (Cloudflare Workers static assets).
     # Needs repo secret CLOUDFLARE_API_TOKEN (Workers Scripts: Edit on the WCKD account);

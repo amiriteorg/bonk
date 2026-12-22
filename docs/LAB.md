@@ -82,7 +82,7 @@ compared the modes yet.**
   ([HG-DAgger](https://arxiv.org/abs/1810.02890)). `teleop.clutch` is 1 on the frames you drove.
 - **Nudge**: your movement is added to the policy's instead, the idea behind two 2026 papers,
   [BlenDAgger](https://arxiv.org/abs/2609.37599) and [SAPS](https://arxiv.org/abs/2606.15568).
-  Ours is a simple version that adds the movements and lets yours fade over a second.
+  Ours is a simple version that adds the movements and lets yours fade within a second.
 
 ## From one demonstration to a policy
 
@@ -102,6 +102,15 @@ does **not** carry over to the much smaller SO-101 (0 of 20).
 
 `train` is LeRobot's [ACT](https://arxiv.org/abs/2304.13705), and saves an ordinary LeRobot
 checkpoint. It sees only the cameras and the joints.
+
+**Result:** one recording of the cube task became 150, and a policy trained on those for 46
+minutes on an Apple M5 Pro (`--steps 10000`) succeeded on **47 of 50** layouts it had not seen. Driving
+live, it did 3 of 3, and 3 of 3 when somebody took over for a second and let go.
+
+It is easily thrown off, though. Nudged sideways by 1.2 cm as it was about to grasp, it failed 6
+of 12 times, and by 3 cm every time: it had never seen itself off course. `multiply --push` is
+meant to fix that. It shoves the arm now and then, but records the command that was right without
+the shove ([DART](https://arxiv.org/abs/1703.09327)). Whether it helps has not been measured yet.
 
 It needs a file of object positions that Bonk saves next to each recording, in `bonk/`. LeRobot
 ignores that folder. Datasets recorded before the Lab do not have it.

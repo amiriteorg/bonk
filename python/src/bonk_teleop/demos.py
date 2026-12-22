@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -178,8 +178,9 @@ def _size(robot: str) -> float:
     return ROBOTS[robot].size if robot in ROBOTS else 1.0
 
 
-def run(replay: Replay, world, each_frame=None) -> bool:
-    """Play a replay to the end, faster than real time. `each_frame(world)` is called at 30 Hz."""
+def run(replay: Replay, world, each_frame=None, push=None) -> bool:
+    """Play a replay to the end, faster than real time. `each_frame(world)` is called at 30 Hz.
+    `push(frame)` is how far to shove the grippers off course."""
     steps = round(1 / FPS / world.CONTROL_DT)
     before = replay.targets(replay.start)
     for i in range(replay.start, len(replay)):
@@ -187,7 +188,11 @@ def run(replay: Replay, world, each_frame=None) -> bool:
         if each_frame:
             each_frame(world)
         for k in range(1, steps + 1):
-            world.step(*(between(a, b, k / steps) for a, b in zip(before, after)))
+            targets = [between(a, b, k / steps) for a, b in zip(before, after)]
+            if push:
+                off = push(i - 1 + k / steps)
+                targets = [replace(t, pos=t.pos + off) for t in targets]
+            world.step(*targets)
         before = after
     return world.progress() >= 1
 

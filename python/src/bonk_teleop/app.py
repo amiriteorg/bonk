@@ -215,6 +215,7 @@ class SimApp:
                 except (ValueError, KeyError, TypeError, ImportError) as error:
                     log.warning("ignored a command: %r", error)
             if step % per_tick == 0:
+                self._behind = max(0.0, -ahead)
                 self._swap()
                 self._tick()
             self._control(time.monotonic())
@@ -253,7 +254,7 @@ class SimApp:
         if self.policy and self.nudge:
             hands = [t if t.active else None for t in targets]
             plans = self.policy.targets(self.world)
-            targets = [n.add(h, p, World.CONTROL_DT) for n, h, p in zip(self._nudges, hands, plans)]
+            targets = [n.add(h, p, World.CONTROL_DT, self.policy.nudge_fades) for n, h, p in zip(self._nudges, hands, plans)]
         self.world.step(*targets)
 
     def _start_over(self, tools: list[tuple[np.ndarray, np.ndarray]]) -> None:
@@ -273,12 +274,18 @@ class SimApp:
         self._flush()
         policy = self.policy if self.policy and (self.nudge or not self._driving) else None
         if self.recording or self.link.wants("phone") or (policy and policy.cameras):
-            views = {key: world.render(camera) for key, camera in cameras(world).items()}
-            pictures = list(views.values())
-            self.link.show(self._phone_view(pictures[0], pictures[1 + (self.driven[0] if len(self.mappers) > 1 else 0)]))
+            keys = list(cameras(world).items())
+            wrist = keys[1 + (self.driven[0] if len(self.mappers) > 1 else 0)]
+            if not self.recording and not (policy and policy.cameras):
+                keys = [keys[0], wrist]
+            views = {key: world.render(camera) for key, camera in keys}
+            self.link.show(self._phone_view(views[keys[0][0]], views[wrist[0]]))
             if policy and policy.cameras:
                 policy.observe(world.state(), views)
-        if self.link.wants("lab"):
+        # A robot that keeps time matters more than a smooth picture of it.
+        self._undrawn += 1
+        if self.link.wants("lab") and (self._behind < 0.008 or self._undrawn > 3):
+            self._undrawn = 0
             self.link.show(world.orbit(**self.view, markers=self._markers()), "lab")
         if self.recording:
             sample: PoseSample | None = self._sample
@@ -307,6 +314,7 @@ class SimApp:
         self._send_state(progress, now)
 
     _sample: PoseSample | None = None
+    _behind, _undrawn = 0.0, 0  # seconds, and frames of the lab view left out
 
     def _markers(self) -> list[tuple[np.ndarray, float, tuple]]:
         """Drawn in the lab view only: where the hand is steering to, and what help is aiming at."""

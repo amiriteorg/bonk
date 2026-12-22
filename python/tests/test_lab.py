@@ -341,8 +341,9 @@ def test_one_demonstration_works_on_new_layouts_and_other_arms(shown, task, robo
     assert done >= 9
 
 
-def test_multiplying_makes_a_dataset_that_does_the_task(shown, tmp_path):
-    assert multiply(shown / "cube", tmp_path / "many", 3, seed=7, jobs=2) == (3, 3)
+@pytest.mark.parametrize("push", [False, True])
+def test_multiplying_makes_a_dataset_that_does_the_task(shown, tmp_path, push):
+    assert multiply(shown / "cube", tmp_path / "many", 3, seed=7, jobs=2, push=push) == (3, 3)
     info = json.loads((tmp_path / "many/meta/info.json").read_text())
     rows = pq.read_table(tmp_path / "many/data").to_pydict()
     assert info["total_episodes"] == 3 and info["total_frames"] == len(rows["action"])
@@ -356,6 +357,12 @@ def test_multiplying_makes_a_dataset_that_does_the_task(shown, tmp_path):
             for _ in range(4):
                 world.play(a)
         assert world.progress() >= 1
+        # Shoved or not, those are the right commands. Only the arm in the recording was off course.
+        states = np.array(rows["observation.state"])[episode == e]
+        ik = world.arms[0].ik
+        went, path = (np.array([ik.forward(q[:-1])[0] for q in rows_]) for rows_ in (states, actions[episode == e]))
+        off = max(np.linalg.norm(path - p, axis=1).min() for p in went)
+        assert off > 0.012 if push else off < 0.006, off
     assert len(Demo.all(tmp_path / "many")) == 3
     with pytest.raises(ValueError, match="where things were"):
         multiply(tmp_path, tmp_path / "x", 1)

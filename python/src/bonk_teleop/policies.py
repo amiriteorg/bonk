@@ -22,6 +22,7 @@ from .modes import Refused, Target
 class Policy:
     name = title = about = ""
     cameras: tuple[str, ...] = ()  # views to be given to `observe`
+    nudge_fades = 1.0  # seconds
 
     def begin(self, world) -> None:
         """Take over from wherever things are now."""
@@ -42,17 +43,15 @@ class Nudge:
     """A hand's movement, added to a policy's. It fades, because a policy that looks sees what you
     did and carries on from there; without fading, it would count twice."""
 
-    FADE_S = 1.0
-
     def __init__(self):
         self.pos, self.rot, self._last = np.zeros(3), np.eye(3), None
 
-    def add(self, hand: Target | None, policy: Target, dt: float) -> Target:
+    def add(self, hand: Target | None, policy: Target, dt: float, fades: float = 1.0) -> Target:
         if hand is not None and self._last is not None:
             self.pos = self.pos + hand.pos - self._last.pos
             self.rot = hand.rot @ self._last.rot.T @ self.rot
         self._last = hand
-        fade = math.exp(-dt / self.FADE_S)
+        fade = math.exp(-dt / fades)
         self.pos, self.rot = fade * self.pos, rotvec_to_mat(fade * mat_to_rotvec(self.rot))
         return Target(policy.pos + self.pos, self.rot @ policy.rot, policy.grip, True)
 
@@ -137,6 +136,7 @@ class Learned(Policy):
     name, title = "learned", "Trained policy"
     about = "A neural network that sees the two cameras and the joints, like a policy on a real arm."
     cameras = ("front", "wrist")
+    nudge_fades = 0.3  # it plans anew from where you pushed it, two or three times a second
 
     def __init__(self, act: Callable[[np.ndarray, dict[str, np.ndarray]], np.ndarray], reset: Callable[[], None]):
         self._act, self._reset = act, reset

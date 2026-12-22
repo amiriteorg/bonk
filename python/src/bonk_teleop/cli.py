@@ -45,6 +45,7 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--robot", help="another robot than the one it was recorded with")
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--jobs", type=int, default=0, help="processes to use (default: half the processor cores)")
+    s.add_argument("--push", action="store_true", help="shove the arm now and then, so that a policy learns to recover")
 
     s = sub.add_parser("train", help="train a policy on a dataset (needs LeRobot)")
     s.add_argument("dataset", type=Path)
@@ -69,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "multiply":
             from .multiply import multiply
 
-            made, tried = multiply(args.source, args.target, args.count, args.robot, args.seed, args.jobs)
+            made, tried = multiply(args.source, args.target, args.count, args.robot, args.seed, args.jobs, args.push)
             print(f"{made} episodes in {args.target}. {made} of {tried} replays did the task; the rest were thrown away.")
             return 0 if made else 1
         if args.command == "train":

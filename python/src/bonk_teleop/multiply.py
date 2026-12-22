@@ -16,16 +16,35 @@ from .policies import Taught
 from .recorder import DatasetWriter, Video
 
 
+def shoves(seed: int, frames: int, size: float):
+    """A shove every second or two: up to 4 cm (for a Panda) any way but down, gone within a second."""
+    rng, at, out = np.random.default_rng((seed, 1)), 0.0, []
+    while (at := at + rng.uniform(0.8, 2.0) * FPS) < frames:
+        way = rng.normal(size=3) * [1, 1, 0.6]
+        way[2] = abs(way[2])
+        out.append((at, rng.uniform(0.01, 0.04) * size * way / np.linalg.norm(way), rng.uniform(5, 12)))
+
+    def push(i: float) -> np.ndarray:
+        off = np.zeros(3)
+        for start, most, rise in out:
+            x = (i - start) / rise
+            if 0 < x < 6:
+                off += most * x * np.exp(1 - x)
+        return off
+
+    return push
+
+
 class _Worker:
     """One process with its own simulator."""
 
-    def __init__(self, source: Path, robot: str | None, tmp: Path):
+    def __init__(self, source: Path, robot: str | None, tmp: Path, push: bool):
         from .app import cameras
         from .sim.robots import ROBOTS
         from .sim.tasks import TASKS
         from .sim.world import World
 
-        self.demos, self.tmp = Demo.all(source), tmp
+        self.demos, self.tmp, self.push = Demo.all(source), tmp, push
         self.world = World(ROBOTS[robot or self.demos[0].robot], TASKS[self.demos[0].task])
         self.cameras = cameras(self.world)
 
@@ -37,18 +56,19 @@ class _Worker:
         taught = Taught(self.demos)
         taught.begin(world)
         start = world.save()
-        if not run(taught.replay, world):
+        actions = []
+
+        def note(world) -> None:  # the command in force by the end of each frame, as in app.py
+            actions.append(world.action())
+
+        if not run(taught.replay, world, note):
             return None  # found out before spending time on pictures
+        actions = [*actions[1:], world.action()]
         world.load(start)
         trace, rows, arms = Trace(world), {}, len(world.arms)
         videos = {key: Video(self.tmp / f"{seed}-{key}.mp4", 480, 640, FPS) for key in self.cameras}
 
-        def end_of_frame() -> None:  # the command in force by the end of it, as in app.py
-            if rows:
-                rows["action"].append(world.action())
-
         def each(world) -> None:
-            end_of_frame()
             pose = [x for (p, r), arm in zip(world.commanded(), world.arms) for x in (p, mat_to_quat(r), [arm.grip])]
             row = {
                 "observation.state": world.state(),
@@ -59,13 +79,14 @@ class _Worker:
             }
             for key, value in row.items():
                 rows.setdefault(key, []).append(np.asarray(value, np.float32))
-            rows.setdefault("action", [])
             for key, camera in self.cameras.items():
                 videos[key].add(world.render(camera))
             trace.add()
 
-        ok = run(taught.replay, world, each)
-        end_of_frame()
+        # When shoved, the recorded command is still the one that was right without the shove, so
+        # that a policy learns to come back (DART, Laskey et al., 2017).
+        ok = run(taught.replay, world, each, shoves(seed, len(actions), world.robot.size) if self.push else None)
+        rows["action"] = actions
         stats = {key: video.finish() for key, video in videos.items()}
         if not ok:
             return None
@@ -85,8 +106,8 @@ def _make(seed: int):
     return _worker.make(seed)
 
 
-def multiply(source: Path, target: Path, count: int = 50, robot: str | None = None, seed: int = 0, jobs: int = 0) -> tuple[int, int]:
-    """Returns how many episodes were made, and how many layouts were tried."""
+def multiply(source: Path, target: Path, count: int = 50, robot: str | None = None, seed: int = 0, jobs: int = 0, push: bool = False) -> tuple[int, int]:
+    """`push` shoves the arm off course now and then. Returns how many episodes were made, and how many layouts were tried."""
     from .app import features
     from .sim.robots import ROBOTS
     from .sim.tasks import TASKS
@@ -105,7 +126,7 @@ def multiply(source: Path, target: Path, count: int = 50, robot: str | None = No
     jobs = jobs or max(1, (os.cpu_count() or 2) // 2)
     try:
         # "spawn", because a graphics context does not survive a fork.
-        with mp.get_context("spawn").Pool(jobs, _start, (source, robot, tmp)) as pool:
+        with mp.get_context("spawn").Pool(jobs, _start, (source, robot, tmp, push)) as pool:
             for result in pool.imap(_make, range(seed, seed + limit)):  # in order, so a seed always gives the same dataset
                 tried += 1
                 if result:
