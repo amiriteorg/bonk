@@ -69,6 +69,20 @@ jobs:
           name: playground
           path: web/
 
+  teleop:
+    # The host side of Bonk Teleop, with a scripted phone over real WebRTC.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: python
+    env:
+      MUJOCO_GL: egl
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1-mesa-dri libgles2
+      - run: pipx install uv
+      - run: uv run pytest
+
   deploy:
     # Publishes web/ to https://bonk.science (Cloudflare Workers static assets).
     # Needs repo secret CLOUDFLARE_API_TOKEN (Workers Scripts: Edit on the WCKD account);

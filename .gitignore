@@ -14,3 +14,15 @@ node_modules
 /web/install/manifest.plist
 /web/install/build.json
 /web/install/icon-*.png
+
+# Bonk Teleop
+__pycache__/
+.venv/
+.pytest_cache/
+MUJOCO_LOG.TXT
+/apps/ios-teleop/BonkTeleop.xcodeproj
+/apps/ios-teleop/build
+/apps/android/.gradle
+/apps/android/.kotlin
+/apps/android/local.properties
+/apps/android/**/build

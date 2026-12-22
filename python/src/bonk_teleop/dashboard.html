@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bonk Teleop</title>
+<style>
+  :root { --bg: #0e0f13; --line: rgba(255,255,255,.09); --text: #e8e9ee; --dim: #9a9eab; --accent: #ffbd2e; --ok: #5ad19a; --warn: #ff7a59; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; display: grid; place-items: center; padding: 24px; }
+  main { display: flex; gap: 40px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  #view { height: min(86vh, 1080px); aspect-ratio: 2/3; max-width: 100%; border-radius: 12px; background: #000; display: block; }
+  aside { width: 320px; }
+  h1 { font-size: 24px; line-height: 1.25; margin: 0 0 8px; letter-spacing: -.01em; }
+  p { margin: 0 0 16px; color: var(--dim); }
+  #qr { width: 100%; border-radius: 12px; display: block; margin: 0 0 16px; background: #fff; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0 0 24px; font-variant-numeric: tabular-nums; }
+  dt { color: var(--dim); } dd { margin: 0; text-align: right; }
+  .row { display: flex; gap: 8px; }
+  button { font: inherit; flex: 1; color: var(--text); background: rgba(255,255,255,.06); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; cursor: pointer; }
+  button:hover { background: rgba(255,255,255,.12); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.primary { background: var(--accent); color: #1b1300; border-color: var(--accent); font-weight: 600; }
+  .on { color: var(--ok); } .rec { color: var(--warn); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <img id="view" src="view.mjpg" alt="Live view from the front and wrist cameras">
+  <aside>
+    <section id="pair">
+      <h1>Scan with your phone</h1>
+      <p>Open Bonk Teleop, or point the camera app here. Phone and computer need the same network.</p>
+      <img id="qr" src="qr.svg" alt="Pairing QR code">
+    </section>
+    <section id="live" hidden>
+      <h1 id="task"></h1>
+      <p id="note"></p>
+      <dl>
+        <dt>Arm</dt><dd id="arm"></dd>
+        <dt>Pose rate</dt><dd id="hz"></dd>
+        <dt>Latency, phone to here</dt><dd id="ms"></dd>
+        <dt>Episodes</dt><dd id="episodes"></dd>
+      </dl>
+      <div class="row" id="buttons"></div>
+    </section>
+  </aside>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const press = (t) => fetch("command", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ t }) });
+  let shown = "";
+  function buttons(s) {
+    const set = s.recording ? [["save", "Save", 1], ["discard", "Discard"]] : [...(s.can_record ? [["record", "Record", 1]] : []), ["reset", "Reset scene"]];
+    const key = JSON.stringify(set);
+    if (key === shown) return;
+    shown = key;
+    $("buttons").replaceChildren(...set.map(([t, label, primary]) => {
+      const b = document.createElement("button");
+      b.textContent = label; b.className = primary ? "primary" : ""; b.onclick = () => press(t);
+      return b;
+    }));
+  }
+  async function poll() {
+    try {
+      const r = await (await fetch("state")).json(), s = r.state;
+      $("pair").hidden = r.connected; $("live").hidden = !r.connected;
+      $("task").textContent = s.task || "Connected";
+      $("note").textContent = s.note || (s.recording ? `Recording, ${s.seconds} s` : "Hold the pad on the phone to move the arm.");
+      $("note").className = s.recording ? "rec" : "";
+      $("arm").textContent = s.active ? "Following" : { released: "Parked", "signal lost": "Signal lost", "tracking lost": "Tracking lost" }[s.reason] || "Parked";
+      $("arm").className = s.active ? "on" : "";
+      $("hz").textContent = `${r.pose_hz} Hz`;
+      $("ms").textContent = r.latency_ms == null ? "measuring" : `${Math.max(0, r.latency_ms).toFixed(0)} ms`;
+      $("episodes").textContent = s.can_record ? s.episodes : "not recording";
+      buttons(s);
+    } catch { $("note").textContent = "Bonk Teleop has stopped."; }
+    setTimeout(poll, 250);
+  }
+  poll();
+</script>
+</body>
+</html>
