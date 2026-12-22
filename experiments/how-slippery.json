@@ -1,0 +1,21 @@
+{
+  "title": "I slid a wooden block and it stopped after 40 cm: how slippery is the floor?",
+  "scene": "room",
+  "seconds": 2,
+  "trials": 1000,
+  "values": { "speed": { "mean": 1.5, "sd": 0.05 } },
+  "do": [
+    {
+      "throw": {
+        "shape": "box",
+        "name": "block",
+        "size": [0.08, 0.03, 0.08],
+        "material": "wood",
+        "from": [0, 0.036, 0.9],
+        "velocity": ["-speed", 0, 0]
+      }
+    }
+  ],
+  "measure": { "went": "moved(block)" },
+  "seen": { "went": { "value": 0.4, "sd": 0.02 } }
+}

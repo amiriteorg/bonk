@@ -5,6 +5,7 @@ import init, { Playground, material_names, category_names } from './pkg/bonk_web
 import { Renderer } from './renderer.js';
 import { OrbitCamera } from './camera.js';
 import { Controller, DEFAULT_CODE } from './robots.js';
+import { labPanel } from './lab-panel.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('view');
@@ -28,6 +29,7 @@ const state = {
   sortPending: false,
   sortedVersion: -1,
   statsCache: null,
+  inside: false,
 };
 
 const camera = new OrbitCamera();
@@ -52,9 +54,15 @@ function defaultHint() {
     box: '<b>Tap</b> to drop a crate · <b>long-press-drag</b> or <b>shift-drag</b> to throw',
     domino: '<b>Click</b> start, then end, of a domino run on any surface',
     orbit: '<b>Drag</b> to look around',
+    lamp: '<b>Tap</b> where a lamp should hang',
+    arrange: '<b>Tap</b> furniture to pick it, <b>tap</b> more to add it · then <b>drag</b> it',
   }[state.tool];
   if (matchMedia('(max-width: 760px)').matches) {
-    const short = { ball: '<b>Tap</b> ball', box: '<b>Tap</b> crate', domino: '<b>Tap</b> start, then end', orbit: '' }[state.tool];
+    const short = { ball: '<b>Tap</b> ball', box: '<b>Tap</b> crate', domino: '<b>Tap</b> start, then end', orbit: '', lamp: '<b>Tap</b> to hang a lamp' }[state.tool];
+    if (state.tool === 'arrange') {
+      hint('<b>Tap</b> furniture to pick it, more to add · <b>drag</b> it');
+      return;
+    }
     hint(`${short ? `${short} · ` : ''}<b>hold-drag</b> throw · <b>drag</b> look · <b>pinch</b> zoom · <b>double-tap</b> fly`);
     return;
   }
@@ -79,10 +87,27 @@ async function loadBytes(bytes, name) {
 function adopt(pg, name, reframe = true) {
   if (state.pg && state.pg !== pg) state.pg.free();
   state.pg = pg;
+  state.lamps = [];
+  state.rearranged = false;
+  if (state.arranging) {
+    leaveArranging();
+    selectTool('ball');
+  }
   state.name = name;
   state.dominoStart = null;
   state.planePoints = null;
   uploadScene(reframe);
+}
+
+/** The splats, their bones and their light, to the GPU and the sorter. */
+function uploadSplats() {
+  const pg = state.pg;
+  renderer.setSplats(pg.splat_buffer());
+  const bones = pg.splat_bones();
+  state.hasBones = bones.some((b) => b > 0);
+  sorter.postMessage({ positions: pg.positions(), bones: state.hasBones ? bones : null });
+  if (state.hasBones) renderer.setBones(pg.bones());
+  state.sortedVersion = -1;
 }
 
 function uploadScene(reframe) {
@@ -91,13 +116,12 @@ function uploadScene(reframe) {
   state.robots = [];
   state.selected = -1;
   renderRobots();
-  renderer.setSplats(pg.splat_buffer());
+  // Opened from outside, a scanned room would be the back of a wall.
+  seeInside(state.inside || reframe);
+  uploadSplats();
   state.blocksFor = null;
   applyStyle();
-  state.hasBones = pg.splat_bones().some((b) => b > 0);
-  sorter.postMessage({ positions: pg.positions(), bones: state.hasBones ? pg.splat_bones() : null });
-  if (state.hasBones) renderer.setBones(pg.bones());
-  state.sortedVersion = -1;
+  applyMood();
   renderer.setColliderBoxes(pg.collider_boxes(), pg.voxel_size());
   renderer.setInstances(new Float32Array(0));
   const b = pg.view_bounds();
@@ -112,9 +136,15 @@ function uploadScene(reframe) {
   updateStats();
   renderObjects();
   defaultHint();
+  lab.refresh();
 }
 
 // ---------------------------------------------------------------- scanned objects
+
+/** How a front can move, in the scene's own words. */
+const JOINTS = {
+  slide: 'drawer', hinge_left: 'door, hinged left', hinge_right: 'door, hinged right', fixed: 'does not open',
+};
 
 /** The object list: what segmentation (or the phone's classifier) found, with a relabel picker. */
 function renderObjects() {
@@ -126,11 +156,24 @@ function renderObjects() {
   const src = (o) => ({ geometry: 'shape guess', model: `phone: ${Math.round((o.label_source.confidence ?? 0) * 100)}%`, user: 'you', given: 'scene' }[o.label_source?.kind] ?? '');
   box.innerHTML = '<div class="small">Objects in this scan — fix a label and its physics follow</div>' +
     objs.map((o) => {
+      if (o.joint) {
+        const opts = Object.entries(JOINTS).map(([k, name]) => `<option value="${k}" ${k === o.joint ? 'selected' : ''}>${name}</option>`).join('');
+        return `<div class="obj"><select data-joint="${o.id}">${opts}</select><span>tap it to open</span><em>${src(o)}</em></div>`;
+      }
       const opts = [...new Set([o.label, ...cats])].map((c) => `<option ${c === o.label ? 'selected' : ''}>${c}</option>`).join('');
       const mass = o.mass_kg ? `${Math.round(o.mass_kg.mean * 1000)} g` : '?';
       return `<div class="obj"><select data-id="${o.id}">${opts}</select><span>${o.soft ? 'cloth' : 'rigid'} · ${mass}</span><em>${src(o)}</em></div>`;
     }).join('');
-  box.querySelectorAll('select').forEach((sel) =>
+  box.querySelectorAll('select[data-joint]').forEach((sel) =>
+    sel.addEventListener('change', () => {
+      try {
+        state.pg.set_joint(parseInt(sel.dataset.joint, 10), sel.value);
+        uploadScene(false);
+      } catch (e) {
+        showError(e.message ?? String(e));
+      }
+    }));
+  box.querySelectorAll('select[data-id]').forEach((sel) =>
     sel.addEventListener('change', () => {
       try {
         state.pg.relabel(parseInt(sel.dataset.id, 10), sel.value);
@@ -187,13 +230,113 @@ function spawn(pos, vel, tool = state.tool) {
 
 function pickRay(ev) {
   const rect = canvas.getBoundingClientRect();
-  return camera.ray(ev.clientX - rect.left, ev.clientY - rect.top, rect.width, rect.height);
+  const { origin, dir } = camera.ray(ev.clientX - rect.left, ev.clientY - rect.top, rect.width, rect.height);
+  return { origin: state.inside ? [...state.pg.look_past(origin, dir)] : origin, dir };
+}
+
+/** Look into the room from outside, as into a doll's house, or not. */
+function seeInside(on) {
+  if (!state.pg) return;
+  state.inside = state.pg.see_inside(on);
+  renderer.inside = state.inside;
+  $('inside').classList.toggle('on', state.inside);
 }
 
 function hitAt(ev) {
   const { origin, dir } = pickRay(ev);
   const h = state.pg.raycast(origin, dir);
   return h.length ? { p: [h[0], h[1], h[2]], n: [h[3], h[4], h[5]], ray: { origin, dir } } : { ray: { origin, dir } };
+}
+
+/** A tap on a door or drawer opens or shuts it. */
+function toggleFront(ev) {
+  const { origin, dir } = pickRay(ev);
+  const hit = state.pg.toggle_front(origin, dir);
+  if (!hit) return false;
+  const { label, open } = JSON.parse(hit);
+  hint(open
+    ? `The ${label} opens · <b>tap</b> it again to shut it${label === 'drawer' ? ' · tap <b>inside</b> to drop things in' : ''}`
+    : `The ${label} shuts`);
+  return true;
+}
+
+// ---------------------------------------------------------------- rearranging
+
+/** Run one edit of the room, and draw what came of it. */
+function arrange(edit) {
+  try {
+    edit(state.pg);
+    uploadSplats();
+  } catch (e) {
+    showError(e.message ?? String(e));
+  }
+}
+
+function enterArranging() {
+  if (state.arranging || !state.pg) return;
+  if (state.pg.needs_gravity()) {
+    showError('Set gravity first: furniture stands on a floor.');
+    return;
+  }
+  state.arranging = true;
+  renderer.arranging = true;
+  // Blocks do not follow what is dragged: show the scan meanwhile, in its own light.
+  renderer.setStyle('photo');
+  renderer.mood = null;
+  $('arrange').hidden = false;
+  $('objects').hidden = true; // its labels would rebuild the physics
+  seeInside(true);
+  arrange((pg) => pg.arrange_begin());
+}
+
+/** Just the page's side of it; `pg.arrange_end` is the scene's. */
+function leaveArranging() {
+  state.arranging = false;
+  renderer.arranging = false;
+  $('arrange').hidden = true;
+}
+
+function endArranging() {
+  if (!state.arranging) return;
+  leaveArranging();
+  try {
+    state.pg.arrange_end();
+  } catch (e) {
+    showError(e.message ?? String(e));
+  }
+  uploadScene(false);
+}
+
+function turnPiece(degrees) {
+  if (!state.arranging) return;
+  arrange((pg) => {
+    state.rearranged = pg.arrange_lift() || state.rearranged;
+    pg.arrange_move(0, 0, degrees * Math.PI / 180);
+  });
+}
+
+/** A press on the picked piece grabs it: where, or null. */
+function grabPiece(ev) {
+  if (!state.arranging) return null;
+  const { origin, dir } = pickRay(ev);
+  const at = state.pg.arrange_grab(origin, dir);
+  return at.length ? [...at] : null;
+}
+
+/** Slide the grabbed piece along the floor so that it stays under the pointer. */
+function dragPiece(ev) {
+  const { origin, dir } = pickRay(ev);
+  const g = gesture;
+  const t = (g.at[1] - origin[1]) / dir[1];
+  if (!(t > 0) || t > 20) return; // above the horizon
+  const p = [origin[0] + dir[0] * t, g.at[1], origin[2] + dir[2] * t];
+  if (!g.lifted) {
+    g.lifted = true;
+    state.rearranged = true;
+    arrange((pg) => pg.arrange_lift());
+  }
+  state.pg.arrange_move(p[0] - g.at[0], p[2] - g.at[2], 0);
+  g.at = p;
 }
 
 function onToolClick(ev, drag) {
@@ -204,6 +347,21 @@ function onToolClick(ev, drag) {
     showError('Set gravity first — physics only runs once “up” is known.');
     return;
   }
+  if (state.arranging) {
+    const { origin, dir } = pickRay(ev);
+    arrange(() => {
+      const some = pg.arrange_pick(origin, dir);
+      if (some) hint('<b>Drag</b> it · <b>tap</b> another part to add it · <b>Remove</b> takes it away');
+      else defaultHint();
+    });
+    return;
+  }
+  if (state.tool === 'lamp') {
+    const hit = hitAt(ev);
+    if (hit.p) hangLamp(hit);
+    return;
+  }
+  if (!drag && !state.tool.startsWith('robot:') && !state.dominoStart && toggleFront(ev)) return;
   const hit = hitAt(ev);
   if (state.tool.startsWith('robot:')) {
     if (!hit.p) return;
@@ -270,6 +428,7 @@ function pickPlanePoint(ev) {
 }
 
 function keyboardDominoes() {
+  if (state.arranging) selectTool('ball');
   const pg = state.pg;
   const b = pg?.object_bounds('keyboard');
   if (!b || !b.length) {
@@ -287,6 +446,7 @@ function keyboardDominoes() {
 }
 
 function rain(n = 100) {
+  if (state.arranging) selectTool('ball');
   const pg = state.pg;
   if (!pg || pg.needs_gravity()) return;
   const b = pg.view_bounds();
@@ -475,7 +635,8 @@ canvas.addEventListener('pointerdown', (e) => {
   if (pointers.size > 2) return;
   const kind = e.button === 2 || e.button === 1 ? 'pan' : e.shiftKey ? 'throw' : 'pending';
   gesture = { kind, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, t0: performance.now(), dist: 0 };
-  if (kind === 'pending' && e.pointerType !== 'mouse') {
+  if (kind === 'pending') gesture.at = grabPiece(e);
+  if (kind === 'pending' && e.pointerType !== 'mouse' && !state.arranging) {
     // Long-press turns a touch into a throw.
     gesture.timer = setTimeout(() => {
       if (gesture?.kind === 'pending' && gesture.dist < 8) {
@@ -501,7 +662,8 @@ canvas.addEventListener('pointermove', (e) => {
   gesture.x = e.clientX;
   gesture.y = e.clientY;
   gesture.dist = Math.hypot(e.clientX - gesture.x0, e.clientY - gesture.y0);
-  if (gesture.kind === 'pending' && gesture.dist > 7) gesture.kind = 'orbit';
+  if (gesture.kind === 'pending' && gesture.dist > 7) gesture.kind = gesture.at ? 'carry' : 'orbit';
+  if (gesture.kind === 'carry') dragPiece(e);
   if (gesture.kind === 'orbit') camera.orbit(dx * 1.1, dy * 1.1);
   else if (gesture.kind === 'pan') camera.pan(dx, dy);
 });
@@ -518,7 +680,7 @@ const endPointer = (e) => {
       const now = performance.now();
       const dbl = now - lastTap.t < 320 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 30;
       lastTap = { t: now, x: e.clientX, y: e.clientY };
-      if (dbl) flyTo(e);
+      if (dbl && !state.arranging) flyTo(e);
       else onToolClick(e, null);
     } else if (gesture.kind === 'throw') {
       onToolClick(e, { dist: Math.max(gesture.dist, 40) });
@@ -563,13 +725,16 @@ function stepCamera(dt) {
 /** Double-tap: glide the orbit centre to the tapped surface. */
 function flyTo(ev) {
   const hit = state.pg && hitAt(ev);
-  if (!hit?.p) return;
+  if (hit?.p) glideTo(hit.p);
+}
+
+function glideTo(p) {
   const from = [...camera.target];
   const t0 = performance.now();
   const step = (now) => {
     const k = Math.min(1, (now - t0) / 350);
     const e = 1 - (1 - k) ** 3;
-    for (let i = 0; i < 3; i++) camera.target[i] = from[i] + (hit.p[i] - from[i]) * e;
+    for (let i = 0; i < 3; i++) camera.target[i] = from[i] + (p[i] - from[i]) * e;
     camera.distance = Math.max(0.25, camera.distance * (1 - 0.06 * e));
     camera.version++;
     if (k < 1) requestAnimationFrame(step);
@@ -580,11 +745,81 @@ function flyTo(ev) {
 document.querySelectorAll('#tools button').forEach((b) =>
   b.addEventListener('click', () => selectTool(b.dataset.tool)));
 function selectTool(t) {
+  if (t !== 'arrange') endArranging();
   state.tool = t;
   state.dominoStart = null;
   document.querySelectorAll('#tools button').forEach((b) => b.classList.toggle('on', b.dataset.tool === t));
+  $('lamp').classList.toggle('on', t === 'lamp');
+  if (t === 'arrange') enterArranging();
   defaultHint();
 }
+$('turnL').onclick = () => turnPiece(15);
+$('turnR').onclick = () => turnPiece(-15);
+$('takeAway').onclick = () => state.arranging && arrange((pg) => {
+  const gone = pg.arrange_delete();
+  if (gone) {
+    state.rearranged = true;
+    defaultHint();
+  } else hint('<b>Tap</b> what should go first');
+});
+$('undo').onclick = () => state.arranging && arrange((pg) => {
+  if (pg.arrange_undo()) defaultHint();
+  else hint('Nothing left to undo');
+});
+$('arranged').onclick = () => selectTool('ball');
+
+// Light: what is left of the scan's own (1 = all of it), and the lamps' colours.
+const MOODS = {
+  scanned: { name: 'As scanned' },
+  day: { name: 'Bright day', ambient: [1.35, 1.4, 1.5] },
+  golden: { name: 'Golden hour', ambient: [1.25, 0.8, 0.45] },
+  evening: { name: 'Lamplight', ambient: [0.14, 0.15, 0.24], lamps: [[1.0, 0.62, 0.3]] },
+  movie: { name: 'Movie night', ambient: [0.05, 0.06, 0.11], lamps: [[0.22, 0.38, 1.0]] },
+  neon: { name: 'Neon', ambient: [0.06, 0.04, 0.1], lamps: [[1.0, 0.1, 0.6], [0.1, 0.65, 1.0]] },
+};
+for (const [key, { name }] of Object.entries(MOODS)) $('mood').append(new Option(name, key));
+
+/** Light the scene as `#mood` and the lamps say. */
+function applyMood() {
+  const { ambient, lamps: colours } = MOODS[$('mood').value];
+  if (state.arranging) return;
+  if (!ambient) {
+    renderer.mood = null;
+    return;
+  }
+  let at = colours ? state.lamps ?? [] : [];
+  if (colours && !at.length) {
+    // None hung yet: over the middle of the room, side by side.
+    const b = state.pg.view_bounds();
+    at = colours.map((_, i) => [
+      b[0] + (b[3] - b[0]) * (i + 1) / (colours.length + 1),
+      Math.min(b[1] + 1.7, b[4] - 0.1),
+      0.5 * (b[2] + b[5]),
+    ]);
+  }
+  const key = at.flat().join();
+  if (key !== state.litFor?.key || state.pg !== state.litFor?.pg || state.litFor?.count !== state.pg.splat_count()) {
+    state.pg.set_lamps(at.flat());
+    state.litFor = { key, pg: state.pg, count: state.pg.splat_count() };
+    uploadSplats();
+  }
+  renderer.mood = { ambient, lamps: at.map((p, i) => ({ at: p, rgb: colours[i % colours.length] })) };
+}
+
+function hangLamp({ p, n }) {
+  // Off the wall, or on a stand over the floor or a table.
+  const at = n[1] > 0.5 ? [p[0], p[1] + 0.6, p[2]] : p.map((v, i) => v + 0.25 * n[i]);
+  state.lamps = [...(state.lamps ?? []), at].slice(-4);
+  if (!MOODS[$('mood').value].lamps) $('mood').value = 'evening';
+  applyMood();
+  hint('<b>Tap</b> for another lamp (up to four), or change the <b>Light</b>');
+}
+$('mood').onchange = () => state.pg && !state.pg.needs_gravity() && applyMood();
+$('lamp').onclick = () => selectTool('lamp');
+$('noLamps').onclick = () => {
+  state.lamps = [];
+  if (state.pg && !state.pg.needs_gravity()) applyMood();
+};
 
 $('demo').onclick = keyboardDominoes;
 $('rain').onclick = () => rain(100);
@@ -606,7 +841,7 @@ function applyStyle(name) {
       return null;
     }
   })() ?? 'photo';
-  renderer.setStyle(state.style);
+  if (!state.arranging) renderer.setStyle(state.style);
   // Blocks are built once per scene, on first use (they need the splats' bones).
   if (state.style === 'toy' && state.pg && state.blocksFor !== state.pg) {
     renderer.setBlocks(state.pg.toy_blocks(BLOCK));
@@ -624,7 +859,15 @@ $('sheetToggle').onclick = () => {
 };
 
 $('room').onclick = () => loadUrl('scenes/room.bonk').catch((e) => showError(String(e)));
+$('lounge').onclick = () => loadUrl('scenes/lounge.bonk').catch((e) => showError(String(e)));
+$('kitchen').onclick = () => loadUrl('scenes/kitchen.bonk').catch((e) => showError(String(e)));
 $('clear').onclick = () => state.pg?.clear_bodies();
+$('inside').onclick = () => {
+  const on = !state.inside;
+  seeInside(on);
+  if (on && !state.inside) hint('This scan does not tell which side its walls were seen from');
+  if (state.pg) uploadSplats();
+};
 $('voxels').onclick = () => {
   renderer.showVoxels = !renderer.showVoxels;
   $('voxels').classList.toggle('on', renderer.showVoxels);
@@ -638,10 +881,13 @@ $('file').onchange = async () => {
   const f = $('file').files[0];
   if (f) await loadBytes(new Uint8Array(await f.arrayBuffer()), f.name);
 };
-$('save').onclick = async () => {
+/** Save what `make(stem)` returns as `<scene name>.<ext>`. */
+async function saveAs(ext, make) {
+  if (state.arranging) selectTool('ball'); // put down what is held first
   try {
-    const bytes = state.pg.export_bundle();
-    const name = state.name.replace(/\.(spz|ply|bonk|bonkcap)$/i, '').replace(/\s+/g, '-') + '.bonk';
+    const stem = state.name.replace(/\.(spz|ply|bonk|bonkcap)$/i, '').replace(/\s+/g, '-');
+    const bytes = make(stem);
+    const name = `${stem}.${ext}`;
     if (window.webkit?.messageHandlers?.bonk) {
       // Inside Bonk Scan a download link does nothing: hand the bytes to the app (Files + share sheet).
       await (await import('./scan.js')).saveNative(bytes, name);
@@ -649,13 +895,22 @@ $('save').onclick = async () => {
     }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
-    a.download = state.name.replace(/\.(spz|ply|bonk)$/i, '') + '.bonk';
+    a.download = name;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   } catch (e) {
     showError(e.message ?? String(e));
   }
-};
+}
+$('save').onclick = () => saveAs('bonk', () => state.pg.export_bundle());
+for (const [id, format, ext] of [['mjcf', 'mjcf', 'xml'], ['usd', 'usd', 'usda'], ['urdf', 'urdf', 'urdf']])
+  $(id).onclick = () => saveAs(ext, (stem) => state.pg.export_sim(stem, format));
+const lab = labPanel(() => ({
+  name: `${state.name.replace(/\.[^.]*$/, '') || 'room'}.bonk`,
+  things: () => JSON.parse(state.pg.lab_things()),
+  bytes: () => state.pg.export_bundle(),
+  show: glideTo,
+}));
 document.querySelectorAll('#axes button').forEach((b) =>
   b.addEventListener('click', () => {
     try {
@@ -674,6 +929,7 @@ $('plane').onclick = () => {
 window.addEventListener('keyup', (e) => state.keys.delete(e.key.toLowerCase()));
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+  if (!$('labPanel').hidden && e.target.closest?.('#labPanel')) return;
   if (e.key.startsWith('Arrow')) {
     state.keys.add(e.key.toLowerCase());
     e.preventDefault();
@@ -685,7 +941,13 @@ window.addEventListener('keydown', (e) => {
   else if (k === '2') selectTool('box');
   else if (k === '3') selectTool('domino');
   else if (k === '4') selectTool('orbit');
+  else if (k === '5') selectTool('arrange');
+  else if (state.arranging && k === 'q') turnPiece(15);
+  else if (state.arranging && k === 'e') turnPiece(-15);
+  else if (state.arranging && k === 'z') $('undo').click();
+  else if (state.arranging && (k === 'delete' || k === 'backspace')) $('takeAway').click();
   else if (k === 'v') $('voxels').click();
+  else if (k === 'i') $('inside').click();
   else if (k === 'c') $('clear').click();
   else if (k === 'r') rain(100);
   else if (k === ' ') { e.preventDefault(); $('pause').click(); }

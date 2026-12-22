@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 bonk-scene.workspace = true
 bonk-material.workspace = true
 bonk-physics.workspace = true
+bonk-lab.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 wasm-bindgen = "=0.2.130"

@@ -1,0 +1,17 @@
+{
+  "title": "How hard can you knock the mug before it falls off the desk?",
+  "scene": "room",
+  "seconds": 2,
+  "trials": 200,
+  "values": {
+    "speed": [0.5, 1, 1.5, 2, 2.5, 3],
+    "sideways": { "mean": 0, "sd": 0.1 }
+  },
+  "do": [
+    { "at": 0.1, "push": { "thing": "object#7", "velocity": ["sideways * speed", 0, "speed"] } }
+  ],
+  "measure": {
+    "falls": "most(drop('object#7')) > 0.3",
+    "slides": "moved('object#7')"
+  }
+}

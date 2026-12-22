@@ -20,8 +20,17 @@ struct Camera {
   eye: vec4f,
   params: vec4f, // x: proxy depth bias (m), y: overlay alpha, z: floor height, w: grid radius (0 = off)
   inv_view_proj: mat4x4f,
-  style: vec4f, // x: 0 photo, 1 toon, 2 toy
+  style: vec4f, // x: 0 photo, 1 toon, 2 toy; y: 1 = rearranging (glow on what is picked), z: 1 = look past what is seen from behind
+  mood: vec4f, // rgb: light left from the scan, w: 0 = exactly as scanned
+  lamp_rgb: array<vec4f, 4>,
+  lamp_pos: array<vec4f, 4>,
 };
+
+// A colour as scanned, under other light: e = 1 is the light of the scan.
+fn relit(c: vec3f, e: vec3f) -> vec3f {
+  let x = pow(c, vec3f(2.2)) * e;
+  return pow(x / (1.0 + 0.12 * x), vec3f(1.0 / 2.2));
+}
 
 // Game look: richer colour, flattened into a few bands, as cel shading does.
 fn stylize(c: vec3f) -> vec3f {
@@ -33,6 +42,18 @@ fn stylize(c: vec3f) -> vec3f {
 }
 @group(0) @binding(0) var<uniform> cam: Camera;
 
+// Light on something that is not a splat (balls, robots, blocks): the lamps
+// without shadows, by the formula of bonk-scene's light.rs.
+fn mood_light(p: vec3f, n: vec3f) -> vec3f {
+  var e = cam.mood.rgb;
+  for (var i = 0u; i < 4u; i++) {
+    let to = cam.lamp_pos[i].xyz - p;
+    let d = max(length(to), 0.001);
+    e += cam.lamp_rgb[i].rgb * max(0.25 + 0.75 * dot(n, to) / d, 0.0) * 1.6 / (0.3 + d * d);
+  }
+  return e;
+}
+
 fn quat_rotate(q: vec4f, v: vec3f) -> vec3f {
   let t = 2.0 * cross(q.xyz, v);
   return v + q.w * t + cross(q.xyz, t);
@@ -40,11 +61,19 @@ fn quat_rotate(q: vec4f, v: vec3f) -> vec3f {
 `;
 
 const SPLAT_WGSL = CAMERA_WGSL + /* wgsl */ `
-struct Splat { p: vec3f, rgba: u32, ca: vec3f, bone: u32, cb: vec3f, _b: u32 };
+// bone: low 20 bits; the 12 above are the splat's normal, 0 = unknown.
+struct Splat { p: vec3f, rgba: u32, ca: vec3f, bone: u32, cb: vec3f, light: u32 };
 // A bone moves the splats of one scanned object (or one cloth particle):
 // p' = pos + R (p - rest). Bone 0 = static scenery.
 struct Bone { rest: vec4f, pos: vec4f, q: vec4f };
 @group(0) @binding(3) var<storage, read> bones: array<Bone>;
+
+fn oct_normal(v: u32) -> vec3f {
+  let xy = (vec2f(f32(v & 63u), f32(v >> 6u)) - 32.0) / 31.0;
+  let z = 1.0 - abs(xy.x) - abs(xy.y);
+  let t = max(-z, 0.0);
+  return normalize(vec3f(xy - select(vec2f(-t), vec2f(t), xy >= vec2f(0.0)), z));
+}
 
 fn quat_mat(q: vec4f) -> mat3x3f {
   let x = q.x; let y = q.y; let z = q.z; let w = q.w;
@@ -66,12 +95,18 @@ struct VOut {
   var out: VOut;
   out.pos = vec4f(0.0, 0.0, 2.0, 1.0);
   let s = splats[order[ii]];
+  let bone = s.bone & 0xfffffu;
+  let facing = s.bone >> 20u;
   var p = s.p;
   var R = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0));
-  if (s.bone > 0u) {
-    let b = bones[s.bone - 1u];
+  if (bone > 0u) {
+    let b = bones[bone - 1u];
     R = quat_mat(b.q);
     p = b.pos.xyz + R * (s.p - b.rest.xyz);
+  }
+  if (cam.style.z > 0.5 && facing > 0u) {
+    // Same limit as bonk-scene's facing.rs.
+    if (dot(R * oct_normal(facing), normalize(cam.eye.xyz - p)) < -0.15) { return out; }
   }
   let c = cam.view * vec4f(p, 1.0);
   let clip = cam.proj * c;
@@ -108,6 +143,15 @@ struct VOut {
   out.pos = vec4f(ndc, clip.z / clip.w, 1.0);
   out.uv = corner * k;
   out.color = unpack4x8unorm(s.rgba);
+  if (cam.mood.w > 0.5) {
+    let l = unpack4x8unorm(s.light) * 4.0;
+    let e = cam.mood.rgb + cam.lamp_rgb[0].rgb * l.x + cam.lamp_rgb[1].rgb * l.y
+      + cam.lamp_rgb[2].rgb * l.z + cam.lamp_rgb[3].rgb * l.w;
+    out.color = vec4f(relit(out.color.rgb, e), out.color.a);
+  }
+  if (cam.style.y > 0.5 && bone > 0u) {
+    out.color = vec4f(mix(out.color.rgb, vec3f(1.0, 0.74, 0.18), 0.35), out.color.a);
+  }
   return out;
 }
 
@@ -232,6 +276,7 @@ struct VOut {
   let v = normalize(cam.eye.xyz - in.world);
   let fres = pow(1.0 - max(dot(n, v), 0.0), 2.5);
   c = c + in.loose * fres * vec3f(1.0, 0.55, 0.12) * 0.55;
+  if (cam.mood.w > 0.5) { c = relit(c, mood_light(in.world, n)); }
   return vec4f(c, 1.0);
 }
 `;
@@ -277,7 +322,8 @@ override KIND: f32 = 0.0;
   let sky = 0.5 + 0.5 * n.y;
   let spec = pow(max(dot(reflect(-l, n), v), 0.0), 40.0) * 0.35;
   let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.15;
-  let c = base * (0.28 + 0.22 * sky + 0.62 * diff) + vec3f(spec + rim);
+  var c = base * (0.28 + 0.22 * sky + 0.62 * diff) + vec3f(spec + rim);
+  if (cam.mood.w > 0.5) { c = relit(c, mood_light(in.world, n)); }
   return vec4f(c, 1.0);
 }
 `;
@@ -491,9 +537,12 @@ export class Renderer {
     this.floorY = 0;
     this.gridRadius = 0;
     this.style = 0; // 0 photo, 1 toon, 2 toy
+    this.arranging = false;
+    this.inside = false;
+    this.mood = null; // { ambient: rgb, lamps: [{ at, rgb }] }, or null = as scanned
     this.blockCount = 0;
 
-    this.camBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.camBuf = device.createBuffer({ size: 400, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.instBuf = this.#storage(16 * 4 * 16);
     this.boxBuf = this.#storage(32);
     this.splatBuf = this.#storage(48);
@@ -783,14 +832,21 @@ export class Renderer {
     const view = camera.view();
     const proj = camera.proj(w / h);
     const fy = h / (2 * Math.tan(camera.fovy / 2));
-    const u = new Float32Array(64);
+    const u = new Float32Array(100);
     u.set(view, 0);
     u.set(proj, 16);
     u.set([w, h, fy, fy], 32);
     u.set([...camera.eye, 1], 36);
     u.set([1.5 * this.voxelSize, this.showVoxels ? 0.28 : 0, this.floorY, this.gridRadius], 40);
     u.set(invert(mul(proj, view)), 44);
-    u.set([this.style, 0, 0, 0], 60);
+    u.set([this.style, this.arranging ? 1 : 0, this.inside ? 1 : 0, 0], 60);
+    if (this.mood) {
+      u.set([...this.mood.ambient, 1], 64);
+      this.mood.lamps.slice(0, 4).forEach(({ at, rgb }, i) => {
+        u.set(rgb, 68 + 4 * i);
+        u.set(at, 84 + 4 * i);
+      });
+    }
     this.device.queue.writeBuffer(this.camBuf, 0, u);
 
     const enc = this.device.createCommandEncoder();

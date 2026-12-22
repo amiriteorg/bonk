@@ -6,7 +6,11 @@
 //! a one-voxel-thick desk. [`sweep`] provides the same guarantee for
 //! kinematic movers (drone, projectiles) without a rigid body.
 
+mod bounce;
 pub mod controllers;
+pub mod export;
+pub mod fronts;
+mod level;
 pub mod objects;
 pub mod robot;
 pub mod sweep;
@@ -110,6 +114,8 @@ pub const INSTANCE_FLOATS: usize = 16;
 pub struct PhysicsScene {
     world: PhysicsWorld,
     grid: VoxelGrid,
+    /// The collider of `grid`.
+    room: Option<ColliderHandle>,
     bodies: Vec<Body>,
     prev: Vec<Vec3>,
     guard_hits: u64,
@@ -119,9 +125,58 @@ pub struct PhysicsScene {
     /// Per-splat bone index + 1 (0 = static scene).
     splat_bones: Vec<u32>,
     robots: Vec<robot::Robot>,
+    /// Doors and drawers (see `fronts.rs`).
+    fronts: Vec<fronts::LiveFront>,
     /// Below this height a scanned object is lost (see `rescue_fallen`).
     void_y: f32,
+    no_tricks: bool,
+    dt: f32,
 }
+
+/// Takes out contacts with the faces inside the room, where its boxes meet.
+/// Whatever slides sinks in a fraction of a millimetre, and stopped dead at
+/// the side of the next box of the same flat floor.
+struct Seams<'a> {
+    grid: &'a VoxelGrid,
+    room: Option<ColliderHandle>,
+    meetings: bounce::Meetings,
+}
+
+impl PhysicsHooks for Seams<'_> {
+    fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
+        let ours = bounce::ours(context.colliders, context.collider1, context.collider2);
+        if ours {
+            self.meetings.note(context);
+        }
+        let ModifiableContacts::Rigid(m) = &mut context.contacts else {
+            return;
+        };
+        if ours {
+            *m.restitution = 0.0;
+        }
+        let first = Some(context.collider1) == self.room;
+        if !first && Some(context.collider2) != self.room {
+            return;
+        }
+        let out = if first { *m.normal } else { -*m.normal };
+        if out.y > 0.7 {
+            return;
+        }
+        // A real face has room in front of it. A tenth of a voxel down: the
+        // edge of a flat floor counts as floor.
+        let vs = self.grid.voxel_size;
+        let inside = m.solver_contacts.iter().all(|c| {
+            let p = if first { c.anchor1 } else { c.anchor2 } + out * (0.5 * vs);
+            self.grid.occupied_at([p.x, p.y - 0.1 * vs, p.z])
+        });
+        if inside {
+            m.solver_contacts.clear();
+        }
+    }
+}
+
+/// The static room's collision group (robots use bits 2–25, cloth bit 1).
+const ROOM_GROUP: Group = Group::GROUP_31;
 
 fn v(a: Vec3) -> Vector {
     Vector::new(a[0], a[1], a[2])
@@ -135,11 +190,18 @@ impl PhysicsScene {
         world.integration_parameters.dt = STEP_DT;
         world.integration_parameters.length_unit = 0.1;
         world.integration_parameters.max_ccd_substeps = 2;
+        // Contacts are springs. At Rapier's 30 Hz (60 against the room) the
+        // blocks of a stack of ten sank up to 8 mm into each other; sinking
+        // goes with 1/frequency², and 240 Hz explodes at this step.
+        let contact = SpringCoefficients::new(120.0, 10.0);
+        world.integration_parameters.contact_softness = contact;
+        world.integration_parameters.static_contact_softness = contact;
         // The scene is one static compound of greedy-merged boxes rather than
         // Rapier's native `Voxels` shape: Rapier 0.35–0.36 panics ("stale
         // ContactRef manifold ordinal") as soon as two balls touch a `Voxels`
         // collider. Repro: docs/repro/rapier-voxels-ball-panic.rs; ADR-0003.
         let boxes = grid.greedy_boxes();
+        let mut room = None;
         if !boxes.is_empty() {
             let vs = grid.voxel_size;
             let parts: Vec<(Pose, SharedShape)> = boxes
@@ -156,8 +218,14 @@ impl PhysicsScene {
             let collider = ColliderBuilder::compound(parts)
                 .friction(surface.friction)
                 .restitution(surface.restitution)
+                .collision_groups(InteractionGroups::new(
+                    ROOM_GROUP,
+                    Group::ALL,
+                    InteractionTestMode::And,
+                ))
+                .active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS)
                 .build();
-            world.insert_collider(collider, None);
+            room = Some(world.insert_collider(collider, None));
         }
         // 30 cm under the lowest solid voxel: nothing scanned belongs there.
         let void_y = grid
@@ -167,8 +235,11 @@ impl PhysicsScene {
             });
         Self {
             void_y,
+            no_tricks: false,
+            dt: STEP_DT,
             world,
             grid: grid.clone(),
+            room,
             bodies: Vec::new(),
             prev: Vec::new(),
             guard_hits: 0,
@@ -176,6 +247,7 @@ impl PhysicsScene {
             bones: Vec::new(),
             splat_bones: Vec::new(),
             robots: Vec::new(),
+            fronts: Vec::new(),
         }
     }
 
@@ -197,7 +269,7 @@ impl PhysicsScene {
             .linvel(v(spec.linvel))
             .angvel(v(spec.angvel))
             .ccd_enabled(true)
-            .linear_damping(0.02)
+            .linear_damping(if self.no_tricks { 0.0 } else { 0.02 })
             .angular_damping(0.05)
             .build();
         let handle = self.world.insert_body(rb);
@@ -213,6 +285,9 @@ impl PhysicsScene {
             Some(m) => builder.mass(m),
             None => builder.density(spec.material.density),
         };
+        if self.no_tricks {
+            builder = builder.active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS);
+        }
         self.world.insert_collider(builder.build(), Some(handle));
         self.bodies.push(Body {
             scene: false,
@@ -221,6 +296,13 @@ impl PhysicsScene {
             color: spec.color,
         });
         self.bodies.len() - 1
+    }
+
+    /// Use another time step than [`STEP_DT`], to see whether an answer
+    /// depends on it.
+    pub fn set_step(&mut self, dt: f32) {
+        self.dt = dt;
+        self.world.integration_parameters.dt = dt;
     }
 
     /// Remove every body the user spawned (scanned objects stay).
@@ -240,12 +322,48 @@ impl PhysicsScene {
             [t.x, t.y, t.z]
         }));
         self.robots_pre_step();
-        self.world.step();
-        self.robots_post_step(STEP_DT);
+        let seams = Seams {
+            grid: &self.grid,
+            room: self.room,
+            meetings: Default::default(),
+        };
+        self.world.step_with_events(&seams, &());
+        if self.no_tricks {
+            bounce::part(&mut self.world, seams.meetings);
+        }
+        self.robots_post_step(self.dt);
         if self.swept_guard {
             self.guard_tunnelling();
         }
         self.rescue_fallen();
+    }
+
+    /// For experiments: without what the game adds to play well. Nothing is
+    /// slowed down by a made-up drag (but spin is damped a little: all the
+    /// rolling resistance there is), and what falls out of the scan stops
+    /// there for good, instead of going back to its place. Bounces get their
+    /// friction (`bounce.rs`).
+    pub fn play_no_tricks(&mut self) {
+        self.no_tricks = true;
+        for b in &self.bodies {
+            let colliders = (self.world.bodies.get(b.handle)).map_or(&[][..], |b| b.colliders());
+            for c in colliders {
+                if let Some(c) = self.world.colliders.get_mut(*c) {
+                    c.set_active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS);
+                }
+            }
+            // (Cloth particles need theirs to hold together.)
+            if let Some(rb) = self.world.bodies.get_mut(b.handle)
+                && rb.linear_damping() < 0.1
+            {
+                rb.set_linear_damping(0.0);
+            }
+        }
+    }
+
+    /// Has something at height `y` fallen out of the scan?
+    pub fn is_lost(&self, y: f32) -> bool {
+        y < self.void_y
     }
 
     /// A scanned object that has fallen 30 cm below the room's lowest solid
@@ -254,6 +372,19 @@ impl PhysicsScene {
     /// metre down, two thin floor pieces on a real scan sank 1.4 m unseen.)
     fn rescue_fallen(&mut self) {
         let void = self.void_y;
+        if self.no_tricks {
+            for b in &self.bodies {
+                if let Some(rb) = self.world.bodies.get_mut(b.handle)
+                    && rb.is_dynamic()
+                    && rb.translation().y < void
+                {
+                    rb.set_linvel(Vector::ZERO, false);
+                    rb.set_angvel(Vector::ZERO, false);
+                    rb.set_body_type(RigidBodyType::Fixed, false);
+                }
+            }
+            return;
+        }
         for b in &self.bones {
             if let Some(rb) = self.world.bodies.get_mut(b.handle)
                 && rb.translation().y < void
@@ -274,6 +405,9 @@ impl PhysicsScene {
     /// the contact point and reflect its normal velocity (restitution 0.3).
     fn guard_tunnelling(&mut self) {
         for (i, b) in self.bodies.iter().enumerate() {
+            if self.is_front(b.handle) {
+                continue; // on its joint, it cannot go astray
+            }
             let r = match b.shape {
                 Shape::Ball { radius } => radius,
                 Shape::Cuboid { half_extents: h } => h[0].min(h[1]).min(h[2]),
@@ -344,6 +478,17 @@ impl PhysicsScene {
         [l.x, l.y, l.z]
     }
 
+    /// Change a body's velocity at once.
+    pub fn push_body(&mut self, i: usize, dv: Vec3) {
+        let rb = &mut self.world.bodies[self.bodies[i].handle];
+        rb.set_linvel(rb.linvel() + v(dv), true);
+    }
+
+    pub fn body_angvel(&self, i: usize) -> Vec3 {
+        let a = self.world.bodies[self.bodies[i].handle].angvel();
+        [a.x, a.y, a.z]
+    }
+
     pub fn body_mass(&self, i: usize) -> f32 {
         self.world.bodies[self.bodies[i].handle].mass()
     }
@@ -407,6 +552,7 @@ impl PhysicsScene {
             out.extend_from_slice(&q);
             out.extend_from_slice(&b.color);
         }
+        self.write_drawer_boxes(out);
         self.write_robot_instances(out);
     }
 

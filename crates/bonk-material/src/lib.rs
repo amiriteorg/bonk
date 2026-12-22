@@ -60,8 +60,12 @@ pub fn estimate_all(scene: &mut Scene) {
             scene.materials.push(mat);
             scene.objects[i].material = Some(scene.materials.len() - 1);
         }
-        if scene.objects[i].movable && scene.objects[i].mass_kg.is_none() {
-            scene.objects[i].mass_kg = mass::estimate_object_mass(scene, i).ok();
+        if scene.objects[i].mass_kg.is_none() {
+            if let Some(j) = scene.objects[i].joint {
+                scene.objects[i].mass_kg = Some(mass::front_mass(&j));
+            } else if scene.objects[i].movable {
+                scene.objects[i].mass_kg = mass::estimate_object_mass(scene, i).ok();
+            }
         }
     }
 }

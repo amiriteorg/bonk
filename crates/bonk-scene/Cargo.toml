@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+libm.workspace = true
 flate2.workspace = true
 ruzstd.workspace = true
 serde.workspace = true

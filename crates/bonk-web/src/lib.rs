@@ -7,15 +7,22 @@
 //! Data never leaves the page: files arrive as bytes from a local file picker
 //! or the local server, and `export_bundle` hands bytes back for a local save.
 
+use bonk_physics::fronts::FrontPart;
 use bonk_physics::{BodySpec, PhysicsScene, SimMaterial};
 use bonk_scene::LabelSource;
+use bonk_scene::arrange::{Layout, Piece, Selection};
 use bonk_scene::capture::{Capture, Frame, Intrinsics};
+use bonk_scene::facing::Facing;
 use bonk_scene::fuse::{FuseParams, SurfelMap};
+use bonk_scene::math::{add, quat_from_axis_angle, quat_rotate, scale, sub};
 use bonk_scene::registration::{self, Thresholds};
 use bonk_scene::{
-    GravityFrame, Scene, SplatCloud, VoxelGrid, VoxelProvenance, VoxelizeParams, bundle, ply, spz,
+    Aabb, GravityFrame, JointKind, Scene, SplatCloud, VoxelGrid, VoxelProvenance, VoxelizeParams,
+    bundle, ply, spz,
 };
 use wasm_bindgen::prelude::*;
+
+mod lab;
 
 /// Floats per splat in [`Playground::splat_buffer`] (as u32 words).
 pub const SPLAT_WORDS: usize = 12;
@@ -35,7 +42,40 @@ pub struct Playground {
     views: Vec<View>,
     autopilots: Vec<Autopilot>,
     sim_time: f32,
+    /// Lamps put into the scan, and the light they give each splat.
+    lamps: Vec<[f32; 3]>,
+    light: Vec<u32>,
+    arranging: Option<Arranging>,
+    /// Look past walls and ceiling seen from behind, as into a doll's house.
+    inside: bool,
+    facing: Option<Facing>,
 }
+
+/// The room while it is being rearranged. Physics is off meanwhile.
+struct Arranging {
+    layout: Layout,
+    selection: Selection,
+    /// Per splat shown: bone 1 for what is selected.
+    bones: Vec<u32>,
+    /// Bounds of the selection where it was scanned.
+    bounds: Aabb,
+    held: Option<Held>,
+    /// The scene before each edit, latest last.
+    undo: Vec<Scene>,
+    changed: bool,
+}
+
+/// A piece out of the scene, not yet put down.
+struct Held {
+    piece: Piece,
+    /// Room and piece together, for drawing.
+    shown: SplatCloud,
+    offset: [f32; 2],
+    yaw: f32,
+}
+
+/// Edits that can be taken back (each keeps a copy of the scene).
+const UNDO: usize = 3;
 
 #[derive(Debug, Clone, Copy)]
 struct View {
@@ -103,7 +143,7 @@ fn err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
 
-fn pack_splats(s: &SplatCloud, bones: &[u32]) -> Vec<u32> {
+fn pack_splats(s: &SplatCloud, bones: &[u32], normals: &[u32], light: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(s.len() * SPLAT_WORDS);
     for i in 0..s.len() {
         let p = s.positions[i];
@@ -113,9 +153,11 @@ fn pack_splats(s: &SplatCloud, bones: &[u32]) -> Vec<u32> {
         let packed = rgba[0] | rgba[1] << 8 | rgba[2] << 16 | rgba[3] << 24;
         let cov = s.covariance(i);
         out.extend_from_slice(&[p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), packed]);
-        let bone = bones.get(i).copied().unwrap_or(0);
+        let normal = normals.get(i).copied().unwrap_or(0);
+        let bone = bones.get(i).copied().unwrap_or(0) | normal << 20;
         out.extend_from_slice(&[cov[0].to_bits(), cov[1].to_bits(), cov[2].to_bits(), bone]);
-        out.extend_from_slice(&[cov[3].to_bits(), cov[4].to_bits(), cov[5].to_bits(), 0]);
+        let lit = light.get(i).copied().unwrap_or(0);
+        out.extend_from_slice(&[cov[3].to_bits(), cov[4].to_bits(), cov[5].to_bits(), lit]);
     }
     out
 }
@@ -134,7 +176,8 @@ impl Playground {
             // A whole recorded capture: drift-corrected globally, then fused.
             let (map, _) =
                 bonk_scene::refine::fuse_capture(&cap, FuseParams::default(), cap.settled_start());
-            let scene = scene_from_scan(map.to_splats(), cap.gravity, 0.02, None)?;
+            let mut scene = scene_from_scan(map.to_splats(), cap.gravity, 0.02, None)?;
+            find_fronts(&mut scene)?;
             pg.views = cap
                 .frames
                 .iter()
@@ -187,6 +230,9 @@ impl Playground {
     }
 
     fn splats(&self) -> &SplatCloud {
+        if let Some(h) = self.arranging.as_ref().and_then(|a| a.held.as_ref()) {
+            return &h.shown;
+        }
         match (&self.scene, &self.source) {
             (Some(s), _) => &s.splats,
             (None, Some(s)) => s,
@@ -198,12 +244,19 @@ impl Playground {
         self.splats().len()
     }
 
-    /// GPU-ready splats: per splat 12 words `[x y z rgba8] [cxx cxy cxz 0] [cyy cyz czz 0]`.
+    /// GPU-ready splats: per splat 12 words `[x y z rgba8] [cxx cxy cxz bone] [cyy cyz czz light]`.
+    /// The top 12 bits of `bone` are the normal while looking inside, else 0.
     pub fn splat_buffer(&self) -> Vec<u32> {
-        pack_splats(
-            self.splats(),
-            self.physics.as_ref().map_or(&[], |p| p.splat_bones()),
-        )
+        let bones = match (&self.arranging, &self.physics) {
+            (Some(a), _) => &a.bones[..],
+            (None, Some(p)) => p.splat_bones(),
+            (None, None) => &[],
+        };
+        let normals = match &self.facing {
+            Some(f) if self.inside => f.packed(self.splats()),
+            _ => Vec::new(),
+        };
+        pack_splats(self.splats(), bones, &normals, &self.light)
     }
 
     /// The scan as toy blocks, for the stylised "Toy" look: one cube per
@@ -293,6 +346,9 @@ impl Playground {
 
     /// Per-splat bone index + 1 (0 = static), for the depth-sort worker.
     pub fn splat_bones(&self) -> Vec<u32> {
+        if let Some(a) = &self.arranging {
+            return a.bones.clone();
+        }
         self.physics
             .as_ref()
             .map_or_else(Vec::new, |p| p.splat_bones().to_vec())
@@ -300,6 +356,26 @@ impl Playground {
 
     /// Current bone transforms, 12 floats each: `[rest xyz, 0, pos xyz, 0, q xyzw]`.
     pub fn bones(&self) -> Vec<f32> {
+        if let Some(a) = &self.arranging {
+            let (r, d, yaw) = a.held.as_ref().map_or(([0.0; 3], [0.0; 2], 0.0), |h| {
+                (h.piece.pivot, h.offset, h.yaw)
+            });
+            let (s, c) = (0.5 * yaw).sin_cos();
+            return vec![
+                r[0],
+                r[1],
+                r[2],
+                0.0,
+                r[0] + d[0],
+                r[1],
+                r[2] + d[1],
+                0.0,
+                0.0,
+                s,
+                0.0,
+                c,
+            ];
+        }
         let mut out = Vec::new();
         if let Some(p) = &self.physics {
             p.write_bones(&mut out);
@@ -472,12 +548,17 @@ impl Playground {
             views: Vec::new(),
             autopilots: Vec::new(),
             sim_time: 0.0,
+            lamps: Vec::new(),
+            light: Vec::new(),
+            arranging: None,
+            inside: false,
+            facing: None,
         }
     }
 
     fn rebuild_physics(&mut self) {
         self.physics = self.scene.as_ref().and_then(|s| {
-            let has_objects = s.objects.iter().any(|o| o.movable && !o.voxels.is_empty());
+            let has_objects = s.objects.iter().any(|o| o.has_body());
             if has_objects {
                 PhysicsScene::from_scene(s).ok().map(|(p, _)| p)
             } else {
@@ -490,11 +571,38 @@ impl Playground {
         self.autopilots.clear();
     }
 
+    /// Look past what is seen from behind (walls and ceiling, from outside).
+    /// Draw with `splat_buffer` again, and start rays at `look_past`. Returns
+    /// whether it is on: not every trained scan knows which side is which.
+    pub fn see_inside(&mut self, on: bool) -> bool {
+        if on && self.facing.is_none() {
+            self.facing = self.scene.as_ref().and_then(|s| Facing::new(&s.splats));
+        }
+        self.inside = on && self.facing.is_some();
+        self.inside
+    }
+
+    /// Where a ray from the eye starts: behind the walls that are not drawn.
+    pub fn look_past(&self, o: &[f32], d: &[f32]) -> Vec<f32> {
+        let grid = self.scene.as_ref().and_then(|s| s.voxels.as_ref());
+        match (&self.facing, grid) {
+            (Some(f), Some(v)) if self.inside => f
+                .look_past(&v.grid, [o[0], o[1], o[2]], [d[0], d[1], d[2]])
+                .to_vec(),
+            _ => o.to_vec(),
+        }
+    }
+
     /// Ray against the scene: collision field once gravity is known, a coarse
     /// source-frame grid before. Returns `[px py pz nx ny nz t]` or empty.
     pub fn raycast(&self, o: &[f32], d: &[f32]) -> Vec<f32> {
         let (origin, dir) = ([o[0], o[1], o[2]], [d[0], d[1], d[2]]);
         if let Some(p) = &self.physics {
+            if let Some(h) = p.pick_front(origin, dir) {
+                let d = bonk_scene::math::normalize(dir);
+                let q = bonk_scene::math::add(origin, bonk_scene::math::scale(d, h.distance));
+                return vec![q[0], q[1], q[2], -d[0], -d[1], -d[2], h.distance];
+            }
             if let Some((q, n, t)) = p.raycast_scene(origin, dir, 100.0) {
                 return vec![q[0], q[1], q[2], n[0], n[1], n[2], t];
             }
@@ -506,6 +614,50 @@ impl Playground {
             }
         }
         Vec::new()
+    }
+
+    /// Open the closed door or drawer a ray meets, or shut the open one.
+    /// Returns `{id, label, open}` as JSON, or "" if it met none (or the
+    /// inside of a drawer, where things are put).
+    pub fn toggle_front(&mut self, o: &[f32], d: &[f32]) -> Result<String, JsError> {
+        let Some(p) = &mut self.physics else {
+            return Ok(String::new());
+        };
+        let Some(hit) = p
+            .pick_front([o[0], o[1], o[2]], [d[0], d[1], d[2]])
+            .filter(|h| h.part != FrontPart::DrawerBox)
+        else {
+            return Ok(String::new());
+        };
+        let open = p.openness(hit.id).unwrap_or(0.0) < 0.5;
+        p.set_open(hit.id, if open { 1.0 } else { 0.0 })
+            .map_err(|e| JsError::new(&e))?;
+        let label = self
+            .scene
+            .as_ref()
+            .and_then(|s| s.objects.iter().find(|x| x.id == hit.id))
+            .map(|x| x.label.as_str());
+        Ok(serde_json::json!({"id": hit.id, "label": label, "open": open}).to_string())
+    }
+
+    /// Correct how a found front moves: `slide`, `hinge_left`, `hinge_right`,
+    /// or `fixed` if it does not (it goes back into the room).
+    pub fn set_joint(&mut self, id: u16, kind: &str) -> Result<(), JsError> {
+        let kind = match kind {
+            "slide" => Some(JointKind::Slide),
+            "hinge_left" => Some(JointKind::HingeLeft),
+            "hinge_right" => Some(JointKind::HingeRight),
+            "fixed" => None,
+            _ => return Err(JsError::new("unknown joint")),
+        };
+        let scene = self
+            .scene
+            .as_mut()
+            .ok_or_else(|| JsError::new("no scene"))?;
+        scene.set_joint(id, kind).map_err(err)?;
+        bonk_material::estimate_all(scene);
+        self.rebuild_physics();
+        Ok(())
     }
 
     /// Advance physics by a rendered frame's `dt` (fixed 120 Hz steps inside).
@@ -680,6 +832,7 @@ impl Playground {
                             "material": m.map(|m| &m.name), "mass_kg": o.effective_mass(),
                             "label_source": o.label_source,
                             "segmented": !o.voxels.is_empty(),
+                            "joint": o.joint.map(|j| j.kind),
                             "soft": m.is_some_and(|m| bonk_material::priors::is_soft(&m.name)),
                             "center": ([0, 1, 2].map(|i| 0.5 * (o.bounds.min[i] + o.bounds.max[i]))),
                         })
@@ -707,6 +860,281 @@ impl Playground {
             .ok_or_else(|| JsError::new("set gravity first"))?;
         bundle::write(s).map_err(err)
     }
+
+    /// What can be pushed in an experiment: `[{name, stuck, size, at}]` as
+    /// JSON, tallest first.
+    /// `stuck`: the scan has it sunk into the room, so it cannot move.
+    pub fn lab_things(&self) -> Result<String, JsError> {
+        let s = self
+            .scene
+            .as_ref()
+            .ok_or_else(|| JsError::new("set gravity first"))?;
+        let plan = bonk_physics::objects::ScenePlan::new(s).map_err(|e| JsError::new(&e))?;
+        let mut things: Vec<_> = plan
+            .loose
+            .iter()
+            .filter_map(|o| Some((s.objects.iter().find(|x| x.id == o.id)?.bounds, o)))
+            .map(|(b, o)| (sub(b.max, b.min), scale(add(b.min, b.max), 0.5), o))
+            .collect();
+        things.sort_by(|a, b| b.0[1].total_cmp(&a.0[1]).then(a.2.id.cmp(&b.2.id)));
+        let things: Vec<_> = things
+            .iter()
+            .map(|(size, at, o)| {
+                serde_json::json!({
+                    "name": format!("{}#{}", o.label, o.id),
+                    "stuck": plan.is_hemmed_in(o),
+                    "size": size,
+                    "at": at,
+                })
+            })
+            .collect();
+        serde_json::to_string(&things).map_err(err)
+    }
+
+    /// The scene for another simulator, as text: `format` is `mjcf`, `usd` or
+    /// `urdf`.
+    pub fn export_sim(&self, name: &str, format: &str) -> Result<Vec<u8>, JsError> {
+        let s = self
+            .scene
+            .as_ref()
+            .ok_or_else(|| JsError::new("set gravity first"))?;
+        let format = bonk_physics::export::Format::from_name(format)
+            .ok_or_else(|| JsError::new("unknown format"))?;
+        bonk_physics::export::export(s, name, format)
+            .map(String::into_bytes)
+            .map_err(|e| JsError::new(&e))
+    }
+}
+
+impl Arranging {
+    /// Mark what is selected, for drawing and grabbing.
+    fn mark(&mut self, scene: &Scene) {
+        let member = if self.selection.is_empty() {
+            vec![false; scene.splats.len()]
+        } else {
+            self.layout.members(scene, &self.selection)
+        };
+        self.bones = member.iter().map(|m| u32::from(*m)).collect();
+        self.bounds = Aabb::EMPTY;
+        for (p, _) in scene.splats.positions.iter().zip(&member).filter(|x| *x.1) {
+            self.bounds.grow(*p);
+        }
+    }
+}
+
+/// Rearranging: pick furniture, drag it about, put it down or take it away.
+#[wasm_bindgen]
+impl Playground {
+    /// Start: physics stops, and loose things are back where they were scanned.
+    pub fn arrange_begin(&mut self) -> Result<(), JsError> {
+        let scene = self
+            .scene
+            .as_ref()
+            .ok_or_else(|| JsError::new("set gravity first"))?;
+        let layout = Layout::new(scene).map_err(err)?;
+        self.arranging = Some(Arranging {
+            selection: Selection::default(),
+            bones: vec![0; scene.splats.len()],
+            layout,
+            bounds: Aabb::EMPTY,
+            held: None,
+            undo: Vec::new(),
+            changed: false,
+        });
+        self.physics = None;
+        Ok(())
+    }
+
+    /// Add what a ray meets to the selection (or take it out again); floor
+    /// and walls clear it. A piece being held is put down first. Returns
+    /// whether something is selected now.
+    pub fn arrange_pick(&mut self, o: &[f32], d: &[f32]) -> Result<bool, JsError> {
+        self.arrange_drop()?;
+        let (Some(a), Some(scene)) = (&mut self.arranging, &self.scene) else {
+            return Ok(false);
+        };
+        match scene.pick_piece(&a.layout, [o[0], o[1], o[2]], [d[0], d[1], d[2]]) {
+            Some(hit) => a.selection.toggle(&hit),
+            None => a.selection = Selection::default(),
+        }
+        a.mark(scene);
+        Ok(!a.selection.is_empty())
+    }
+
+    /// Where a ray meets the selected piece's box, `[x y z]`, or empty.
+    pub fn arrange_grab(&self, o: &[f32], d: &[f32]) -> Vec<f32> {
+        let Some(a) = self.arranging.as_ref().filter(|a| !a.selection.is_empty()) else {
+            return Vec::new();
+        };
+        let (o, d) = ([o[0], o[1], o[2]], [d[0], d[1], d[2]]);
+        // Into the frame it was scanned in.
+        let (mut p, mut v) = (o, d);
+        if let Some(h) = &a.held {
+            let back = quat_from_axis_angle([0.0, 1.0, 0.0], -h.yaw);
+            let at = add(h.piece.pivot, [h.offset[0], 0.0, h.offset[1]]);
+            p = add(quat_rotate(back, sub(o, at)), h.piece.pivot);
+            v = quat_rotate(back, d);
+        }
+        let (mut near, mut far) = (0.0f32, f32::MAX);
+        for i in 0..3 {
+            let (x, y) = (
+                (a.bounds.min[i] - p[i]) / v[i],
+                (a.bounds.max[i] - p[i]) / v[i],
+            );
+            near = near.max(x.min(y));
+            far = far.min(x.max(y));
+        }
+        if near > far {
+            return Vec::new();
+        }
+        add(o, scale(d, near)).to_vec()
+    }
+
+    /// Take the selection out of the room (once: later calls change nothing)
+    /// and fill in what it hid. Returns whether the splats changed.
+    pub fn arrange_lift(&mut self) -> Result<bool, JsError> {
+        let (Some(a), Some(scene)) = (&mut self.arranging, &mut self.scene) else {
+            return Ok(false);
+        };
+        if a.held.is_some() || a.selection.is_empty() {
+            return Ok(false);
+        }
+        let before = scene.clone();
+        let piece = match scene.lift(&a.layout, &a.selection) {
+            Ok(p) => p,
+            Err(e) => {
+                *scene = before;
+                return Err(err(e));
+            }
+        };
+        if a.undo.len() == UNDO {
+            a.undo.remove(0);
+        }
+        a.undo.push(before);
+        a.changed = true;
+        let mut shown = scene.splats.clone();
+        shown.append_lower_degree(&piece.splats);
+        a.bones = vec![0; scene.splats.len()];
+        a.bones.resize(shown.len(), 1);
+        a.held = Some(Held {
+            piece,
+            shown,
+            offset: [0.0; 2],
+            yaw: 0.0,
+        });
+        Ok(true)
+    }
+
+    /// Shift the held piece by metres and turn it by radians.
+    pub fn arrange_move(&mut self, dx: f32, dz: f32, turn: f32) {
+        let Some(h) = self.arranging.as_mut().and_then(|a| a.held.as_mut()) else {
+            return;
+        };
+        // Its middle stays in the scanned space, where voxels exist.
+        let b = self
+            .scene
+            .as_ref()
+            .and_then(|s| s.voxels.as_ref())
+            .map(|v| v.grid.bounds());
+        let pivot = [h.piece.pivot[0], h.piece.pivot[2]];
+        for (i, d) in [dx, dz].into_iter().enumerate() {
+            h.offset[i] += d;
+            if let Some(b) = &b {
+                h.offset[i] = h.offset[i]
+                    .max(b.min[2 * i] - pivot[i])
+                    .min(b.max[2 * i] - pivot[i]);
+            }
+        }
+        h.yaw += turn;
+    }
+
+    /// Put the held piece down where it is. Returns whether there was one.
+    pub fn arrange_drop(&mut self) -> Result<bool, JsError> {
+        let (Some(a), Some(scene)) = (&mut self.arranging, &mut self.scene) else {
+            return Ok(false);
+        };
+        let Some(h) = a.held.take() else {
+            return Ok(false);
+        };
+        scene.place(h.piece, h.offset, h.yaw).map_err(err)?;
+        a.settle(scene)?;
+        self.facing = self.inside.then(|| Facing::new(&scene.splats)).flatten();
+        Ok(true)
+    }
+
+    /// Take the selection away for good.
+    pub fn arrange_delete(&mut self) -> Result<bool, JsError> {
+        self.arrange_lift()?;
+        let (Some(a), Some(scene)) = (&mut self.arranging, &self.scene) else {
+            return Ok(false);
+        };
+        let had = a.held.take().is_some();
+        a.settle(scene)?;
+        self.facing = self.inside.then(|| Facing::new(&scene.splats)).flatten();
+        Ok(had)
+    }
+
+    /// Back to before the last move or removal.
+    pub fn arrange_undo(&mut self) -> Result<bool, JsError> {
+        let (Some(a), Some(scene)) = (&mut self.arranging, &mut self.scene) else {
+            return Ok(false);
+        };
+        let Some(before) = a.undo.pop() else {
+            return Ok(false);
+        };
+        a.held = None;
+        *scene = before;
+        a.settle(scene)?;
+        self.facing = self.inside.then(|| Facing::new(&scene.splats)).flatten();
+        Ok(true)
+    }
+
+    /// Done: put down what is held, and physics starts in the new room.
+    pub fn arrange_end(&mut self) -> Result<(), JsError> {
+        self.arrange_drop()?;
+        if let (Some(a), Some(scene)) = (self.arranging.take(), &mut self.scene)
+            && a.changed
+        {
+            scene.restamp().map_err(err)?;
+        }
+        self.rebuild_physics();
+        self.relight();
+        Ok(())
+    }
+
+    /// Put up to four lamps in the room, `[x y z]*`: each splat gets their
+    /// light, with the room's own shadows. Draw with `splat_buffer` again.
+    pub fn set_lamps(&mut self, at: &[f32]) {
+        self.lamps = at.as_chunks::<3>().0.to_vec();
+        self.relight();
+    }
+
+    fn relight(&mut self) {
+        self.light = match self.scene.as_ref().map(|s| (&s.splats, &s.voxels)) {
+            Some((splats, Some(v))) => bonk_scene::light::light(splats, &v.grid, &self.lamps),
+            _ => Vec::new(),
+        };
+    }
+}
+
+impl Arranging {
+    /// After an edit: a new floor plan, nothing selected.
+    fn settle(&mut self, scene: &Scene) -> Result<(), JsError> {
+        self.layout = Layout::new(scene).map_err(err)?;
+        self.selection = Selection::default();
+        self.mark(scene);
+        Ok(())
+    }
+}
+
+/// Doors and drawers, in a scan at full detail. (The live twin right after
+/// Finish goes without: this takes seconds on a big scan, and its 8 mm
+/// surfels blur the gaps it looks for.)
+fn find_fronts(scene: &mut Scene) -> Result<(), JsError> {
+    if scene.find_joints().map_err(err)? > 0 {
+        bonk_material::estimate_all(scene);
+    }
+    Ok(())
 }
 
 /// Splats fused from a gravity-aligned scan → a playable, registered scene.
@@ -1104,12 +1532,13 @@ impl Sharpener {
                     .map_err(|e| JsError::new(&e))?,
             )
         };
-        let scene = scene_from_scan(
+        let mut scene = scene_from_scan(
             splats,
             self.gravity,
             voxel_size.clamp(0.01, 0.1),
             labels.as_ref(),
         )?;
+        find_fronts(&mut scene)?;
         let mut pg = Playground::empty();
         pg.voxel_size = voxel_size;
         pg.scene = Some(scene);

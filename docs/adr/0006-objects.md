@@ -83,4 +83,4 @@ model downloads.
     support;
   - two touching objects become one segment;
   - the surface under a moved object was never scanned, so it shows as a
-    hole (GAPS.md).
+    hole (GAPS.md). Rearranging fills it in (ADR-0010).

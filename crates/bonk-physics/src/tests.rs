@@ -208,6 +208,70 @@ mod scanned_objects {
         }
     }
 
+    /// The messy room as a phone captures it: undersides and backs unseen.
+    fn scanned_room() -> (Scene, PhysicsScene, crate::objects::ObjectReport) {
+        let f = fixture::desk(fixture::DeskOptions::cluttered());
+        let truth = Scene::from_source(f.splats_source, f.gravity).unwrap();
+        let cap = fixture::scan(&truth.splats, 48, 1.0);
+        let mut map = bonk_scene::fuse::SurfelMap::new(Default::default());
+        for fr in &cap.frames {
+            map.integrate(fr).unwrap();
+        }
+        map.flush();
+        let mut s = Scene::from_source(map.to_splats(), cap.gravity).unwrap();
+        s.bake_voxels(VoxelizeParams::default()).unwrap();
+        s.segment_objects(&SegmentParams::default()).unwrap();
+        bonk_material::estimate_all(&mut s);
+        let (w, r) = PhysicsScene::from_scene(&s).unwrap();
+        (s, w, r)
+    }
+
+    #[test]
+    fn a_scanned_ball_is_loose() {
+        // Little of a ball's footprint is near the floor, and it was taken
+        // for a part of the room: it stood still when hit.
+        let (s, mut w, r) = scanned_room();
+        let ball = object_at(&s, [-0.2, 0.08, 0.78]);
+        assert!(r.rigid.iter().any(|b| b.0 == ball), "{r:?}");
+        let radius = w
+            .bodies
+            .iter()
+            .filter_map(|b| match b.shape {
+                Shape::Ball { radius } => Some(radius),
+                _ => None,
+            })
+            .fold(0.0, f32::max);
+        assert!((radius - 0.08).abs() < 0.008, "radius {radius}");
+        // Nothing falls over on its own, the screen on its foot included.
+        w.wake_objects();
+        run(&mut w, 2.0);
+        for o in &s.objects {
+            let moved = bones_moved(&w, o.id);
+            assert!(moved < 0.03, "{} (#{}) drifted {moved} m", o.label, o.id);
+        }
+        w.kick_object(ball, [0.0, 0.0, -0.5]);
+        run(&mut w, 0.5);
+        let moved = bones_moved(&w, ball);
+        assert!(moved > 0.1, "moved {moved}");
+    }
+
+    #[test]
+    fn a_block_slides_over_a_scanned_floor() {
+        // v² / 2 μ g = 0.23 m; on the steps between two voxel layers it went 2 cm.
+        let (_, mut w, _) = scanned_room();
+        let wood = SimMaterial {
+            density: 650.0,
+            friction: 0.5,
+            restitution: 0.0,
+        };
+        let mut block = BodySpec::cuboid([0.0, 0.036, 0.9], [0.04, 0.015, 0.04], wood);
+        block.linvel = [-1.5, 0.0, 0.0];
+        let b = w.spawn(&block);
+        run(&mut w, 1.5);
+        let went = -w.body_pose(b).0[0];
+        assert!((0.18..0.35).contains(&went), "went {went}");
+    }
+
     #[test]
     fn a_piece_of_floor_taken_for_an_object_stays_floor() {
         // The real scans: floor slivers segmented as "objects" left a hole
@@ -240,6 +304,7 @@ mod scanned_objects {
             movable: true,
             label_source: Default::default(),
             voxels,
+            joint: None,
         });
         let (mut w, r) = PhysicsScene::from_scene(&s).unwrap();
         assert!(r.held.contains(&id), "held: {:?}", r.held);
@@ -415,6 +480,113 @@ mod scanned_objects {
         }
         // The ball ends up resting on the sock or the floor, not inside the floor.
         assert!(w.body_pose(ball).0[1] > 0.02);
+    }
+}
+
+mod fronts {
+    use super::*;
+    use crate::fronts::FrontPart;
+    use bonk_scene::JointKind;
+
+    fn kitchen() -> (Scene, PhysicsScene) {
+        let f = fixture::kitchen();
+        let truth = Scene::from_source(f.splats_source, f.gravity).unwrap();
+        let cap = fixture::scan(&truth.splats, 48, 1.0);
+        let mut map = bonk_scene::fuse::SurfelMap::new(Default::default());
+        for fr in &cap.frames {
+            map.integrate(fr).unwrap();
+        }
+        map.flush();
+        let mut s = Scene::from_source(map.to_splats(), cap.gravity).unwrap();
+        s.bake_voxels(VoxelizeParams::default()).unwrap();
+        s.segment_objects(&Default::default()).unwrap();
+        s.find_joints().unwrap();
+        bonk_material::estimate_all(&mut s);
+        let (w, r) = PhysicsScene::from_scene(&s).unwrap();
+        assert_eq!(r.fronts.len(), 5);
+        (s, w)
+    }
+
+    #[test]
+    fn doors_swing_drawers_slide_and_stay() {
+        let (s, mut w) = kitchen();
+        let fronts: Vec<_> = s
+            .objects
+            .iter()
+            .filter_map(|o| o.joint.map(|j| (o.id, j)))
+            .collect();
+        w.wake_objects();
+        run(&mut w, 2.0);
+        for (id, _) in &fronts {
+            let open = w.openness(*id).unwrap();
+            assert!(open.abs() < 0.02, "#{id} opened by itself: {open}");
+        }
+        for (id, _) in &fronts {
+            w.set_open(*id, 1.0).unwrap();
+        }
+        run(&mut w, 3.0);
+        for (id, j) in &fronts {
+            let open = w.openness(*id).unwrap();
+            assert!((open - 1.0).abs() < 0.05, "#{id} {:?}: {open}", j.kind);
+            let bone = w.object_bones(*id)[0];
+            let moved = bonk_scene::math::sub(w.bone_position(bone), j.origin());
+            let out = bonk_scene::math::dot(moved, j.out);
+            if j.kind == JointKind::Slide {
+                assert!((out - j.limit).abs() < 0.03, "#{id} is {out} out");
+            } else {
+                assert!(out.abs() < 0.01, "#{id}'s hinge moved {out}");
+            }
+        }
+        // Open, a ray at a drawer's face meets it further out than closed.
+        let (id, j) = fronts
+            .iter()
+            .find(|(_, j)| j.kind == JointKind::Slide)
+            .unwrap();
+        let eye = bonk_scene::math::add(j.center, [0.0, 0.0, 1.5]);
+        let hit = w.pick_front(eye, [0.0, 0.0, -1.0]).unwrap();
+        assert_eq!((hit.id, hit.part), (*id, FrontPart::Face));
+        let at = hit.distance;
+        assert!((1.5 - at - j.limit).abs() < 0.05, "hit at {at}");
+        // From above, behind the face, it meets the inside.
+        let above = bonk_scene::math::add(j.center, [0.0, 0.5, j.limit - 0.15]);
+        let hit = w.pick_front(above, [0.0, -1.0, 0.0]).unwrap();
+        assert_eq!((hit.id, hit.part), (*id, FrontPart::DrawerBox));
+        // Every open drawer shows its four boards.
+        let mut drawn = Vec::new();
+        w.write_instances(&mut drawn);
+        let slides = fronts.iter().filter(|(_, j)| j.kind == JointKind::Slide);
+        assert_eq!(drawn.len(), slides.count() * 4 * crate::INSTANCE_FLOATS);
+        for (id, _) in &fronts {
+            w.set_open(*id, 0.0).unwrap();
+        }
+        run(&mut w, 3.0);
+        for (id, _) in &fronts {
+            assert!(w.openness(*id).unwrap().abs() < 0.05, "#{id} did not close");
+        }
+        assert!(w.set_open(9999, 1.0).is_err());
+    }
+
+    #[test]
+    fn an_open_drawer_catches_a_ball() {
+        let (s, mut w) = kitchen();
+        let (id, j) = s
+            .objects
+            .iter()
+            .filter_map(|o| Some((o.id, o.joint?)))
+            .filter(|(_, j)| j.kind == JointKind::Slide)
+            .max_by(|a, b| a.1.center[1].total_cmp(&b.1.center[1]))
+            .unwrap();
+        w.set_open(id, 1.0).unwrap();
+        run(&mut w, 3.0);
+        let over = crate::fronts::world_point(&j, [0.0, 0.5, j.limit - 0.15]);
+        let ball = w.spawn(&BodySpec::ball(over, 0.03, SimMaterial::named("rubber")));
+        run(&mut w, 3.0);
+        let p = w.body_pose(ball).0;
+        let bottom = j.center[1] - 0.5 * j.height;
+        assert!(
+            p[1] > bottom && p[1] < j.center[1] + 0.5 * j.height,
+            "ball at {p:?}, drawer from {bottom}"
+        );
     }
 }
 

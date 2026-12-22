@@ -105,6 +105,15 @@ const TABLE: &[Row] = &[
         youngs_gpa: (0.005, 0.004),
         poisson: (0.3, 0.1),
     },
+    // A heap of cloth, or a bag with things in it: one body, not a sheet.
+    Row {
+        name: "textile",
+        density: (200.0, 100.0),
+        friction: (0.7, 0.15),
+        restitution: (0.05, 0.05),
+        youngs_gpa: (0.001, 0.0005),
+        poisson: (0.3, 0.1),
+    },
     Row {
         name: "stone",
         density: (2400.0, 250.0),
@@ -230,6 +239,18 @@ const CATEGORIES: &[Category] = &[
         solidity: Estimate::new(0.1, 0.05),
     },
     Category {
+        label: "door",
+        material: "wood",
+        mass: Estimate::new(4.0, 2.0),
+        solidity: Estimate::new(1.0, 0.2),
+    },
+    Category {
+        label: "drawer",
+        material: "wood",
+        mass: Estimate::new(3.0, 1.5),
+        solidity: Estimate::new(0.3, 0.1),
+    },
+    Category {
         label: "desk",
         material: "wood",
         mass: Estimate::new(30.0, 12.0),
@@ -237,8 +258,75 @@ const CATEGORIES: &[Category] = &[
     },
 ];
 
-/// Categories `segment` and phone classifiers produce for loose clutter.
+/// Categories `segment`, phone classifiers and photo labels produce for
+/// loose clutter.
 const CLUTTER: &[Category] = &[
+    Category {
+        label: "clothes",
+        material: "textile",
+        mass: Estimate::new(1.0, 0.8),
+        solidity: Estimate::new(0.5, 0.2),
+    },
+    Category {
+        label: "bag",
+        material: "textile",
+        mass: Estimate::new(3.0, 2.5),
+        solidity: Estimate::new(0.4, 0.2),
+    },
+    Category {
+        label: "pillow",
+        material: "textile",
+        mass: Estimate::new(0.6, 0.3),
+        solidity: Estimate::new(0.3, 0.1),
+    },
+    Category {
+        label: "box",
+        material: "cardboard",
+        mass: Estimate::new(1.0, 1.0),
+        solidity: Estimate::new(0.3, 0.2),
+    },
+    Category {
+        label: "basket",
+        material: "wood",
+        mass: Estimate::new(0.6, 0.4),
+        solidity: Estimate::new(0.1, 0.05),
+    },
+    Category {
+        label: "dish",
+        material: "ceramic",
+        mass: Estimate::new(0.4, 0.25),
+        solidity: Estimate::new(0.2, 0.08),
+    },
+    Category {
+        label: "vase",
+        material: "ceramic",
+        mass: Estimate::new(0.8, 0.5),
+        solidity: Estimate::new(0.2, 0.08),
+    },
+    Category {
+        label: "lamp",
+        material: "plastic",
+        mass: Estimate::new(1.0, 0.7),
+        solidity: Estimate::new(0.1, 0.06),
+    },
+    Category {
+        label: "plant",
+        material: "textile",
+        mass: Estimate::new(2.0, 1.8),
+        solidity: Estimate::new(0.2, 0.1),
+    },
+    Category {
+        label: "remote",
+        material: "plastic",
+        mass: Estimate::new(0.12, 0.05),
+        solidity: Estimate::new(0.6, 0.15),
+    },
+    Category {
+        label: "toy",
+        material: "plastic",
+        mass: Estimate::new(0.3, 0.3),
+        solidity: Estimate::new(0.3, 0.15),
+    },
     Category {
         label: "fabric",
         material: "fabric",

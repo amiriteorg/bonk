@@ -20,7 +20,7 @@ import shutil
 import subprocess
 from typing import Any
 
-__all__ = ["Sim", "BonkError"]
+__all__ = ["Sim", "BonkError", "experiment"]
 
 
 class BonkError(RuntimeError):
@@ -39,6 +39,23 @@ def _find_binary() -> str:
     if found:
         return found
     raise BonkError("bonk binary not found: build it (cargo build --release -p bonk-cli) or set BONK_BIN")
+
+
+def experiment(spec: dict[str, Any], jobs: int | None = None, binary: str | None = None) -> dict[str, Any]:
+    """Run a Bonk Lab experiment (docs/LAB.md) and return its report.
+
+        report = experiment({"scene": "room", "seconds": 2, "values": {"speed": [1, 2]},
+                             "do": [{"push": {"thing": "object#7", "velocity": [0, 0, "speed"]}}],
+                             "measure": {"falls": "most(drop('object#7')) > 0.3"}})
+        [c["measured"]["falls"]["chance"] for c in report["conditions"]]
+    """
+    command = [binary or _find_binary(), "lab", "run", "-", "--json"]
+    if jobs is not None:
+        command += ["--jobs", str(jobs)]
+    done = subprocess.run(command, input=json.dumps(spec), capture_output=True, text=True)
+    if done.returncode:
+        raise BonkError(done.stderr.strip().removeprefix("error: ") or "bonk lab failed")
+    return json.loads(done.stdout)
 
 
 class Sim:
@@ -101,8 +118,12 @@ class Sim:
         return self.call("spawn", **kw)["body"]
 
     def objects(self) -> list[dict[str, Any]]:
-        """Scanned objects (socks, mugs…) with their current positions."""
+        """Scanned objects (socks, mugs, doors…): positions, and how far doors and drawers are `open`."""
         return self.call("objects")["objects"]
+
+    def open(self, object: int, amount: float = 1.0) -> None:
+        """Move a door or drawer: 1 open, 0 closed. It gets there over the next steps."""
+        self.call("open", object=object, amount=amount)
 
     def info(self) -> dict[str, Any]:
         return self.call("info")

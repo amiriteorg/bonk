@@ -372,6 +372,7 @@ fn object(id: u16, label: &str, min: Vec3, max: Vec3, movable: bool) -> SceneObj
         movable,
         label_source: crate::object::LabelSource::Given,
         voxels: Vec::new(),
+        joint: None,
     }
 }
 
@@ -386,6 +387,270 @@ pub mod layout {
     pub const MUG_R: f32 = 0.045;
     pub const MUG_H: f32 = 0.10;
     pub const WALL_Z: f32 = -0.90;
+}
+
+/// Ground truth of [`kitchen`]'s fronts: (kind, left, bottom, width, height)
+/// in the plane `z = KITCHEN_FRONT_Z`, facing +z.
+pub const KITCHEN_FRONTS: [(crate::JointKind, [f32; 4]); 5] = [
+    (crate::JointKind::HingeLeft, [-0.80, 0.10, 0.50, 0.74]),
+    (crate::JointKind::HingeRight, [-0.30, 0.10, 0.50, 0.74]),
+    (crate::JointKind::Slide, [0.20, 0.10, 0.60, 0.30]),
+    (crate::JointKind::Slide, [0.20, 0.40, 0.60, 0.26]),
+    (crate::JointKind::Slide, [0.20, 0.66, 0.60, 0.18]),
+];
+pub const KITCHEN_FRONT_Z: f32 = -0.30;
+const KITCHEN_TOP_Y: f32 = 0.90;
+
+/// A run of kitchen cupboards against a wall: two doors, three drawers, a
+/// mug and a ball on the worktop. Like a real scan of one (see `articulate`),
+/// the gaps and the handles are in the colour only, not in the geometry.
+pub fn kitchen() -> DeskFixture {
+    let mut g = Gen {
+        cloud: SplatCloud::default(),
+        seed: 0x5eed,
+        spacing_scale: 1.0,
+    };
+    let (front, wall) = (KITCHEN_FRONT_Z, layout::WALL_Z);
+    g.rect(
+        [-1.3, 0.0, 1.0],
+        [2.6, 0.0, 0.0],
+        [0.0, 0.0, -1.9],
+        0.016,
+        &|_, b| {
+            let tone = 0.9 + 0.2 * hash2((b / 0.12).floor(), 1.0);
+            [0.55 * tone, 0.42 * tone, 0.30 * tone]
+        },
+    );
+    g.rect(
+        [-1.3, 0.0, wall],
+        [2.6, 0.0, 0.0],
+        [0.0, 1.5, 0.0],
+        0.02,
+        &|_, _| [0.82, 0.84, 0.86],
+    );
+    // Worktop with an edge, and the two sides of the run.
+    let (x0, x1) = (-0.80, 0.80);
+    g.boxy(
+        [x0, KITCHEN_TOP_Y - 0.03, wall],
+        [x1, KITCHEN_TOP_Y, front + 0.02],
+        0.008,
+        true,
+        &|_, _, _| [0.45, 0.46, 0.48],
+    );
+    for (x, z, dz) in [(x0, wall, front - wall), (x1, front, wall - front)] {
+        g.rect(
+            [x, 0.0, z],
+            [0.0, 0.0, dz],
+            [0.0, KITCHEN_TOP_Y - 0.03, 0.0],
+            0.01,
+            &|_, _| [0.80, 0.72, 0.55],
+        );
+    }
+    // The fronts: one sheet; 6 mm dark gaps and 1.2 cm dark bars painted on.
+    g.rect(
+        [x0, 0.0, front],
+        [x1 - x0, 0.0, 0.0],
+        [0.0, KITCHEN_TOP_Y - 0.03, 0.0],
+        0.004,
+        &|a, b| {
+            let x = a + x0;
+            if b < 0.10 {
+                return [0.30, 0.27, 0.22]; // plinth
+            }
+            for (kind, [l, y, w, h]) in KITCHEN_FRONTS {
+                if x < l || x >= l + w || b < y || b >= y + h {
+                    continue;
+                }
+                let (u, v) = (x - l, b - y);
+                if u.min(w - u).min(v).min(h - v) < 0.003 {
+                    return [0.16, 0.12, 0.09];
+                }
+                // Doors: upright at the free edge; drawers: across, near the top.
+                let (bar, along, len) = match kind {
+                    crate::JointKind::Slide => (h - 0.05 - v, u - 0.5 * w, 0.20),
+                    crate::JointKind::HingeLeft => (w - 0.05 - u, v - (h - 0.16), 0.18),
+                    crate::JointKind::HingeRight => (0.05 - u, v - (h - 0.16), 0.18),
+                };
+                if bar.abs() < 0.006 && along.abs() < 0.5 * len {
+                    return [0.35, 0.32, 0.30];
+                }
+            }
+            [0.88, 0.78, 0.58]
+        },
+    );
+    let mug = [-0.45, KITCHEN_TOP_Y, -0.50];
+    g.cup(mug, 0.045, 0.10, 0.004, 0.004, [0.2, 0.35, 0.7], [0.9; 3]);
+    g.sphere([0.35, KITCHEN_TOP_Y + 0.05, -0.55], 0.05, 0.006, &|_| {
+        [0.9, 0.45, 0.1]
+    });
+    in_capture_frame(g.cloud, Vec::new())
+}
+
+/// Ground truth of [`lounge`]: name, min and max corner.
+pub const LOUNGE_SOFA: [Vec3; 2] = [[-1.0, 0.0, -1.58], [0.9, 0.80, -0.72]];
+pub const LOUNGE_SHELF: [Vec3; 2] = [[-1.98, 0.0, -0.4], [-1.68, 1.70, 0.5]];
+pub const LOUNGE_TABLE: [Vec3; 2] = [[-0.4, 0.0, 0.1], [0.5, 0.42, 0.7]];
+const LOUNGE_WALL_X: f32 = -2.0;
+const LOUNGE_WALL_Z: f32 = -1.6;
+
+/// A living room to rearrange: a sofa against the back wall, a bookshelf
+/// against the left one, a coffee table with a mug and a ball on it.
+pub fn lounge() -> DeskFixture {
+    let mut g = Gen {
+        cloud: SplatCloud::default(),
+        seed: 0x5eed,
+        spacing_scale: 1.0,
+    };
+    let (x0, z0) = (LOUNGE_WALL_X, LOUNGE_WALL_Z);
+    g.rect(
+        [x0, 0.0, 1.6],
+        [4.0, 0.0, 0.0],
+        [0.0, 0.0, -3.2],
+        0.014,
+        &|a, b| {
+            let plank = (b / 0.14).floor();
+            let tone = 0.85 + 0.25 * hash2(plank, (a / 1.1 + 0.37 * plank).floor());
+            [0.56 * tone, 0.40 * tone, 0.25 * tone]
+        },
+    );
+    let paper = |a: f32, _: f32| {
+        let stripe = if (a / 0.10).floor() as i32 % 2 == 0 {
+            0.03
+        } else {
+            0.0
+        };
+        [0.70 + stripe, 0.76 + stripe, 0.72 + stripe]
+    };
+    g.rect(
+        [x0, 0.0, z0],
+        [4.0, 0.0, 0.0],
+        [0.0, 2.3, 0.0],
+        0.018,
+        &paper,
+    );
+    g.rect(
+        [x0, 0.0, 1.6],
+        [0.0, 0.0, -3.2],
+        [0.0, 2.3, 0.0],
+        0.018,
+        &paper,
+    );
+
+    let fabric = |_: Vec3, a: f32, b: f32| {
+        let n = 0.05 * hash2((a * 60.0).floor(), (b * 60.0).floor());
+        [0.20 + n, 0.36 + n, 0.42 + n]
+    };
+    let [lo, hi] = LOUNGE_SOFA;
+    g.boxy(lo, [hi[0], 0.42, hi[2]], 0.012, false, &fabric);
+    g.boxy(
+        [lo[0], 0.42, lo[2]],
+        [hi[0], hi[1], lo[2] + 0.2],
+        0.012,
+        false,
+        &fabric,
+    );
+    for x in [lo[0], hi[0] - 0.16] {
+        g.boxy(
+            [x, 0.42, lo[2] + 0.2],
+            [x + 0.16, 0.60, hi[2]],
+            0.012,
+            false,
+            &fabric,
+        );
+    }
+    let [lo, hi] = LOUNGE_SHELF;
+    g.boxy(lo, hi, 0.012, false, &|n, a, b| {
+        if n[0] < 0.5 {
+            return [0.45, 0.32, 0.22];
+        }
+        // Its face: boards and the backs of books.
+        if (b % 0.34) < 0.03 || a < 0.03 || a > 0.87 {
+            return [0.45, 0.32, 0.22];
+        }
+        let book = (a / 0.045).floor() + 40.0 * (b / 0.34).floor();
+        [
+            0.25 + 0.6 * hash2(book, 1.0),
+            0.2 + 0.5 * hash2(book, 2.0),
+            0.2 + 0.5 * hash2(book, 3.0),
+        ]
+    });
+    let [lo, hi] = LOUNGE_TABLE;
+    g.boxy([lo[0], hi[1] - 0.04, lo[2]], hi, 0.01, false, &|_, _, _| {
+        [0.85, 0.83, 0.78]
+    });
+    for (x, z) in [
+        (lo[0], lo[2]),
+        (hi[0] - 0.05, lo[2]),
+        (lo[0], hi[2] - 0.05),
+        (hi[0] - 0.05, hi[2] - 0.05),
+    ] {
+        g.boxy(
+            [x, 0.0, z],
+            [x + 0.05, hi[1] - 0.04, z + 0.05],
+            0.012,
+            true,
+            &|_, _, _| [0.8, 0.78, 0.72],
+        );
+    }
+    g.cup(
+        [-0.15, hi[1], 0.35],
+        0.045,
+        0.10,
+        0.004,
+        0.004,
+        [0.85, 0.3, 0.2],
+        [0.9; 3],
+    );
+    g.sphere([0.25, hi[1] + 0.05, 0.45], 0.05, 0.006, &|_| {
+        [0.95, 0.7, 0.1]
+    });
+    in_capture_frame(g.cloud, Vec::new())
+}
+
+/// What photos of [`lounge`] would show: its furniture, walls and floor, but
+/// not the small things on the table.
+pub fn lounge_things(scene: &crate::Scene) -> crate::things::Things {
+    let boxes = [LOUNGE_SOFA, LOUNGE_SHELF, LOUNGE_TABLE];
+    let names = ["sofa", "shelf", "table", "wall", "floor"];
+    let on = |p: Vec3| -> u16 {
+        let within = |b: &[Vec3; 2]| (0..3).all(|a| p[a] > b[0][a] - 0.02 && p[a] < b[1][a] + 0.02);
+        let room = if p[1] < 0.02 { 4 } else { 3 };
+        match boxes.iter().position(within) {
+            Some(i) if p[1] >= 0.02 && p[2] > LOUNGE_WALL_Z + 0.01 => i as u16,
+            _ => room,
+        }
+    };
+    crate::things::Things {
+        names: names.map(|n| (n.to_owned(), 0.9)).to_vec(),
+        points: scene
+            .splats
+            .positions
+            .iter()
+            .filter(|p| !(p[1] > LOUNGE_TABLE[1][1] + 0.01 && p[2] > -0.5 && p[0] > -1.0))
+            .map(|p| (*p, on(*p)))
+            .collect(),
+    }
+}
+
+/// Someone scanning [`lounge`]: round the open side, looking everywhere.
+pub fn scan_lounge(splats: &SplatCloud, n: usize, noise: f32) -> crate::capture::Capture {
+    walk(splats, n, noise, 2, |i, t| {
+        let a = std::f32::consts::PI * (0.02 + 0.55 * t);
+        let r = 1.45 + 0.15 * (i % 2) as f32;
+        let eye = [
+            r * a.cos(),
+            1.35 + 0.15 * (i % 2) as f32,
+            0.1 + 1.3 * r.min(1.1) * a.sin(),
+        ];
+        let target = match i % 5 {
+            0 => [-1.9, 0.9, 0.0],
+            1 => [-0.6, 0.5, -1.4],
+            2 => [0.6, 0.5, -1.4],
+            3 => [0.0, 0.1, 0.2],
+            _ => [-1.2 + 1.6 * t, 1.6, -1.5],
+        };
+        (eye, target)
+    })
 }
 
 pub fn desk(opts: DeskOptions) -> DeskFixture {
@@ -654,10 +919,14 @@ pub fn desk(opts: DeskOptions) -> DeskFixture {
     ];
     let objects = [objects, clutter_objects].concat();
 
-    // Into a tilted Z-up capture frame: rotate about a horizontal axis only, so
-    // the shortest-arc gravity alignment recovers the world frame exactly.
+    in_capture_frame(g.cloud, objects)
+}
+
+/// Into a tilted Z-up capture frame: rotate about a horizontal axis only, so
+/// the shortest-arc gravity alignment recovers the world frame exactly.
+fn in_capture_frame(cloud: SplatCloud, objects: Vec<SceneObject>) -> DeskFixture {
     let source_from_world = quat_from_axis_angle([1.0, 0.0, 0.25], -97f32.to_radians());
-    let mut splats_source = g.cloud;
+    let mut splats_source = cloud;
     splats_source.transform(source_from_world, [0.0; 3]);
     let down = quat_rotate(source_from_world, [0.0, -1.0, 0.0]);
     let gravity = GravityFrame::new(down, GravitySource::Synthetic).expect("non-zero");
@@ -809,16 +1078,8 @@ pub fn scan_with(
     noise: f32,
     color_scale: u32,
 ) -> crate::capture::Capture {
-    let k = crate::capture::Intrinsics {
-        fx: 212.0,
-        fy: 212.0,
-        cx: 128.0,
-        cy: 96.0,
-    };
-    let mut cap =
-        crate::capture::Capture::gravity_aligned("synthetic LiDAR (bonk scan-fixture)", n as u32);
-    for i in 0..n {
-        let a = -1.25 + 2.5 * i as f32 / (n.max(2) - 1) as f32;
+    walk(splats, n, noise, color_scale, |i, t| {
+        let a = -1.25 + 2.5 * t;
         let r = 1.25 + 0.2 * (i % 3) as f32;
         let eye = [
             r * a.sin(),
@@ -832,6 +1093,29 @@ pub fn scan_with(
         } else {
             [0.25 * a.sin(), 0.6, -0.5]
         };
+        (eye, target)
+    })
+}
+
+/// `n` frames from wherever `pose(frame, 0..1 through the walk)` puts the
+/// eye and what it looks at.
+fn walk(
+    splats: &SplatCloud,
+    n: usize,
+    noise: f32,
+    color_scale: u32,
+    pose: impl Fn(usize, f32) -> (Vec3, Vec3),
+) -> crate::capture::Capture {
+    let k = crate::capture::Intrinsics {
+        fx: 212.0,
+        fy: 212.0,
+        cx: 128.0,
+        cy: 96.0,
+    };
+    let mut cap =
+        crate::capture::Capture::gravity_aligned("synthetic LiDAR (bonk scan-fixture)", n as u32);
+    for i in 0..n {
+        let (eye, target) = pose(i, i as f32 / (n.max(2) - 1) as f32);
         let mut f = render_rgbd(
             splats,
             eye,
@@ -863,6 +1147,13 @@ mod tests {
         assert!(b.min[1].abs() < 0.01, "floor at {}", b.min[1]);
         assert!((b.max[1] - 1.5).abs() < 0.03, "wall top at {}", b.max[1]);
         assert!((b.min[2] - layout::WALL_Z).abs() < 0.01);
+    }
+
+    #[test]
+    fn kitchen_is_a_gravity_aligned_room() {
+        let f = kitchen();
+        let s = Scene::from_source(f.splats_source, f.gravity).unwrap();
+        assert!(s.splats.bounds().min[1].abs() < 0.01);
     }
 
     #[test]

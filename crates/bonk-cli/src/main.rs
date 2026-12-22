@@ -2,6 +2,7 @@
 
 mod bench;
 mod dataset;
+mod lab;
 mod serve;
 mod sim;
 
@@ -57,7 +58,9 @@ enum Cmd {
         #[arg(short, long)]
         out: PathBuf,
     },
-    /// Write the world-frame splats of a bundle as .spz or .ply.
+    /// Write a twin for another program, by extension: .xml (MuJoCo MJCF),
+    /// .usda (OpenUSD physics) or .urdf (the whole scene: room, loose objects,
+    /// doors and drawers), .spz or .ply (just the world-frame splats).
     Export {
         bundle: PathBuf,
         #[arg(short, long)]
@@ -77,6 +80,36 @@ enum Cmd {
         material: Option<String>,
         #[arg(short, long)]
         out: PathBuf,
+    },
+    /// List a twin's doors and drawers; find them again, or correct them.
+    Joints {
+        bundle: PathBuf,
+        /// Look for doors and drawers (replaces the ones found before; joints
+        /// you set yourself stay). Needs the scan's own splats, not a trained look.
+        #[arg(long)]
+        find: bool,
+        /// Correct one: <object id>=slide|hinge_left|hinge_right|fixed (repeatable).
+        #[arg(long, value_name = "ID=KIND")]
+        set: Vec<String>,
+        /// Where to write the changed twin.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// List a twin's furniture, or rearrange it. Pieces are the numbers
+    /// `bonk arrange <bundle>` prints; join parts of one with `+` (3+5).
+    /// Everything standing on a piece goes with it, and the floor and wall
+    /// it hid are filled in (made up from what surrounds them).
+    Arrange {
+        bundle: PathBuf,
+        /// Move a piece: <parts>=<dx>,<dz>[,<degrees>] (metres, repeatable).
+        #[arg(long = "move", value_name = "PARTS=DX,DZ[,DEG]")]
+        moves: Vec<String>,
+        /// Take a piece away (repeatable).
+        #[arg(long, value_name = "PARTS")]
+        remove: Vec<String>,
+        /// Where to write the changed twin.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
     /// Generate the synthetic desk fixture (source frame) + gravity + objects.
     Fixture {
@@ -147,14 +180,25 @@ enum Cmd {
         #[arg(long, default_value_t = 36)]
         frames: usize,
         /// Scan the messy room (socks, a shoe and a ball on the floor).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "kitchen")]
         clutter: bool,
+        /// Scan a run of kitchen cupboards (two doors, three drawers).
+        #[arg(long)]
+        kitchen: bool,
+        /// Scan a living room (sofa, bookshelf, coffee table).
+        #[arg(long, conflicts_with_all = ["clutter", "kitchen"])]
+        lounge: bool,
     },
     /// Headless simulation server: JSON lines on stdin/stdout (see python/bonk_sim.py).
     Sim {
         /// "room" (synthetic phone scan of the messy room), "desk", or a .bonk file.
         #[arg(default_value = "room")]
         scene: String,
+    },
+    /// Experiments: run many trials, get chances, ranges and what they hang on.
+    Lab {
+        #[command(subcommand)]
+        what: lab::What,
     },
     /// Headless benchmarks.
     Bench {
@@ -299,7 +343,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 "spz" => spz::write(&scene.splats, spz::WriteOptions::default())
                     .map_err(|e| e.to_string())?,
                 "ply" => ply::write(&scene.splats)?,
-                e => return Err(format!("unsupported output .{e}")),
+                e => {
+                    let format = bonk_physics::export::Format::from_name(e)
+                        .ok_or_else(|| format!("unsupported output .{e}"))?;
+                    let name = out.file_stem().unwrap_or_default().to_string_lossy();
+                    bonk_physics::export::export(&scene, &name, format)?.into_bytes()
+                }
             };
             write(&out, &bytes)?;
         }
@@ -335,6 +384,69 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &bonk_material::Override { material, mass_kg },
             )?;
             write(&out, &bundle::write(&scene).map_err(|e| e.to_string())?)?;
+        }
+        Cmd::Joints {
+            bundle: b,
+            find,
+            set,
+            out,
+        } => {
+            let mut scene = bundle::read(&read(&b)?).map_err(|e| e.to_string())?;
+            if find {
+                if matches!(
+                    scene.voxels.as_ref().map(|v| &v.provenance),
+                    Some(VoxelProvenance::Scan { .. })
+                ) {
+                    return Err(
+                        "this twin has a trained look; find joints on the scan itself (bonk fuse)"
+                            .into(),
+                    );
+                }
+                scene.find_joints().map_err(|e| e.to_string())?;
+                bonk_material::estimate_all(&mut scene);
+            }
+            for s in &set {
+                let (id, kind) = s
+                    .split_once('=')
+                    .ok_or_else(|| format!("--set {s}: expected ID=KIND"))?;
+                let id = id.parse().map_err(|_| format!("--set {s}: bad id"))?;
+                let kind = match kind {
+                    "fixed" => None,
+                    k => Some(serde_json::from_value(serde_json::Value::from(k)).map_err(
+                        |_| format!("--set {s}: use slide, hinge_left, hinge_right or fixed"),
+                    )?),
+                };
+                scene.set_joint(id, kind).map_err(|e| e.to_string())?;
+            }
+            for o in &scene.objects {
+                let Some(j) = &o.joint else { continue };
+                println!(
+                    "#{:<3} {:<11} {:.0}×{:.0} cm at [{:.2}, {:.2}, {:.2}]{}{}",
+                    o.id,
+                    joint_name(j.kind),
+                    j.width * 100.0,
+                    j.height * 100.0,
+                    j.center[0],
+                    j.center[1],
+                    j.center[2],
+                    match &j.handle {
+                        Some(h) if h.size[0] > h.size[1] => ", bar handle across",
+                        Some(_) => ", bar handle upright",
+                        None => ", no handle seen",
+                    },
+                    o.effective_mass().map_or(String::new(), |m| format!(
+                        ", {:.1} kg ±{:.1}",
+                        m.mean, m.std
+                    )),
+                );
+            }
+            match out {
+                Some(out) => write(&out, &bundle::write(&scene).map_err(|e| e.to_string())?)?,
+                None if find || !set.is_empty() => {
+                    eprintln!("nothing written (pass -o to keep the changes)")
+                }
+                None => {}
+            }
         }
         Cmd::Fixture { out, small } => {
             let f = fixture::desk(if small {
@@ -475,6 +587,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         semantics.as_ref(),
                     )
                     .map_err(|e| e.to_string())?;
+                scene.find_joints().map_err(|e| e.to_string())?;
+                // python/label_scan.py saves what the photos show next to it.
+                let sidecar = capture.with_extension("things");
+                if let Ok(b) = std::fs::read(&sidecar) {
+                    let things = bonk_scene::things::Things::read(&b)?;
+                    let (named, dropped) =
+                        scene.name_objects(&things).map_err(|e| e.to_string())?;
+                    eprintln!(
+                        "photo labels ({}): {named} things named, {dropped} lumps dropped",
+                        sidecar.display()
+                    );
+                }
                 bonk_material::estimate_all(&mut scene);
             }
             if let Some(path) = &look {
@@ -569,15 +693,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
             out,
             frames,
             clutter,
+            kitchen,
+            lounge,
         } => {
-            let f = fixture::desk(if clutter {
-                fixture::DeskOptions::cluttered()
+            let f = if kitchen {
+                fixture::kitchen()
+            } else if lounge {
+                fixture::lounge()
             } else {
-                fixture::DeskOptions::full()
-            });
+                fixture::desk(if clutter {
+                    fixture::DeskOptions::cluttered()
+                } else {
+                    fixture::DeskOptions::full()
+                })
+            };
             let truth =
                 Scene::from_source(f.splats_source, f.gravity).map_err(|e| e.to_string())?;
-            let cap = fixture::scan(&truth.splats, frames, 1.0);
+            let cap = if lounge {
+                fixture::scan_lounge(&truth.splats, frames, 1.0)
+            } else {
+                fixture::scan(&truth.splats, frames, 1.0)
+            };
             write(&out, &cap.write()?)?;
             eprintln!(
                 "wrote {} ({} synthetic LiDAR frames)",
@@ -585,11 +721,94 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 cap.frames.len()
             );
         }
+        Cmd::Arrange {
+            bundle,
+            moves,
+            remove,
+            out,
+        } => {
+            let mut scene = bundle::read(&read(&bundle)?).map_err(|e| e.to_string())?;
+            let layout = bonk_scene::arrange::Layout::new(&scene).map_err(|e| e.to_string())?;
+            if moves.is_empty() && remove.is_empty() {
+                for p in &layout.parts {
+                    let s = [0, 1, 2].map(|a| p.max[a] - p.min[a]);
+                    let named = scene.objects.iter().find(|o| o.id == p.object);
+                    println!(
+                        "{:3}  {:.2} × {:.2} m, {:.2} m high, {:.2} m², around [{:.2}, {:.2}]{}",
+                        p.id,
+                        s[0],
+                        s[2],
+                        p.height,
+                        p.area,
+                        0.5 * (p.min[0] + p.max[0]),
+                        0.5 * (p.min[2] + p.max[2]),
+                        named.map_or(String::new(), |o| format!("  {}", o.label)),
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            let out = out.ok_or("say where to write the result: -o <file>")?;
+            let mut pieces = Vec::new();
+            for m in &moves {
+                let (which, to) = m
+                    .split_once('=')
+                    .ok_or_else(|| format!("{m:?}: expected <parts>=<dx>,<dz>[,<degrees>]"))?;
+                let to = to
+                    .split(',')
+                    .map(|v| v.trim().parse::<f32>().map_err(|e| format!("{m:?}: {e}")))
+                    .collect::<Result<Vec<_>>>()?;
+                let (d, turn) = match to[..] {
+                    [x, z] => ([x, z], 0.0),
+                    [x, z, deg] => ([x, z], deg.to_radians()),
+                    _ => return Err(format!("{m:?}: expected dx,dz or dx,dz,degrees")),
+                };
+                let piece = scene
+                    .lift(&layout, &parts(which)?)
+                    .map_err(|e| e.to_string())?;
+                pieces.push((piece, d, turn));
+            }
+            for r in &remove {
+                scene.lift(&layout, &parts(r)?).map_err(|e| e.to_string())?;
+            }
+            for (piece, d, turn) in pieces {
+                scene.place(piece, d, turn).map_err(|e| e.to_string())?;
+            }
+            scene.restamp().map_err(|e| e.to_string())?;
+            write(&out, &bundle::write(&scene).map_err(|e| e.to_string())?)?;
+            eprintln!("wrote {}", out.display());
+        }
         Cmd::Sim { scene } => sim::serve(&scene)?,
+        Cmd::Lab { what } => {
+            if !lab::command(what)? {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         Cmd::Bench { which } => bench::run(which)?,
         Cmd::Serve { dir, port } => serve::serve(&dir, port)?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `3+5` → parts 3 and 5.
+fn parts(text: &str) -> Result<bonk_scene::arrange::Selection> {
+    let number = |p: &str| {
+        p.trim()
+            .parse::<u16>()
+            .map_err(|_| format!("{text:?}: expected part numbers like 3 or 3+5"))
+    };
+    let parts = text.split('+').map(number).collect::<Result<_>>()?;
+    Ok(bonk_scene::arrange::Selection {
+        parts,
+        objects: vec![],
+    })
+}
+
+fn joint_name(k: bonk_scene::JointKind) -> &'static str {
+    match k {
+        bonk_scene::JointKind::Slide => "slide",
+        bonk_scene::JointKind::HingeLeft => "hinge_left",
+        bonk_scene::JointKind::HingeRight => "hinge_right",
+    }
 }
 
 /// Imported fields (e.g. PlayCanvas, with their own opacity threshold and
@@ -619,6 +838,7 @@ fn inspect(path: &Path, json: bool) -> Result<()> {
                         "id": o.id,
                         "label": o.label,
                         "movable": o.movable,
+                        "joint": o.joint,
                         "material": material.map(|m| &m.name),
                         "material_source": material.map(|m| &m.source),
                         "mass_kg": o.mass_kg,

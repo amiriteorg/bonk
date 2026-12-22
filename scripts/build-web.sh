@@ -26,4 +26,12 @@ mkdir -p web/scenes
 ./target/release/bonk scan-fixture --clutter --frames 48 -o web/scenes/room.bonkcap
 ./target/release/bonk fuse web/scenes/room.bonkcap -o web/scenes/room.bonk
 
+# A run of kitchen cupboards, with doors and drawers that open.
+./target/release/bonk scan-fixture --kitchen --frames 48 -o target/kitchen.bonkcap
+./target/release/bonk fuse target/kitchen.bonkcap -o web/scenes/kitchen.bonk
+
+# A living room to rearrange.
+./target/release/bonk scan-fixture --lounge --frames 60 -o target/lounge.bonkcap
+./target/release/bonk fuse target/lounge.bonkcap -o web/scenes/lounge.bonk
+
 echo "built. serve with: ./target/release/bonk serve web   (http://127.0.0.1:8787)"

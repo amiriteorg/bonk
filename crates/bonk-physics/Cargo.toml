@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+libm.workspace = true
 bonk-scene.workspace = true
 bonk-material.workspace = true
 rapier3d.workspace = true

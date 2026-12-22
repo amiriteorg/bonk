@@ -86,6 +86,22 @@ pub fn envelope_volume(
     ))
 }
 
+/// Board of a drawer's box, metres (half the front's, as furniture is built).
+pub const BOX_BOARD: f32 = 0.009;
+
+/// Mass of an empty door or drawer (kg): its measured face × an assumed board,
+/// plus a drawer's assumed box. What is *in* a drawer is not in here.
+pub fn front_mass(j: &bonk_scene::Joint) -> Estimate {
+    let mut boards = j.width * j.height * j.thickness;
+    if j.kind == bonk_scene::JointKind::Slide {
+        let walls = (j.width + 2.0 * j.depth) * 0.7 * j.height;
+        boards += (walls + j.width * j.depth) * BOX_BOARD;
+    }
+    // Furniture boards run 12–25 mm; the density is the wood prior's.
+    let density = priors::material("wood").map_or(priors::unknown().density, |m| m.density);
+    product(Estimate::new(boards, 0.3 * boards), density)
+}
+
 /// Mass estimate for one object (kg): user override > fused(volume×density, category prior).
 pub fn estimate_object_mass(scene: &Scene, object_index: usize) -> Result<Estimate, String> {
     let o = &scene.objects[object_index];

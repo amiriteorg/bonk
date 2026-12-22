@@ -9,11 +9,15 @@
 // Index loops over xyz read clearer than iterator chains in geometry code.
 #![allow(clippy::needless_range_loop)]
 
+pub mod arrange;
+pub mod articulate;
 pub mod bundle;
 pub mod capture;
+pub mod facing;
 pub mod fixture;
 pub mod fuse;
 pub mod gravity;
+pub mod light;
 pub mod math;
 pub mod object;
 pub mod ply;
@@ -23,13 +27,17 @@ pub mod segment;
 pub mod semantic;
 pub mod splat;
 pub mod spz;
+pub mod things;
 pub mod voxel;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use gravity::{GravityFrame, GravitySource};
-pub use object::{Estimate, LabelSource, MaterialSource, ObjectId, PhysicalMaterial, SceneObject};
+pub use object::{
+    Estimate, Joint, JointKind, LabelSource, MaterialSource, ObjectId, PhysicalMaterial,
+    SceneObject,
+};
 pub use splat::{Aabb, SplatCloud};
 pub use voxel::{VoxelGrid, VoxelizeParams};
 
@@ -240,10 +248,125 @@ impl Scene {
                 movable: true,
                 label_source: LabelSource::Geometry,
                 voxels: o.voxels.clone(),
+                joint: None,
             });
         }
         self.object_ids = Some(ids);
         Ok(seg.objects.len())
+    }
+
+    /// Find the doors and drawers in the furniture (see [`articulate`]) and
+    /// add each to the object table with its joint. Run after segmenting (it
+    /// takes only what no object owns) and before replacing the look (it
+    /// reads the scan's own surfels). Returns how many were found.
+    pub fn find_joints(&mut self) -> Result<usize, SceneError> {
+        let v = self
+            .voxels
+            .as_ref()
+            .ok_or_else(|| SceneError::Format("bake voxels before looking for joints".into()))?;
+        // Joints from an earlier find go; the user's own corrections stay.
+        let old: Vec<ObjectId> = self
+            .objects
+            .iter()
+            .filter(|o| o.joint.is_some() && o.label_source != LabelSource::User)
+            .map(|o| o.id)
+            .collect();
+        self.objects.retain(|o| !old.contains(&o.id));
+        for x in self.object_ids.iter_mut().flatten() {
+            if old.contains(x) {
+                *x = object::BACKGROUND;
+            }
+        }
+        let kept: Vec<Joint> = self.objects.iter().filter_map(|o| o.joint).collect();
+        // Named furniture gives up its fronts.
+        let furniture: std::collections::HashSet<ObjectId> = self
+            .objects
+            .iter()
+            .filter(|o| !o.movable && o.joint.is_none())
+            .map(|o| o.id)
+            .collect();
+        let mut taken: std::collections::HashSet<[i32; 3]> = self
+            .objects
+            .iter()
+            .filter(|o| !furniture.contains(&o.id))
+            .flat_map(|o| o.voxels.iter().copied())
+            .collect();
+        let mut fronts = articulate::find_fronts(&self.splats);
+        fronts.retain(|j| !kept.iter().any(|k| articulate::overlap(k, j)));
+        let mut ids = match self.object_ids.take() {
+            Some(ids) => ids,
+            None => vec![object::BACKGROUND; self.splats.len()],
+        };
+        let mut next = self.objects.iter().map(|o| o.id).max().unwrap_or(0);
+        let mut found = 0;
+        for joint in fronts {
+            let voxels: Vec<[i32; 3]> = articulate::voxels_of(&joint, &v.grid)
+                .into_iter()
+                .filter(|k| taken.insert(*k))
+                .collect();
+            if voxels.is_empty() || next == ObjectId::MAX {
+                continue;
+            }
+            next += 1;
+            let mut bounds = Aabb::EMPTY;
+            for (i, p) in self.splats.positions.iter().enumerate() {
+                if (ids[i] == object::BACKGROUND || furniture.contains(&ids[i]))
+                    && articulate::on_front(&joint, *p)
+                {
+                    ids[i] = next;
+                    bounds.grow(*p);
+                }
+            }
+            for o in self
+                .objects
+                .iter_mut()
+                .filter(|o| furniture.contains(&o.id))
+            {
+                o.voxels.retain(|k| !voxels.contains(k));
+            }
+            self.objects.push(SceneObject {
+                id: next,
+                label: joint.kind.label().into(),
+                bounds: bounds.into(),
+                material: None,
+                mass_kg: None,
+                mass_override_kg: None,
+                movable: false,
+                label_source: LabelSource::Geometry,
+                voxels,
+                joint: Some(joint),
+            });
+            found += 1;
+        }
+        self.object_ids = Some(ids);
+        Ok(found)
+    }
+
+    /// Correct how a door or drawer opens; `None` makes it part of the room
+    /// again. The user said so, which later finds respect.
+    pub fn set_joint(&mut self, id: ObjectId, kind: Option<JointKind>) -> Result<(), SceneError> {
+        let i = self
+            .objects
+            .iter()
+            .position(|o| o.id == id && o.joint.is_some())
+            .ok_or_else(|| SceneError::Format(format!("object {id} has no joint")))?;
+        let Some(kind) = kind else {
+            self.objects.remove(i);
+            for x in self.object_ids.iter_mut().flatten() {
+                if *x == id {
+                    *x = object::BACKGROUND;
+                }
+            }
+            return Ok(());
+        };
+        let o = &mut self.objects[i];
+        if let Some(j) = &mut o.joint {
+            j.set_kind(kind);
+        }
+        o.label = kind.label().into();
+        o.label_source = LabelSource::User;
+        o.mass_kg = None; // a drawer has a box behind its front, a door has not
+        Ok(())
     }
 
     /// Swap in a different look for the same place (e.g. Gaussian splats
@@ -330,6 +453,7 @@ impl Scene {
             .retain(|i| thin(v.grid.key_of(self.splats.positions[i])));
         let (kept, filled) = (splats.len(), fill.len());
         let mut splats = splats;
+        facing::face_like(&mut splats, &self.splats);
         splats.append_lower_degree(&fill);
         let splats = spz::quantize(&splats, BUNDLE_SPZ)?;
         let mut owner = std::collections::HashMap::new();
