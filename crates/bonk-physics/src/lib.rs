@@ -159,19 +159,24 @@ impl PhysicsHooks for Seams<'_> {
             return;
         }
         let out = if first { *m.normal } else { -*m.normal };
-        if out.y > 0.7 {
+        // (Closer to upright, Rapier takes it for the floor's own.)
+        if out.y > 0.996 {
             return;
         }
         // A real face has room in front of it. A tenth of a voxel down: the
         // edge of a flat floor counts as floor.
         let vs = self.grid.voxel_size;
-        let inside = m.solver_contacts.iter().all(|c| {
-            let p = if first { c.anchor1 } else { c.anchor2 } + out * (0.5 * vs);
-            self.grid.occupied_at([p.x, p.y - 0.1 * vs, p.z])
+        let filled = |p: Vector| self.grid.occupied_at([p.x, p.y - 0.1 * vs, p.z]);
+        // And a real edge has room beside it. Where two boxes meet in a flat
+        // top the push leans up and away, into the air above the next box: a
+        // mug sliding over a desk tripped there, and jumped 10 cm.
+        let beside = Vector::new(out.x, 0.0, out.z).normalize_or_zero();
+        m.solver_contacts.retain(|c| {
+            let p = if first { c.anchor1 } else { c.anchor2 };
+            let inside = out.y <= 0.7 && filled(p + out * (0.5 * vs))
+                || out.y > 0.0 && filled(p + beside * (0.5 * vs));
+            !inside
         });
-        if inside {
-            m.solver_contacts.clear();
-        }
     }
 }
 
@@ -359,6 +364,28 @@ impl PhysicsScene {
                 rb.set_linear_damping(0.0);
             }
         }
+    }
+
+    /// For experiments: a scan shows its things at rest, so they start asleep
+    /// and stay so until something touches them.
+    ///
+    /// Asleep is how they are made, but Rapier wakes a body when it first
+    /// finds what it touches. So let it find that in a step too short for
+    /// anything to move, and send them back to sleep.
+    pub fn start_at_rest(&mut self) {
+        let resting: Vec<_> = (self.world.bodies.iter())
+            .filter(|(_, b)| b.is_dynamic() && b.is_sleeping())
+            .map(|(h, _)| h)
+            .collect();
+        self.world.integration_parameters.dt = 1e-7;
+        // Rapier takes note of the sleepers in the step after.
+        for _ in 0..2 {
+            self.world.step_with_events(&(), &());
+            for h in &resting {
+                self.world.bodies[*h].sleep();
+            }
+        }
+        self.world.integration_parameters.dt = self.dt;
     }
 
     /// Has something at height `y` fallen out of the scan?
