@@ -114,3 +114,17 @@ CI or a recording proves it.
 ## Brief inputs we didn't have
 
 - `/opt/data/live-digital-twin-brief.md` (the companion research doc) was not on the build machine. Upstream facts in ADR-0003 were re-verified from the projects' own repos on 2026-12-19.
+
+## Bonk Teleop — built, not yet run on a phone
+
+| item | status |
+|---|---|
+| **First run on a real iPhone and a real Android phone** | **Open, top priority.** ARKit and ARCore tracking, real camera video, QR scanning, haptics and end-to-end latency are unmeasured. The iOS code has paired, driven and recorded in the simulator (`apps/ios-teleop/test.sh`); its buttons and hold pad have not been touched by a finger. |
+| Android app | Builds, and its wire format and gripper logic pass unit tests. **Never started**, not even in an emulator. |
+| A person completing a task | Every completed task so far was done by a scripted phone. "Pour coffee in five minutes" is a goal, not a measurement. |
+| A policy trained on the data | LeRobot reads and batches the dataset. Nothing has been trained on it. |
+| Real robots | None driven. The ROS 2 node publishes correct topics on Jazzy; MoveIt Servo has not been connected to it. |
+| Isaac Lab | `Se3Phone` is tested for its output, not inside Isaac Lab. |
+| SO-101 pouring and towel folding | The scenes load. The scripted operator fails the towel (0 of 4) and has no pour. |
+| Store releases | None. Both apps must be built from source. |
+| Tests in CI | Host only. The iOS, Android and ROS 2 checks are run by hand. |
