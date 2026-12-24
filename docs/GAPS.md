@@ -95,7 +95,7 @@ CI or a recording proves it.
 | Rolling | No rolling resistance; a small fixed spin damping stands in. |
 | Air | No drag. |
 | Same numbers everywhere | Compared on 2026-12-22: Apple silicon, Intel (under Rosetta), and the engines of Chrome (Node) and Safari (JavaScriptCore) give the same bits. Not in CI; no real Intel or AMD chip, Windows or Linux. |
-| iPhone app | Run once on an iPhone 18 Pro Max (2026-12-22), in a scan of a real room: the room loaded in 2 s, and 350 trials took 7 min 25 s and gave the same bits as the command line. A test build pressed the buttons; nobody has used the panel by hand there. Since then the same run takes a Mac 9 s instead of 190 (resting things now stay asleep); the phone was not timed again. |
+| iPhone app | Run on an iPhone 18 Pro Max, in a scan of a real room: the room loads in 2 s, and 350 trials take 24 s and give the same bits as the command line (2026-12-24; two days before, when resting things did not stay asleep, 7 min 25 s). A test build pressed the buttons; nobody has used the panel by hand there. |
 | Browser | Robots are the built-in ones; own URDF needs the command line. A trial cannot be watched in 3D; `bonk lab trace` writes its path as CSV. |
 | Learning from a sharp measurement | Few trials fit, so it takes many. The report says how many are left. |
 
