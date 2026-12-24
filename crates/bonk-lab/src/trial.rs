@@ -488,6 +488,7 @@ impl Lab {
         let (mut physics, _) = PhysicsScene::from_plan(&self.scene, plan, surface)?;
         physics.set_step(dt);
         physics.play_no_tricks();
+        physics.start_at_rest();
         let mut run = Run {
             lab: self,
             values,

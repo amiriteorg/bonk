@@ -256,6 +256,68 @@ mod scanned_objects {
     }
 
     #[test]
+    fn things_lie_still_until_something_touches_them() {
+        // Rapier woke all of them in the first step: a real room's 22 things
+        // were worked out for the first half second of every trial.
+        let (_, mut w, _) = scanned_room();
+        let wood = SimMaterial::named("wood");
+        let at = |y: f32| BodySpec::cuboid([0.0, y, 0.9], [0.05, 0.03, 0.05], wood);
+        let (under, over) = (w.spawn(&at(0.05)), w.spawn(&at(0.111)));
+        run(&mut w, 4.0);
+        assert_eq!(w.awake_count(), 0, "has not settled");
+        let rest = w.body_pose(over).0;
+
+        let (_, mut w, _) = scanned_room();
+        for y in [under, over].map(|b| 0.05 + 0.061 * (b - under) as f32) {
+            let b = w.spawn(&at(y));
+            w.world.bodies[w.bodies[b].handle].sleep();
+        }
+        w.play_no_tricks();
+        w.start_at_rest();
+        for _ in 0..10 {
+            w.step();
+            assert_eq!(w.awake_count(), 0);
+        }
+        // Knock the lower one away: the upper one comes down.
+        let h = w.bodies[under].handle;
+        w.world.bodies[h].set_linvel(Vector::new(-4.0, 0.0, 0.0), true);
+        run(&mut w, 1.0);
+        let fell = rest[1] - w.body_pose(over).0[1];
+        assert!((0.05..0.07).contains(&fell), "fell {fell}");
+    }
+
+    #[test]
+    fn a_mug_does_not_trip_on_a_flat_desk() {
+        // Where two of the room's boxes meet in a flat top, there is no edge.
+        // The mug hit one and jumped 6 to 12 cm.
+        let (s, _, _) = scanned_room();
+        let mug = object_at(&s, [0.4, 0.81, -0.35]);
+        let plan = objects::ScenePlan::new(&s).unwrap();
+        let mut tripped = Vec::new();
+        for t in 0..40 {
+            let mut surface = SimMaterial::named("wood");
+            surface.friction = 0.2 + 0.01 * ((t * 7) % 40) as f32;
+            let (mut w, _) = PhysicsScene::from_plan(&s, plan.clone(), surface).unwrap();
+            w.set_step(1.0 / 480.0);
+            w.play_no_tricks();
+            w.start_at_rest();
+            let h = w.bones[w.object_bones(mug)[0]].handle;
+            let start = w.world.bodies[h].translation().y;
+            w.kick_object(mug, [0.02 * (t - 20) as f32, 0.0, 3.0]);
+            // Up to the front of the desk, whose edge is ragged in the scan:
+            // that can catch it.
+            let highest = (0..36).fold(start, |top, _| {
+                w.step();
+                top.max(w.world.bodies[h].translation().y)
+            });
+            if highest > start + 0.01 {
+                tripped.push((t, highest - start));
+            }
+        }
+        assert!(tripped.is_empty(), "{tripped:?}");
+    }
+
+    #[test]
     fn a_block_slides_over_a_scanned_floor() {
         // v² / 2 μ g = 0.23 m; on the steps between two voxel layers it went 2 cm.
         let (_, mut w, _) = scanned_room();
