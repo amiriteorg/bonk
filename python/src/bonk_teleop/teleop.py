@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -46,8 +47,12 @@ class TeleopMapper:
 
     The target freezes when the clutch opens, packets stop, or tracking degrades, and every
     resume re-anchors. That is the property that keeps a real arm safe: it never jumps.
+
+    Between packets it carries on at the hand's speed, for BRIDGE_S at most. That turns 60 Hz
+    poses into smooth motion, and covers the short stalls that Wi-Fi has.
     """
 
+    BRIDGE_S = 0.08
     STALE_S = 0.15
     JUMP_M_S = 5.0  # faster than a hand moves: a tracking relocalisation
 
@@ -61,16 +66,38 @@ class TeleopMapper:
         self._anchor = None
         self._last: PoseSample | None = None
         self._last_t = None
+        self._recent: deque[tuple[float, np.ndarray, np.ndarray]] = deque(maxlen=4)  # this hold's last poses
+        self._grip_synced = True
         self.target: Target | None = None
 
     @staticmethod
     def _axes(forward: np.ndarray, up: np.ndarray) -> np.ndarray:
         return np.column_stack([forward, up, np.cross(forward, up)])
 
-    def reset(self, pos: np.ndarray, rot: np.ndarray, grip: float = 0.0) -> None:
-        """Set the pose the next clutch press starts from (call at start and after a scene reset)."""
+    def reset(self, pos: np.ndarray, rot: np.ndarray, grip: float = 0.0, sync_grip: bool = False) -> None:
+        """Set the pose the next clutch press starts from (call at start and after a scene reset).
+
+        With `sync_grip`, `grip` holds until the phone's gripper agrees with it, so the phone's
+        old value does not close a gripper that was just opened. Send it `grip_message()`."""
         self.target = Target(np.array(pos, float), np.array(rot, float), grip, False, "released")
         self._anchor = None
+        self._grip_synced = not sync_grip
+
+    def grip_message(self) -> dict | None:
+        """What to tell the phone while its gripper disagrees after a reset, else None."""
+        return None if self._grip_synced else {"t": "grip", "value": self.target.grip}
+
+    def _grip(self, sample: PoseSample) -> float:
+        self._grip_synced = self._grip_synced or abs(sample.grip - self.target.grip) < 0.05
+        return sample.grip if self._grip_synced else self.target.grip
+
+    def _bridge(self, ahead: float) -> tuple[float, np.ndarray, np.ndarray]:
+        """Where the hand is `ahead` seconds after its newest pose, at its recent speed."""
+        (t0, p0, r0), (t, p, r) = self._recent[0], self._recent[-1]
+        if t <= t0 or ahead <= 0:
+            return t, p, r
+        k = ahead / (t - t0)
+        return t + ahead, p + k * (p - p0), rotvec_to_mat(k * mat_to_rotvec(r @ r0.T)) @ r
 
     def align(self) -> None:
         """Take a new "forward" at the next clutch press."""
@@ -95,8 +122,9 @@ class TeleopMapper:
             reason = "tracking lost"
         if reason:
             self._anchor = None
+            self._recent.clear()
             # Still honour the gripper while the arm is parked, unless the link is down.
-            grip = sample.grip if reason in ("released", "tracking lost") else self.target.grip
+            grip = self._grip(sample) if reason in ("released", "tracking lost") else self.target.grip
             self.target = Target(self.target.pos, self.target.rot, grip, False, reason)
             self._last = sample
             return self.target
@@ -108,6 +136,11 @@ class TeleopMapper:
                 self._anchor = None
 
         if self._anchor is None:
+            self._recent.clear()
+        if not self._recent or sample.t > self._recent[-1][0]:
+            self._recent.append((sample.t, sample.pos, rot))
+
+        if self._anchor is None:
             if self._align is None:
                 phone_axes = self._axes(phone_forward(rot), np.array([0.0, 1.0, 0.0]))
                 self._align = self._robot_axes @ phone_axes.T
@@ -115,7 +148,7 @@ class TeleopMapper:
             p, r = self.filter(sample.t, sample.pos, rot)
             self._anchor = (p.copy(), r.copy(), self.target.pos.copy(), self.target.rot.copy())
 
-        p, r = self.filter(sample.t, sample.pos, rot)
+        p, r = self.filter(*self._bridge(min(age, self.BRIDGE_S)))
         p0, r0, target_p0, target_r0 = self._anchor
         a = self._align
         want_p = np.clip(target_p0 + self.scale * a @ (p - p0), self.limits.low, self.limits.high)
@@ -129,5 +162,5 @@ class TeleopMapper:
         angle = np.linalg.norm(dr)
         if angle > self.limits.turn_rate * dt:
             dr *= self.limits.turn_rate * dt / angle
-        self.target = Target(self.target.pos + dp, rotvec_to_mat(dr) @ self.target.rot, sample.grip, True)
+        self.target = Target(self.target.pos + dp, rotvec_to_mat(dr) @ self.target.rot, self._grip(sample), True)
         return self.target

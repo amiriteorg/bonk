@@ -71,6 +71,7 @@ few milliseconds and never adds drift.
 | phone | `{"t":"hello","platform","model","app"}` | first message |
 | phone | `{"t":"record"}` `save` `discard` `reset` `align` | buttons; `align` makes the way the phone points the robot's forward |
 | computer | `{"t":"state","task","can_record","recording","seconds","episodes","active","reason","note","progress"}` | on change, and every second |
+| computer | `{"t":"grip","value":0..1}` | the scene was reset: set the gripper to this. Repeated every second until the poses agree; until then the computer ignores their gripper |
 | computer | `{"t":"haptic","kind":"contact"\|"success"}` | buzz |
 
 Ignore unknown messages and fields.

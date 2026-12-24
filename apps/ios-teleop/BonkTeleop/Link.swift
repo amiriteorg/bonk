@@ -19,6 +19,7 @@ enum LinkEvent: Sendable {
     case lost
     case state(HostState)
     case haptic(String)
+    case grip(Double)
 }
 
 enum LinkError: LocalizedError {
@@ -160,11 +161,12 @@ extension Link: RTCDataChannelDelegate {
     }
 
     func dataChannel(_ channel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-        struct Kind: Decodable { let t: String, h: Double?, kind: String? }
+        struct Kind: Decodable { let t: String, h: Double?, kind: String?, value: Double? }
         guard let m = try? JSONDecoder().decode(Kind.self, from: buffer.data) else { return }
         switch m.t {
         case "ping": sendControl(["t": "pong", "h": m.h ?? 0, "p": PoseSource.now])
         case "haptic": onEvent(.haptic(m.kind ?? ""))
+        case "grip": if let value = m.value { onEvent(.grip(value)) }
         case "state":
             if let state = try? JSONDecoder().decode(HostState.self, from: buffer.data) { onEvent(.state(state)) }
         default: break

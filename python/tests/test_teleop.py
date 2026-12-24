@@ -122,6 +122,43 @@ def test_packet_loss_does_not_drift():
     np.testing.assert_allclose(a.target.pos, b.target.pos, atol=1e-4)
 
 
+def reach(stall, bridge):
+    """A 30 cm reach in 0.8 s, seen at 120 Hz, with every pose of `stall` seconds arriving at its end."""
+    m = mapper(limits=Limits(speed=10))
+    m.BRIDGE_S = bridge
+    along = lambda t: 0.3 * np.clip(t / 0.8, 0, 1) ** 2 * (3 - 2 * np.clip(t / 0.8, 0, 1))  # noqa: E731
+    out = []
+    for i in range(180):
+        now = i / 120
+        sent = np.floor(now * 60) / 60
+        if 0.3 <= now < 0.3 + stall:
+            sent = 0.3
+        pose = PoseSample(int(sent * 60), sent, np.array([0, along(sent), 0]), [0, 0, 0, 1.0], 0, np.zeros(3), True, True)
+        out.append(m.step(pose, now - sent, now).pos[2] - 0.3)
+    return np.array(out), along(np.arange(180) / 120)
+
+
+def test_a_short_stall_does_not_stop_the_arm():
+    off, hand = reach(0.07, 0.0)
+    on, _ = reach(0.07, TeleopMapper.BRIDGE_S)
+    during = slice(37, 45)
+    assert np.diff(off[during]).min() < 1e-6  # without bridging it stood still
+    assert np.diff(on[during]).min() > 0.0015  # the hand moves 0.0045 a tick here
+    assert np.abs(on - hand).max() < 0.6 * np.abs(off - hand).max()
+    assert on.max() < 0.302 and on[-1] == pytest.approx(0.3, abs=5e-4)  # and does not run on past the hand
+
+
+def test_after_a_reset_the_gripper_waits_for_the_phone():
+    m = mapper()
+    hand = Hand(m)
+    hand.step(grip=1.0)
+    m.reset(m.target.pos, m.target.rot, sync_grip=True)
+    assert hand.step(grip=1.0).grip == 0 and hand.step(grip=1.0, clutch=False).grip == 0
+    assert m.grip_message() == {"t": "grip", "value": 0.0}
+    hand.step(grip=0.0)
+    assert m.grip_message() is None and hand.step(grip=0.7).grip == 0.7
+
+
 def test_limits():
     lim = Limits(low=np.array([0.4, -0.1, 0.05]), high=np.array([0.6, 0.1, 0.5]), speed=0.2)
     m = mapper(limits=lim)

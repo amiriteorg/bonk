@@ -10,7 +10,7 @@ import pytest
 from bonk_teleop.adapters.isaaclab import Se3Phone
 from bonk_teleop.fake_phone import FakePhone, Hand
 from bonk_teleop.link import PhoneLink, load_key
-from bonk_teleop.protocol import pairing_uri, sign
+from bonk_teleop.protocol import PoseSample, pairing_uri, sign
 
 KEY = bytes(range(16))
 IDENTITY = np.array([0, 0, 0, 1.0])
@@ -56,6 +56,24 @@ def test_pose_buttons_and_state(link, phones):
     assert link.commands() == [{"t": "record"}]
     assert phone.states[-1]["task"] == "x" and phone.haptics == ["contact"]
     wait(lambda: phone.last_view is not None and abs(phone.last_view.mean() - 200) < 8)
+
+
+def test_stalls_are_counted_with_their_cause(link):
+    pose = lambda seq, t: link._on_pose(None, PoseSample(seq, t, np.zeros(3), IDENTITY, 0, np.zeros(3), True, True).pack())  # noqa: E731
+    pose(1, 0.0)
+    time.sleep(0.08)
+    pose(2, 0.017)  # sent on time, came late
+    time.sleep(0.08)
+    pose(3, 0.097)  # sent late
+    time.sleep(0.08)
+    pose(9, 0.177)  # some never came
+    pose(10, 0.194)
+    link._loop.call_soon_threadsafe(time.sleep, 0.08)
+    time.sleep(0.1)
+    pose(11, 0.21)
+    stalls = link.stats()["stalls"]
+    assert (stalls["network"], stalls["phone"], stalls["computer"]) == (2, 1, 1)
+    assert 80 <= stalls["worst_ms"] < 200 and stalls["network_last_10_s"] == 2
 
 
 def test_camera_frames_match_their_capture_time(link, phones):

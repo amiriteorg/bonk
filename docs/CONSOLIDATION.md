@@ -22,7 +22,7 @@ All of it is in this repo. There are no other Bonk repos, open branches or pull 
 | Playground | `web/`, bonk.science | Live |
 | `bonk` command | `crates/bonk-cli` | Works; built from source |
 | `bonk_sim` (Python) | `python/` | Works; one file, no package |
-| Bonk Teleop (iPhone, Android, computer) | `apps/ios-teleop`, `apps/android`, `python/` | Works in simulation; never on a real phone |
+| Bonk Teleop (iPhone, Android, computer) | `apps/ios-teleop`, `apps/android`, `python/` | Driven by hand from a real iPhone; Android never started |
 
 ## What overlaps
 
@@ -66,6 +66,8 @@ Each step is useful by itself.
 2. **Prove Teleop on a real iPhone.** Install it the way Bonk Scan was, from the MacBook.
    *Done when* a person has finished the cube task and LeRobot opens the recording. If
    tracking feels bad, fix that before going on.
+   *Status:* met on 2026-12-22. The control felt faulty in four ways; 0.1.1 fixes them and
+   needs a second try by hand.
 
 3. **Drive in your own room.** `bonk export room.bonk -o room.xml` writes a MuJoCo scene with
    the same boxes and masses the playground uses, and `bonk teleop --twin room.bonk` finds a

@@ -13,6 +13,7 @@ import logging
 import os
 import secrets
 import socket
+import statistics
 import threading
 import time
 from collections import deque
@@ -41,6 +42,7 @@ KEY_FILE = Path.home() / ".bonk" / "teleop-key"
 # aiortc defaults to Google's STUN server. A LAN does not need one: it would tell a third
 # party about every session, and stall pairing for 5 s when it cannot be reached.
 NO_STUN = RTCConfiguration(iceServers=[])
+STALL_S = 0.05  # poses come every 17 ms
 LOOPBACK = {"127.0.0.1", "::1"}
 
 
@@ -105,6 +107,8 @@ class PhoneLink:
         self._sample: PoseSample | None = None
         self._sample_at = 0.0
         self._arrivals: deque[float] = deque(maxlen=120)
+        self._stalls: deque[tuple[float, float, str]] = deque(maxlen=2000)  # when, how long, whose fault
+        self._awake_at = self._blocked_until = 0.0  # see _watch_self
         self._frames: deque[tuple[float, np.ndarray]] = deque(maxlen=60)
         self.unreadable_frames = 0
         self._view: np.ndarray | None = None
@@ -166,7 +170,24 @@ class PhoneLink:
         latency = None
         if sample is not None and (captured := self.clock.to_host(sample.t)) is not None:
             latency = round((self._sample_at - captured) * 1000, 1)
-        return {"connected": self.connected, "pose_hz": len(recent), "latency_ms": latency, "phone": self.phone_info}
+        return {
+            "connected": self.connected,
+            "pose_hz": len(recent),
+            "latency_ms": latency,
+            "phone": self.phone_info,
+            "stalls": self._stall_stats(now),
+        }
+
+    def _stall_stats(self, now: float) -> dict:
+        """Gaps in the poses since the phone connected, and what caused them."""
+        stalls = list(self._stalls)
+        apart = [b[0] - a[0] for a, b in zip(stalls, stalls[1:])]
+        return {
+            **{cause: sum(s[2] == cause for s in stalls) for cause in ("network", "phone", "computer")},
+            "worst_ms": round(max((s[1] for s in stalls), default=0.0) * 1000),
+            "typically_apart_s": round(statistics.median(apart), 2) if apart else None,
+            "network_last_10_s": sum(s[2] == "network" and now - s[0] < 10 for s in stalls),
+        }
 
     # ---- lifecycle ----
 
@@ -214,9 +235,11 @@ class PhoneLink:
             ready.put(OSError(f"port {self.port} is in use; pick another with --port ({error})"))
             return
         ready.put(None)
-        pinger = asyncio.create_task(self._ping())
+        tasks = [asyncio.create_task(self._ping()), asyncio.create_task(self._watch_self())]
         await self._stopping.wait()
-        pinger.cancel()
+        for task in tasks:
+            task.cancel()
+        self._log_stalls()
         if self._pc:
             await self._pc.close()
         await runner.cleanup()
@@ -242,7 +265,9 @@ class PhoneLink:
             self._pc, self._ctrl, self._sample = pc, None, None
             self.clock = ClockSync()
             self._frames.clear()
+            self._log_stalls()
             self._arrivals.clear()
+            self._stalls.clear()
             if old:
                 await old.close()
 
@@ -295,7 +320,16 @@ class PhoneLink:
             return
         if self._sample is not None and sample.seq <= self._sample.seq:
             return  # the channel is unordered
-        self._sample_at = time.monotonic()
+        now, last = time.monotonic(), self._sample
+        if last is not None and (gap := now - self._sample_at) > STALL_S:
+            if self._blocked_until > self._sample_at or now - self._awake_at > STALL_S / 2:
+                cause = "computer"
+            elif sample.seq == last.seq + 1 and sample.t - last.t > STALL_S:
+                cause = "phone"  # it had nothing to send
+            else:
+                cause = "network"
+            self._stalls.append((now, gap, cause))
+        self._sample_at = now
         self._sample = sample
         self._arrivals.append(self._sample_at)
 
@@ -323,6 +357,20 @@ class PhoneLink:
             self._send(json.dumps({"t": "ping", "h": time.monotonic()}))
             # Settle the clock quickly after connecting, then stay out of the way.
             await asyncio.sleep(0.1 if len(self.clock._pings) < 10 else 1.0)
+
+    async def _watch_self(self) -> None:
+        """Notice when this computer is too busy to read the poses that have arrived."""
+        self._awake_at = time.monotonic()
+        while True:
+            await asyncio.sleep(0.01)
+            now, before = time.monotonic(), self._awake_at
+            self._awake_at = now
+            if now - before > STALL_S / 2:
+                self._blocked_until = now
+
+    def _log_stalls(self) -> None:
+        if self._stalls:
+            log.info("gaps in the poses: %s", self._stall_stats(time.monotonic()))
 
     async def _receive_camera(self, pc, track) -> None:
         while pc is self._pc:
